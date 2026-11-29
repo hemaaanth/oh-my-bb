@@ -33,8 +33,9 @@ export type BakeDeps = {
 export const MAP_SIZES: readonly Size[] = [{ width: 734, height: 286 }, { width: 340, height: 286 }, MAP_FALLBACK_SIZE];
 /** Baked tiles stop here, so a page of many maps stays well under the page size limit. */
 export const MAX_BAKED_TILE_BYTES = 6 * 1024 * 1024;
-/** Embedded models and textures have a separate bound; the final page-size check still applies. */
-export const MAX_BAKED_ASSET_BYTES = 6 * 1024 * 1024;
+/** Embedded media, models, and textures have a separate bound; the final page-size check still applies. */
+export const MAX_BAKED_ASSET_BYTES = 32 * 1024 * 1024;
+const BAKED_ASSET_LIMIT_MB = Math.round(MAX_BAKED_ASSET_BYTES / 1024 / 1024);
 
 let parser: ReturnType<typeof createParser> | undefined;
 const parse = (code: string) => {
@@ -87,9 +88,9 @@ export async function bakeSpecs(html: string, deps: BakeDeps): Promise<string> {
         const key = bakedKey("tool", "read_text", { path: textFile });
         if (!(key in baked)) {
           const response = assetBytes < MAX_BAKED_ASSET_BYTES ? deps.tool("read_text", { path: textFile }) : null;
-          const result = response ? await response : { ok: false as const, message: "This source file cannot be saved with the page, or its 6 MB asset budget is full." };
+          const result = response ? await response : { ok: false as const, message: `This source file cannot be saved with the page, or its ${BAKED_ASSET_LIMIT_MB} MB asset budget is full.` };
           const size = JSON.stringify(result).length;
-          if (assetBytes + size > MAX_BAKED_ASSET_BYTES) baked[key] = { ok: false, message: "This source file exceeds the page's remaining 6 MB asset budget." };
+          if (assetBytes + size > MAX_BAKED_ASSET_BYTES) baked[key] = { ok: false, message: `This source file exceeds the page's remaining ${BAKED_ASSET_LIMIT_MB} MB asset budget.` };
           else { baked[key] = result; assetBytes += size; }
         }
       }
@@ -106,12 +107,12 @@ export async function bakeSpecs(html: string, deps: BakeDeps): Promise<string> {
         if (key in baked) continue;
         const response = assetBytes < MAX_BAKED_ASSET_BYTES ? deps.tool("asset", { path: src }) : null;
         if (!response) {
-          baked[key] = { ok: false, message: "This asset cannot be saved with the page, or the page's 6 MB asset budget is full." };
+          baked[key] = { ok: false, message: `This asset cannot be saved with the page, or the page's ${BAKED_ASSET_LIMIT_MB} MB asset budget is full.` };
           continue;
         }
         const result = await response;
         const size = JSON.stringify(result).length;
-        if (assetBytes + size > MAX_BAKED_ASSET_BYTES) baked[key] = { ok: false, message: "This asset exceeds the page's remaining 6 MB asset budget." };
+        if (assetBytes + size > MAX_BAKED_ASSET_BYTES) baked[key] = { ok: false, message: `This asset exceeds the page's remaining ${BAKED_ASSET_LIMIT_MB} MB asset budget.` };
         else { baked[key] = result; assetBytes += size; }
       }
       if (!deps.web) continue;

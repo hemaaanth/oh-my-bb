@@ -11,11 +11,11 @@ export function hostResources(readFile: (src: string) => Promise<unknown>, readI
     let entry: { promise: Promise<string>; size: number };
     const promise = Promise.resolve().then(async () => {
       const url = src.startsWith("data:") ? src : assetUrl(await (/^https?:\/\//iu.test(src) ? readImage(src) : readFile(src)));
-      if (url.length > SPEC_ASSET_MAX_BYTES * 1.5) throw new Error("Assets must be 10 MB or smaller.");
+      if (url.length > SPEC_ASSET_MAX_BYTES * 1.5) throw new Error(`Assets must be ${Math.round(SPEC_ASSET_MAX_BYTES / 1024 / 1024)} MB or smaller.`);
       if (cache.get(src) !== entry) return url;
       entry.size = url.length * 2;
       bytes += entry.size;
-      while (bytes > 32 * 1024 * 1024 || cache.size > 32) {
+      while (bytes > 64 * 1024 * 1024 || cache.size > 32) {
         const key = cache.keys().next().value as string | undefined;
         if (key === undefined) break;
         const evicted = cache.get(key)!;

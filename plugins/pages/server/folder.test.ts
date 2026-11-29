@@ -67,7 +67,7 @@ describe("folder publish", () => {
     await expect(harness.behavior.callRpc("publishFile", { threadId: "thr_a", dir: "nope", source: "thread-storage" })).rejects.toThrow(/not found/iu);
     files.set(`${DIR}/index.html`, "<h1>Big</h1>");
     files.set(`${DIR}/big.bin`, Buffer.alloc(MAX_FOLDER_BYTES));
-    await expect(publishSite(harness)).rejects.toThrow(/larger than 25 MB/u);
+    await expect(publishSite(harness)).rejects.toThrow(/larger than 64 MB/u);
     await expect(harness.behavior.callRpc("publishFile", { threadId: "thr_a", file: "x.html", dir: "site" })).rejects.toThrow();
     await harness.lifecycle.dispose();
   });

@@ -171,11 +171,13 @@ const ASSET_TYPES: Record<string, string> = {
   ".mp4": "video/mp4", ".mov": "video/quicktime", ".ogv": "video/ogg",
 };
 
+const ASSET_MAX_BYTES = 16 * 1024 * 1024;
+
 async function readAsset(sdk: Sdk, threadId: string, raw: unknown, only?: readonly ReadRoot[]) {
   const { file, result } = await scopedFile(sdk, threadId, raw, only);
   const type = ASSET_TYPES[path.posix.extname(file).toLowerCase()];
   if (!type) throw new SpecError(`${file} is not a supported image, audio, video, model, or environment file.`);
-  if (result.sizeBytes > 10 * 1024 * 1024) throw new SpecError(`${file} is larger than the 10 MB asset limit.`);
+  if (result.sizeBytes > ASSET_MAX_BYTES) throw new SpecError(`${file} is larger than the ${ASSET_MAX_BYTES / 1024 / 1024} MB asset limit.`);
   const body = Buffer.from(result.content, result.contentEncoding === "base64" ? "base64" : "utf8");
   return { dataUrl: `data:${type};base64,${body.toString("base64")}` };
 }

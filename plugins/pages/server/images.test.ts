@@ -70,9 +70,9 @@ describe("local image inlining at publish", () => {
     files.set(`${STORAGE}/one.html`, html(`<img src="big.png">`));
     await expect(publish("one.html")).rejects.toThrow("- big.png is 5.0 MiB; each image must be at most 5.0 MiB. Resize or compress it.");
 
-    for (const n of [1, 2, 3]) files.set(`${STORAGE}/p${n}.png`, png(n, 3 * MIB));
-    files.set(`${STORAGE}/many.html`, html(`<img src="p1.png"><img src="p2.png"><img src="p3.png">`));
-    await expect(publish("many.html")).rejects.toThrow(/With its images inlined the page is 12\.0 MiB; the limit is 10\.0 MiB\. Use fewer or smaller images\./u);
+    for (let n = 1; n <= 11; n += 1) files.set(`${STORAGE}/p${n}.png`, png(n, 3 * MIB));
+    files.set(`${STORAGE}/many.html`, html(Array.from({ length: 11 }, (_, i) => `<img src="p${i + 1}.png">`).join("")));
+    await expect(publish("many.html")).rejects.toThrow(/With its images inlined the page is 44\.0 MiB; the limit is 40\.0 MiB\. Use fewer or smaller images\./u);
     await harness.lifecycle.dispose();
   });
 

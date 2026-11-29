@@ -5,11 +5,11 @@ import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 
 // ---- Limits ---------------------------------------------------------------
-export const MAX_PAGE_HTML_BYTES = 10 * 1024 * 1024;
-export const MAX_SOURCE_FILE_BYTES = 10 * 1024 * 1024;
+export const MAX_PAGE_HTML_BYTES = 40 * 1024 * 1024;
+export const MAX_SOURCE_FILE_BYTES = 40 * 1024 * 1024;
 /** Folder publishes: files counted after skipping dotfiles and node_modules, index.html included. */
 export const MAX_FOLDER_FILES = 200;
-export const MAX_FOLDER_BYTES = 25 * 1024 * 1024;
+export const MAX_FOLDER_BYTES = 64 * 1024 * 1024;
 /** Where the plugin's HTTP routes are mounted. */
 export const HTTP_BASE = "/api/v1/plugins/pages/http";
 /** Payload: `{ pageId, versionId?, sourceKey? }`. sourceKey is set for pages made from a file path. */

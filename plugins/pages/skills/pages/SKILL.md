@@ -107,7 +107,7 @@ whether the user wants one. Do not offer a page as a closing question.
     or `style=""` are read. Paths built in JavaScript are not.
   - A missing or oversized image fails the publish with a list of the bad
     paths. Fix them and publish again.
-- Keep the file under 10 MB, including its images.
+- Keep the file under 40 MB, including its images.
 - Need a stylesheet, fonts, scripts as files, or several linked pages? Publish a
   folder instead. See [Publish a folder](#publish-a-folder).
 
@@ -233,7 +233,7 @@ A CLI path that does not end in `.html`, `.htm`, `.md`, or `.markdown` is a fold
 
 - `index.html` must be at the top of the folder. It is the page, its title, and its charts.
 - Dotfiles, dot-folders, and `node_modules` are skipped.
-- Limits: 200 files, 25 MB in total, and 10 MB for `index.html`.
+- Limits: 200 files, 64 MB in total, and 40 MB for `index.html`.
 - Paths must be plain relative names. Do not use a top-level `_page/` folder; Pages reserves it.
 - The folder path is the page's identity, like a file path. Publishing it again
   replaces the whole file set in a new version. Unchanged files are stored once.
