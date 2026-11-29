@@ -1140,7 +1140,7 @@ export default async function plugin(bb: BbPluginApi) {
       // Never notify or pin hidden/background plugin threads (e.g. @prospector sequences).
       if (thread.visibility === "hidden") return;
       if (thread.originPluginId && thread.originPluginId !== "task-workspaces") return;
-      if (thread.hasPendingInteraction || thread.status === "error") return;
+      if ((thread as { hasPendingInteraction?: boolean }).hasPendingInteraction || thread.status === "error") return;
       const snippet = formatNotificationSnippet(lastAssistantText ?? "");
       if (!snippet) return;
       const snoozedRow = db

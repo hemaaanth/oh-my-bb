@@ -911,7 +911,7 @@ export default async function plugin(bb: BbPluginApi) {
       const projects = await bb.sdk.projects.list();
       for (const project of projects) {
         if (byProject[project.id]) continue;
-        const exec = project.defaultExecutionOptions;
+        const exec = (project as { defaultExecutionOptions?: SavedComposerDefaults | null }).defaultExecutionOptions;
         if (!exec) continue;
         byProject[project.id] = {
           ...(exec.providerId ? { providerId: exec.providerId } : {}),

@@ -22,8 +22,8 @@ it("renews connected active machines, isolates failures, and leaves sleeping mac
 });
 
 it("recovers disconnected active sandboxes via suspend and auto-resumes only when work is waiting", async () => {
-  const suspend = vi.fn(async () => ({}));
-  const resume = vi.fn(async () => ({}));
+  const suspend = vi.fn(async (_args: { hostId: string }) => ({}));
+  const resume = vi.fn(async (_args: { hostId: string }) => ({}));
   const staleAt = Date.now() - 5 * 60_000;
   const fake = createFakePluginHost({
     pluginId: "sandboxes",
@@ -37,8 +37,8 @@ it("recovers disconnected active sandboxes via suspend and auto-resumes only whe
         experimental_resume: resume,
       },
       threads: {
-        list: vi.fn(async ({ hostId }: { hostId: string }) =>
-          hostId === "crashed-busy"
+        list: vi.fn(async (args?: { hostId?: string }) =>
+          args?.hostId === "crashed-busy"
             ? { items: [{ id: "thr_1", status: "active", queuedMessageCount: 1 }] }
             : { items: [{ id: "thr_2", status: "idle", queuedMessageCount: 0 }] },
         ),

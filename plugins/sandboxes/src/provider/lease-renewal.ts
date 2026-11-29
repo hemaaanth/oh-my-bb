@@ -37,16 +37,18 @@ export function registerNativeLeaseRenewal(
           try {
             bb.log.warn(`Recovering disconnected active sandbox ${host.id} (${host.machineProviderId})`);
             await bb.sdk.hosts.experimental_suspend({ hostId: host.id });
-            const listed = await bb.sdk.threads.list({ hostId: host.id, includeArchived: false }) as unknown;
-            const threads: Array<{ status?: string; queuedMessageCount?: number }> = Array.isArray(listed)
+            const listed = await bb.sdk.threads.list({ hostId: host.id }) as unknown;
+            const threads: Array<{ status?: string; archivedAt?: number | null; queuedMessageCount?: number }> = Array.isArray(listed)
               ? listed
               : listed && typeof listed === "object"
-                ? ((listed as { items?: Array<{ status?: string; queuedMessageCount?: number }>; threads?: Array<{ status?: string; queuedMessageCount?: number }> }).items
-                  ?? (listed as { threads?: Array<{ status?: string; queuedMessageCount?: number }> }).threads
+                ? ((listed as { items?: Array<{ status?: string; archivedAt?: number | null; queuedMessageCount?: number }>; threads?: Array<{ status?: string; archivedAt?: number | null; queuedMessageCount?: number }> }).items
+                  ?? (listed as { threads?: Array<{ status?: string; archivedAt?: number | null; queuedMessageCount?: number }> }).threads
                   ?? [])
                 : [];
             const hasWaitingWork = threads.some(
-              (thread) => thread.status === "active" || (thread.queuedMessageCount ?? 0) > 0,
+              (thread) =>
+                (thread.archivedAt ?? null) === null &&
+                (thread.status === "active" || (thread.queuedMessageCount ?? 0) > 0),
             );
             if (hasWaitingWork) {
               await bb.sdk.hosts.experimental_resume({ hostId: host.id });
