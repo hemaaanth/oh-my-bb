@@ -203,6 +203,9 @@ export const rpcContract = defineRpcContract({
   setIntegrations: { input: integrationsPatchSchema, output: integrationsViewSchema },
   listSnoozed: { input: z.null(), output: z.object({ rows: z.array(z.object({ threadId: z.string(), untilAt: z.number().int() })) }) },
   setSnoozed: { input: threadIdInput.extend({ untilAt: z.number().int().nonnegative().nullable() }), output: okSchema },
+  listStickyAttention: { input: z.null(), output: z.object({ threadIds: z.array(z.string()) }).strict() },
+  markStickyAttention: { input: threadIdInput, output: okSchema },
+  dismissAttention: { input: threadIdInput.extend({ taskId: z.string().min(1).nullable().optional() }), output: okSchema },
   listThreadOrder: {
     input: workspaceOrderScopeInput,
     output: z.object({ threadIds: z.array(z.string()) }).strict(),
@@ -403,6 +406,7 @@ export default async function plugin(bb: BbPluginApi) {
   // Keep shipped migrations and IDs intact; only a new database gets neutral group defaults.
   const freshDatabase = !db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'workspaces'").get();
   bb.storage.migrate(db, migrations);
+  db.exec(`CREATE TABLE IF NOT EXISTS sticky_attention (thread_id TEXT PRIMARY KEY NOT NULL, marked_at INTEGER NOT NULL)`);
   if (freshDatabase) {
     db.prepare("UPDATE workspaces SET name = 'General' WHERE id = ?").run(DEFAULT_WORKSPACE_ID);
     db.prepare("DELETE FROM workspaces WHERE id = 'ws_work'").run();
@@ -410,6 +414,9 @@ export default async function plugin(bb: BbPluginApi) {
 
   const publish = (threadId: string) => {
     bb.realtime.publish(SNOOZE_CHANNEL, { threadId });
+  };
+  const publishStickyAttention = () => {
+    bb.realtime.publish("sticky-attention-changed", null);
   };
   const publishThreadOrder = () => {
     bb.realtime.publish(THREAD_ORDER_CHANNEL, null);
@@ -791,10 +798,38 @@ export default async function plugin(bb: BbPluginApi) {
       if (untilAt !== null && untilAt > Date.now()) {
         db.prepare(`INSERT INTO snoozed_threads (thread_id, until_at) VALUES (?, ?)
           ON CONFLICT(thread_id) DO UPDATE SET until_at = excluded.until_at`).run(threadId, untilAt);
+        db.prepare(`DELETE FROM sticky_attention WHERE thread_id = ?`).run(threadId);
+        publishStickyAttention();
       } else {
         db.prepare(`DELETE FROM snoozed_threads WHERE thread_id = ?`).run(threadId);
       }
       publish(threadId);
+      return { ok: true } as const;
+    },
+    listStickyAttention() {
+      const rows = db.prepare(`SELECT thread_id FROM sticky_attention`).all() as Array<{ thread_id: string }>;
+      return { threadIds: rows.map((row) => row.thread_id) };
+    },
+    markStickyAttention({ threadId }) {
+      db.prepare(`INSERT INTO sticky_attention (thread_id, marked_at) VALUES (?, ?)
+        ON CONFLICT(thread_id) DO UPDATE SET marked_at = excluded.marked_at`).run(threadId, Date.now());
+      publishStickyAttention();
+      return { ok: true } as const;
+    },
+    async dismissAttention({ threadId, taskId }) {
+      db.prepare(`DELETE FROM sticky_attention WHERE thread_id = ?`).run(threadId);
+      publishStickyAttention();
+      await bb.sdk.threads.markRead({ threadId }).catch(() => undefined);
+      if (taskId && integrations.tasksIntegration) {
+        await bb.sdk.plugins.callRpc({
+          pluginId: "task-workspaces",
+          method: "dismissTaskAttention",
+          input: { taskId },
+          outputSchema: z.unknown(),
+        }).catch(() => undefined);
+        taskRunsCacheEntry = null;
+        bb.realtime.publish("tasks-changed", null);
+      }
       return { ok: true } as const;
     },
     async listThreadOrder(input) {
@@ -1032,20 +1067,32 @@ export default async function plugin(bb: BbPluginApi) {
     },
   });
 
+  bb.events.on("thread.active", ({ thread }) => {
+    const deleted = db.prepare(`DELETE FROM sticky_attention WHERE thread_id = ?`).run(thread.id).changes;
+    if (deleted > 0) publishStickyAttention();
+  });
+
+  bb.events.on("thread.archived", ({ thread }) => {
+    const deleted = db.prepare(`DELETE FROM sticky_attention WHERE thread_id = ?`).run(thread.id).changes;
+    if (deleted > 0) publishStickyAttention();
+  });
+
   bb.events.on("thread.deleted", ({ thread }) => {
     db.prepare(`DELETE FROM snoozed_threads WHERE thread_id = ?`).run(thread.id);
+    db.prepare(`DELETE FROM sticky_attention WHERE thread_id = ?`).run(thread.id);
     db.prepare(`DELETE FROM thread_order WHERE thread_id = ?`).run(thread.id);
     db.prepare(`DELETE FROM workspace_threads WHERE thread_id = ?`).run(
       thread.id,
     );
     publish(thread.id);
+    publishStickyAttention();
     publishThreadOrder();
     publishWorkspaces();
   });
 
   // Smart solo-chat notifications (Option B): when push-notifications is set to
   // "input-only" so factory interim turns stay quiet, still push finished
-  // replies on standalone non-factory chats that have no active sub-agents.
+  // replies on visible, standalone non-factory chats that have no active sub-agents.
   const pushSendOutputSchema = z.object({
     ok: z.literal(true),
     channels: z.array(z.string()),
@@ -1077,20 +1124,16 @@ export default async function plugin(bb: BbPluginApi) {
     void (async () => {
       if (thread.parentThreadId || thread.lifecycleOwnerThreadId) return;
       if (thread.archivedAt !== null) return;
+      // Never notify or pin hidden/background plugin threads (e.g. @prospector sequences).
+      if (thread.visibility === "hidden") return;
+      if (thread.originPluginId && thread.originPluginId !== "task-workspaces") return;
       if (thread.hasPendingInteraction || thread.status === "error") return;
-      if (thread.lastReadAt !== null && thread.lastReadAt >= thread.latestAttentionAt) return;
       const snippet = formatNotificationSnippet(lastAssistantText ?? "");
       if (!snippet) return;
       const snoozedRow = db
         .prepare(`SELECT until_at FROM snoozed_threads WHERE thread_id = ? AND until_at > ?`)
         .get(thread.id, Date.now()) as { until_at: number } | undefined;
       if (snoozedRow) return;
-      // Only bridge when core push-notifications is in input-only mode (avoids
-      // double-notifying on "all" and respects global "muted").
-      if ((await getPushDefaultLevel()) !== "input-only") return;
-      // Factory threads are notified exclusively on attention milestones by task-workspaces.
-      const taskRuns = await listThreadTaskRuns({ fresh: true }).catch(() => ({ runs: [] }));
-      if (taskRuns.runs.some((run) => run.threadId === thread.id)) return;
       // Suppress interim orchestrator chatter while any child/descendant sub-agent is still running.
       const running = await bb.sdk.threads.listRunning().catch(() => []);
       if (running.length > 0) {
@@ -1101,6 +1144,20 @@ export default async function plugin(bb: BbPluginApi) {
         const list = (descendants as { threads?: Array<{ descendantIds?: string[] }> } | null)?.threads?.[0]?.descendantIds ?? [];
         if (list.some((id) => runningIds.has(id))) return;
       }
+      // Factory threads are notified exclusively on attention milestones by task-workspaces.
+      const taskRuns = await listThreadTaskRuns({ fresh: true }).catch(() => ({ runs: [] }));
+      const isFactoryThread = taskRuns.runs.some((run) => run.threadId === thread.id);
+      if (!isFactoryThread) {
+        // Keep standalone chats in Needs you even after peeking, until replied/snoozed/dismissed.
+        db.prepare(`INSERT INTO sticky_attention (thread_id, marked_at) VALUES (?, ?)
+          ON CONFLICT(thread_id) DO UPDATE SET marked_at = excluded.marked_at`).run(thread.id, Date.now());
+        publishStickyAttention();
+      }
+      if (isFactoryThread) return;
+      if (thread.lastReadAt !== null && thread.lastReadAt >= thread.latestAttentionAt) return;
+      // Only bridge when core push-notifications is in input-only mode (avoids
+      // double-notifying on "all" and respects global "muted").
+      if ((await getPushDefaultLevel()) !== "input-only") return;
       const title = thread.title?.trim() || "Reply ready";
       await bb.sdk.plugins.callRpc({
         pluginId: "push-notifications",

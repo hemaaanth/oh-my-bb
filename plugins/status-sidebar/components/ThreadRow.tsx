@@ -363,6 +363,21 @@ export const ThreadRow = memo(function ThreadRow({
                     {title}
                   </span>
                 )}
+                {presentation?.band === "attention" ? (
+                  <button
+                    type="button"
+                    aria-label={`Dismiss ${title} from Needs you`}
+                    title="Dismiss from Needs you"
+                    onClick={(event) => {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      actions.dismissAttention(thread.id, taskRun?.taskId ?? null);
+                    }}
+                    className="pointer-events-auto relative z-10 inline-flex size-4 shrink-0 items-center justify-center rounded text-muted-foreground/70 opacity-0 transition-opacity hover:bg-sidebar-accent hover:text-sidebar-foreground focus-visible:opacity-100 focus-visible:ring-1 focus-visible:ring-ring group-hover/row:opacity-100 max-md:opacity-70"
+                  >
+                    <Icon name="Check" className="size-3" aria-hidden="true" />
+                  </button>
+                ) : null}
                 <span className="shrink-0 text-[10px] tabular-nums text-muted-foreground/80">
                   {age}
                 </span>

@@ -318,10 +318,11 @@ const BAND_META: Record<FocusBandKey, { label: string; rank: number }> = {
 export function resolveThreadPresentation(
   thread: PluginSidebarThread,
   status: ThreadStatusBucket,
-  options?: { taskRun?: ThreadTaskRun | null; hasActiveChild?: boolean; now?: number },
+  options?: { taskRun?: ThreadTaskRun | null; hasActiveChild?: boolean; stickyAttention?: boolean; now?: number },
 ): ThreadPresentation {
   const taskRun = options?.taskRun ?? null;
   const hasActiveChild = options?.hasActiveChild === true;
+  const stickyAttention = options?.stickyAttention === true;
   const now = options?.now ?? Date.now();
   const isFactory = Boolean(taskRun);
   const stageLabel = taskRun ? taskRunBadgeLabel(taskRun) : null;
@@ -351,16 +352,25 @@ export function resolveThreadPresentation(
     return make("current", activeTone, activeReason, false);
   }
 
-  // 3. Factory run explicitly awaiting the owner (Proof ready, Unit ready, Blocked, Ready to close).
+  // 3. Factory run explicitly awaiting the owner (Proof ready, Unit ready, Blocked, Ready to close),
+  //    OR an idle scoping run with nothing running (which can only be waiting on scope approval).
   if (taskRun?.needsAttention) {
     const tone: CanonicalTone = taskRun.phase === "blocked" ? "critical" : "attention";
     return make("attention", tone, stageLabel ?? "Needs you", true);
   }
+  if (taskRun?.phase === "scoping" && !taskRun.dismissedAt) {
+    return make("attention", "attention", "Approve scope", true);
+  }
 
-  // 4. Regular non-factory chat with an unread finished reply.
-  const topLevelUnread = status === "unread" && !thread.lifecycleOwnerThreadId && (!thread.parentThreadId || thread.originKind === "fork");
+  // 4. Regular non-factory chat with an unread finished reply, OR one the user
+  //    peeked at without replying/dismissing yet (stickyAttention).
+  const isTopLevel = !thread.lifecycleOwnerThreadId && (!thread.parentThreadId || thread.originKind === "fork");
+  const topLevelUnread = status === "unread" && isTopLevel;
   if (topLevelUnread && !isAutonomousRun) {
     return make("attention", "unread", "Unread", true);
+  }
+  if (stickyAttention && isTopLevel && !isAutonomousRun && status !== "drafting") {
+    return make("attention", "attention", "Needs reply", true);
   }
 
   // 5. Autonomous factory phase (e.g. PR Review / Building / Checking) stays in In flight.

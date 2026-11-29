@@ -221,6 +221,51 @@ function useCollapsedHierarchy() {
   return { collapsed, toggle, setKey };
 }
 
+function useStickyAttention() {
+  const rpc = useRpc<typeof rpcContract>();
+  const [ids, setIds] = useState<ReadonlySet<string>>(() => new Set());
+  useEffect(() => {
+    let alive = true;
+    const load = () => {
+      void rpc.call("listStickyAttention", null).then(
+        (res) => {
+          if (alive) setIds(new Set(res.threadIds));
+        },
+        () => undefined,
+      );
+    };
+    load();
+    return () => {
+      alive = false;
+    };
+  }, [rpc]);
+  useRealtime("sticky-attention-changed", () => {
+    void rpc.call("listStickyAttention", null).then(
+      (res) => setIds(new Set(res.threadIds)),
+      () => undefined,
+    );
+  });
+  const keep = useStableCallback((threadId: string) => {
+    setIds((current) => {
+      if (current.has(threadId)) return current;
+      const next = new Set(current);
+      next.add(threadId);
+      return next;
+    });
+    void rpc.call("markStickyAttention", { threadId }).catch(() => undefined);
+  });
+  const dismiss = useStableCallback((threadId: string, taskId: string | null) => {
+    setIds((current) => {
+      if (!current.has(threadId)) return current;
+      const next = new Set(current);
+      next.delete(threadId);
+      return next;
+    });
+    void rpc.call("dismissAttention", { threadId, taskId }).catch(() => undefined);
+  });
+  return { ids, keep, dismiss };
+}
+
 function useThreadTaskRuns(enabled: boolean) {
   const rpc = useRpc<typeof rpcContract>();
   const [runs, setRuns] = useState<ReadonlyMap<string, ThreadTaskRun>>(() => new Map());
@@ -459,6 +504,7 @@ export function StatusSidebar({
   const threadOrders = useWorkspaceThreadOrders(workspaceIds);
   const collapseState = useCollapsedHierarchy();
   const taskRunsByThreadId = useThreadTaskRuns(tasksEnabled);
+  const stickyAttention = useStickyAttention();
   const [settledSafetyByThreadId, setSettledSafetyByThreadId] = useState<ReadonlyMap<string, SettledThreadSafety>>(() => new Map());
   const [settledArchiving, setSettledArchiving] = useState(false);
   // The host renders the opened thread in the same task as the navigation,
@@ -476,6 +522,17 @@ export function StatusSidebar({
     return () => window.clearTimeout(timer);
   }, [openingThreadId]);
   const openThread = useStableCallback((threadId: string, split: boolean) => {
+    const clicked = threads.find((t) => t.id === threadId);
+    if (
+      clicked &&
+      clicked.isUnread &&
+      !clicked.parentThreadId &&
+      !clicked.lifecycleOwnerThreadId &&
+      !taskRunsByThreadId.has(threadId)
+    ) {
+      // Peeking at an unread chat keeps it in Needs you until replied, snoozed, or dismissed.
+      stickyAttention.keep(threadId);
+    }
     if (split || threadId === activeThreadId) {
       navigate.toThread(threadId, { split });
       onNavigate();
@@ -503,6 +560,7 @@ export function StatusSidebar({
       open: openThread,
       rename: renameThread,
       setSnoozed: setThreadSnoozed,
+      dismissAttention: stickyAttention.dismiss,
       toggleChildren: toggleThreadChildren,
       tasksEnabled,
     }),
@@ -510,6 +568,7 @@ export function StatusSidebar({
       openThread,
       renameThread,
       setThreadSnoozed,
+      stickyAttention.dismiss,
       toggleThreadChildren,
       tasksEnabled,
     ],
@@ -803,12 +862,13 @@ export function StatusSidebar({
         resolveThreadPresentation(thread, effectiveStatusByThreadId.get(thread.id) ?? "idle", {
           taskRun: taskRunsByThreadId.get(thread.id) ?? null,
           hasActiveChild,
+          stickyAttention: stickyAttention.ids.has(thread.id),
           now,
         }),
       );
     }
     return map;
-  }, [threads, childrenByParent, effectiveStatusByThreadId, statusByThreadId, taskRunsByThreadId, now]);
+  }, [threads, childrenByParent, effectiveStatusByThreadId, statusByThreadId, taskRunsByThreadId, stickyAttention.ids, now]);
 
   const describe = (
     dimension: GroupDimension,

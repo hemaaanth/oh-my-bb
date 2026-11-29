@@ -16,6 +16,7 @@ export interface ThreadRowActions {
   open: (threadId: string, split: boolean) => void;
   rename: (threadId: string, title: string) => Promise<void>;
   setSnoozed: (threadId: string, untilAt: number | null) => void;
+  dismissAttention: (threadId: string, taskId: string | null) => void;
   toggleChildren: (threadId: string) => void;
 }
 
