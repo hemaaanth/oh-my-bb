@@ -71,11 +71,17 @@ export function isThreadActive(thread: PluginSidebarThread): boolean {
   );
 }
 
+export function isDelegatedSubagent(thread: PluginSidebarThread): boolean {
+  return (
+    thread.lifecycleOwnerThreadId !== null ||
+    (thread.parentThreadId !== null && thread.originKind !== "fork")
+  );
+}
+
 export function needsInput(thread: PluginSidebarThread): boolean {
   return (
     thread.hasPendingInteraction ||
-    thread.indicator === "waiting-for-input" ||
-    thread.indicator === "unread-error"
+    thread.indicator === "waiting-for-input"
   );
 }
 
@@ -252,8 +258,10 @@ export function moveThreadIds(
   return withoutDragged;
 }
 
-/** A persistent error status is not fresh attention after it has been read. */
+/** A persistent error status is not fresh attention after it has been read.
+ * Delegated sub-agent errors are handled by their parent coordinator, not surfaced in Needs you. */
 export function hasUnseenFailure(thread: PluginSidebarThread): boolean {
+  if (isDelegatedSubagent(thread)) return false;
   return thread.queuedWork === "failed" || thread.indicator === "unread-error" ||
     (thread.status === "error" && (thread.lastReadAt === null || thread.latestAttentionAt > thread.lastReadAt));
 }

@@ -323,14 +323,21 @@ it("keeps Focus order stable through streaming updates and puts quiet agents las
   expect(sortFocusThreads(rows.map((row) => ({ ...row, updatedAt: row.id === "kept" ? 999999999 : 0 })), statuses).map((row) => row.id)).toEqual(["review", "kept", "busy"]);
 });
 
-it("does not keep acknowledged child failures in Attention forever", () => {
-  const old = thread({ status: "error", parentThreadId: "parent", latestAttentionAt: 100, lastReadAt: 200 });
-  expect(hasUnseenFailure(old)).toBe(false);
-  expect(focusGroup(old, "idle").key).toBe("library");
-  expect(attentionWakeIds([old]).size).toBe(0);
-  expect(hasUnseenFailure({ ...old, latestAttentionAt: 300 })).toBe(true);
-  expect(hasUnseenFailure({ ...old, queuedWork: "failed" })).toBe(true);
-  expect(focusGroup({ ...old, hasPendingInteraction: true }, "needs-input").key).toBe("attention");
+it("does not surface delegated sub-agent failures as user Attention (coordinator handles them)", () => {
+  const child = thread({ status: "error", indicator: "unread-error", parentThreadId: "parent", latestAttentionAt: 300, lastReadAt: 200 });
+  expect(needsInput(child)).toBe(false);
+  expect(hasUnseenFailure(child)).toBe(false);
+  expect(focusGroup(child, statusForThread(child)).key).toBe("library");
+  expect(attentionWakeIds([child]).size).toBe(0);
+  expect(hasUnseenFailure({ ...child, queuedWork: "failed" })).toBe(false);
+  // A real pending human interaction on a child still surfaces in Needs you.
+  expect(needsInput({ ...child, hasPendingInteraction: true })).toBe(true);
+  expect(focusGroup({ ...child, hasPendingInteraction: true }, "needs-input").key).toBe("attention");
+  // Top-level unseen failures still surface in Needs you until read.
+  const top = thread({ status: "error", latestAttentionAt: 300, lastReadAt: 200 });
+  expect(hasUnseenFailure(top)).toBe(true);
+  expect(hasUnseenFailure({ ...top, lastReadAt: 400 })).toBe(false);
+  expect(hasUnseenFailure({ ...top, lastReadAt: 400, queuedWork: "failed" })).toBe(true);
 });
 
 it("keeps Focus status bands together even for pinned running threads", () => {

@@ -7,8 +7,8 @@ else
   # Older machines have no image selection; retain their existing harness policy.
   bb_image_has() { [ "${BB_IMAGE_TOOLS+x}" != x ] || case ",${BB_IMAGE_TOOLS}," in *",$1,"*) return 0 ;; *) return 1 ;; esac; }
 fi
-PI_VERSION="${PI_VERSION:-1.2.0}"
-PRIME_AGENT_VERSION="${PRIME_AGENT_VERSION:-0.10.0}"
+PI_VERSION="${PI_VERSION:-1.7.0}"
+PRIME_AGENT_VERSION="${PRIME_AGENT_VERSION:-0.10.5}"
 # Release owner supplies the commit containing all three adapters before rollout.
 ADAPTERS_REF="${ADAPTERS_REF:-767333e2c1f8f87154e1c64c8928bdf87d8d0d95}"
 P="${BB_HARNESS_PREFIX:-/usr/local}"
