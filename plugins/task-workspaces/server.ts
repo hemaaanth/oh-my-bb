@@ -1123,12 +1123,18 @@ export default async function plugin(bb: BbPluginApi) {
   });
   const okRpcOutputSchema = z.object({ ok: z.literal(true) });
   function notifySidebarTaskRunsChanged() {
-    void bb.sdk.plugins.callRpc({
-      pluginId: "status-sidebar",
-      method: "taskRunsChanged",
-      input: null,
-      outputSchema: okRpcOutputSchema,
-    }).catch(() => undefined);
+    try {
+      void Promise.resolve(
+        bb.sdk.plugins.callRpc({
+          pluginId: "status-sidebar",
+          method: "taskRunsChanged",
+          input: null,
+          outputSchema: okRpcOutputSchema,
+        }),
+      ).catch(() => undefined);
+    } catch {
+      // Ignore when status-sidebar or plugin RPC is unavailable (e.g. unit harnesses).
+    }
   }
 
   function describeRunAttention(run: {
@@ -1216,16 +1222,22 @@ export default async function plugin(bb: BbPluginApi) {
     const nextAttention = describeRunAttention({ phase, summary, proofPageId, proposedStatus, units });
     if (nextAttention && nextAttention.key !== prevAttention?.key) {
       const newestThreadId = taskThreads(taskId)[0]?.thread_id ?? undefined;
-      void bb.sdk.plugins.callRpc({
-        pluginId: "push-notifications",
-        method: "notifications.send",
-        input: {
-          title: `${nextAttention.label} · ${task.title}`,
-          body: nextAttention.body,
-          ...(newestThreadId ? { threadId: newestThreadId } : {}),
-        },
-        outputSchema: pushNotifyOutputSchema,
-      }).catch(() => undefined);
+      try {
+        void Promise.resolve(
+          bb.sdk.plugins.callRpc({
+            pluginId: "push-notifications",
+            method: "notifications.send",
+            input: {
+              title: `${nextAttention.label} · ${task.title}`,
+              body: nextAttention.body,
+              ...(newestThreadId ? { threadId: newestThreadId } : {}),
+            },
+            outputSchema: pushNotifyOutputSchema,
+          }),
+        ).catch(() => undefined);
+      } catch {
+        // Ignore when push-notifications or plugin RPC is unavailable.
+      }
     }
     return taskDto(getDbTask(taskId));
   }

@@ -318,14 +318,12 @@ describe("Status Sidebar", () => {
     expect(await screen.findByRole("menuitem", { name: "Wake now" })).toBeDefined();
   });
 
-  it("keeps Code and Bots separate and opens canonical DMs without changing channel links", async () => {
+  it("excludes Bot DMs and channels from the thread list without rendering a Bots tab", async () => {
     setView({ group: "status", subgroup: null });
     const agentId = "00000000-0000-4000-8000-000000000003";
     const channelId = "00000000-0000-4000-8000-000000000004";
-    const calls: string[] = [];
     const slots: string[][] = [];
-    let navigated = 0;
-    const mounted = renderSidebar({
+    renderSidebar({
       agents: {
         agents: [{ id: agentId, name: "Fixture agent", avatar: "🤖", dmThreadId: "dm" }],
         excludedThreadIds: ["dm", "channel", "history"],
@@ -340,91 +338,21 @@ describe("Status Sidebar", () => {
         thread({ id: "child", title: "Delegated", parentThreadId: "parent", providerId: "agents" }),
       ],
       shortcutPublications: slots,
-      openAgent: async (id) => { calls.push(id); return { threadId: "dm" }; },
-      onNavigate: () => { navigated += 1; },
       isCompactViewport: true,
     });
     await waitFor(() => expect(slots.at(-1)).toEqual(["parent"]));
+    expect(screen.queryByRole("tab", { name: "Bots" })).toBeNull();
     expect(screen.queryByRole("region", { name: "Pinned" })).toBeNull();
     expect(screen.getByRole("region", { name: "Archived" })).toBeDefined();
-    expect(screen.getByRole("link", { name: "Delegated" })).toBeDefined();
-    fireEvent.click(screen.getByRole("tab", { name: "Bots" }));
-    const bots = screen.getByRole("tabpanel", { name: "Bots" });
-    expect(within(bots).getByRole("region", { name: "Channels" })).toBeDefined();
-    expect(within(bots).getByRole("link", { name: "Open #shipping" }).getAttribute("href"))
-      .toBe(`/plugins/agent-profiles/channels/${channelId}`);
-    fireEvent.click(within(bots).getByRole("button", { name: "Open Fixture agent" }));
-    await waitFor(() => expect(calls).toEqual([agentId]));
-    await waitFor(() => expect(mounted.inspection.navigateCalls).toContainEqual({
-      method: "toThread",
-      threadId: "dm", options: { split: false },
-    }));
-    expect(navigated).toBe(1);
-    fireEvent.click(within(bots).getByRole("button", { name: /^Agents/ }));
-    expect(within(bots).queryByRole("button", { name: "Open Fixture agent" })).toBeNull();
-    fireEvent.click(within(bots).getByRole("button", { name: /^Agents/ }));
-    expect(within(bots).getByRole("button", { name: "Open Fixture agent" })).toBeDefined();
-  });
-
-  it("reacts on the clicked agent only while its DM opens", async () => {
-    let finish: (value: { threadId: string }) => void = () => {};
-    renderSidebar({
-      agents: { agents: [
-        { id: "00000000-0000-4000-8000-000000000004", name: "First agent", avatar: "S", dmThreadId: null },
-        { id: "00000000-0000-4000-8000-000000000005", name: "Second agent", avatar: "A", dmThreadId: null },
-      ], excludedThreadIds: [] },
-      threads: [],
-      openAgent: () => new Promise((resolve) => { finish = resolve; }),
-    });
-    fireEvent.click(await screen.findByRole("tab", { name: "Bots" }));
-    const sdr = await screen.findByRole("button", { name: "Open First agent" });
-    const am = screen.getByRole("button", { name: "Open Second agent" });
-    fireEvent.click(sdr);
-    await waitFor(() => expect(sdr.classList.contains("bg-sidebar-accent")).toBe(true));
-    expect(am.classList.contains("bg-sidebar-accent")).toBe(false);
-    expect((sdr as HTMLButtonElement).disabled).toBe(false);
-    expect((am as HTMLButtonElement).disabled).toBe(false);
-    finish({ threadId: "dm" });
-  });
-
-  it("opens a known DM before the server answers", async () => {
-    let finish: (value: { threadId: string }) => void = () => {};
-    const mounted = renderSidebar({
-      agents: { agents: [{ id: "00000000-0000-4000-8000-000000000006", name: "First agent", avatar: "S", dmThreadId: "dm" }],
-        excludedThreadIds: ["dm"] },
-      threads: [thread({ id: "dm", title: "DM" })],
-      openAgent: () => new Promise((resolve) => { finish = resolve; }),
-    });
-    fireEvent.click(await screen.findByRole("tab", { name: "Bots" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Open First agent" }));
-    await waitFor(() => expect(mounted.inspection.navigateCalls).toContainEqual({
-      method: "toThread", threadId: "dm", options: { split: false },
-    }));
-    finish({ threadId: "dm" });
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(mounted.inspection.navigateCalls.filter((call) => call.method === "toThread")).toHaveLength(1);
-  });
-
-  it("selects Bots for an active DM and keeps manual tab changes", async () => {
-    const agentId = "00000000-0000-4000-8000-000000000003";
-    renderSidebar({
-      agents: { agents: [{ id: agentId, name: "Fixture agent", avatar: "D", dmThreadId: "dm" }],
-        excludedThreadIds: ["dm"] },
-      activeThreadId: "dm",
-      threads: [thread({ id: "dm", title: "DM" }), thread({ id: "code", title: "Code" })],
-    });
-    await waitFor(() => expect(screen.getByRole("tab", { name: "Bots" }).getAttribute("aria-selected")).toBe("true"));
-    expect(screen.getByRole("button", { name: "Open Fixture agent" }).getAttribute("aria-current")).toBe("page");
-    fireEvent.click(screen.getByRole("tab", { name: "Code" }));
-    expect(screen.getByRole("tab", { name: "Code" }).getAttribute("aria-selected")).toBe("true");
-    expect(screen.getByRole("link", { name: "Code" })).toBeDefined();
+    // Sub-agents start collapsed; expanding reveals the delegated child.
+    fireEvent.click(screen.getByRole("button", { name: "Expand sub-agents for Code parent" }));
+    expect(await screen.findByRole("link", { name: "Delegated" })).toBeDefined();
   });
 
   it("leaves Code usable when Agents is unavailable", async () => {
     renderSidebar({ channels: null, agents: null, threads: [thread()] });
     expect(await screen.findByRole("link", { name: "A thread" })).toBeDefined();
-    fireEvent.click(screen.getByRole("tab", { name: "Bots" }));
-    expect(screen.getByRole("status", { name: "" }).textContent).toContain("Bots are unavailable");
+    expect(screen.queryByRole("tab", { name: "Bots" })).toBeNull();
   });
 
   it.each(["draft", "other"])("groups an unsent draft while selected thread is %s, then returns to idle when cleared", async (activeThreadId) => {
@@ -600,7 +528,9 @@ describe("Status Sidebar", () => {
     });
     fireEvent.click(within(personalWorkspace).getAllByRole("button")[0]!);
 
-    expect(screen.queryByText("Personal", { selector: "span[title]" })).toBeNull();
+    await waitFor(() =>
+      expect(screen.queryByText("Personal", { selector: "span[title]" })).toBeNull(),
+    );
     expect(window.localStorage.getItem("status-sidebar:hierarchy-collapse:v1")).toContain(
       '"workspace:ws_personal":true',
     );
@@ -824,26 +754,24 @@ describe("Status Sidebar", () => {
       ],
       shortcutPublications,
     });
-    const collapse = await screen.findByRole("button", {
-      name: "Collapse sub-agents for Parent",
-    });
-    expect(collapse.getAttribute("aria-expanded")).toBe("true");
-    const transfer = createDataTransfer();
-    fireEvent.dragStart(collapse, { dataTransfer: transfer });
-    expect(transfer.getData("text/plain")).toBe("parent");
-    fireEvent.dragEnd(collapse, { dataTransfer: transfer });
-
-    fireEvent.click(collapse);
-    expect(screen.queryByRole("group", { name: "Attached agents" })).toBeNull();
-    const expand = screen.getByRole("button", {
+    const expand = await screen.findByRole("button", {
       name: "Expand sub-agents for Parent",
     });
     expect(expand.getAttribute("aria-expanded")).toBe("false");
-    fireEvent.click(expand);
+    expect(screen.queryByRole("group", { name: "Attached agents" })).toBeNull();
+    const transfer = createDataTransfer();
+    fireEvent.dragStart(expand, { dataTransfer: transfer });
+    expect(transfer.getData("text/plain")).toBe("parent");
+    fireEvent.dragEnd(expand, { dataTransfer: transfer });
 
+    fireEvent.click(expand);
     const attached = await screen.findByRole("group", {
       name: "Attached agents",
     });
+    const collapse = screen.getByRole("button", {
+      name: "Collapse sub-agents for Parent",
+    });
+    expect(collapse.getAttribute("aria-expanded")).toBe("true");
     const childLink = within(attached).getByRole("link", { name: "Child" });
     expect(childLink.hasAttribute("data-sidebar-thread-shortcut-target")).toBe(
       false,
@@ -859,6 +787,10 @@ describe("Status Sidebar", () => {
     const pillDot = collapse.querySelector("[data-machine-marker]")!;
     expect(pillDot.getAttribute("data-machine-marker")).toBe("sandbox");
     expect(pillDot.getAttribute("class")).toContain("text-muted-foreground");
+    fireEvent.click(collapse);
+    await waitFor(() =>
+      expect(screen.queryByRole("group", { name: "Attached agents" })).toBeNull(),
+    );
     await waitFor(() =>
       expect(shortcutPublications.at(-1)).toEqual(["parent"]),
     );
@@ -897,6 +829,11 @@ describe("Status Sidebar", () => {
         }),
       ],
     });
+    const pill = await screen.findByRole("button", { name: "Expand sub-agents for Parent" });
+    expect(
+      pill.querySelector("[data-machine-marker]")?.getAttribute("class"),
+    ).toContain("text-timeline-accent");
+    fireEvent.click(pill);
     const attached = await screen.findByRole("group", { name: "Attached agents" });
     const marker = within(attached)
       .getByLabelText("Local machine, working")
@@ -904,13 +841,9 @@ describe("Status Sidebar", () => {
     expect(marker.getAttribute("data-machine-marker")).toBe("local");
     expect(marker.getAttribute("class")).toContain("text-timeline-accent");
     expect(attached.querySelector("[data-project-metadata]")).toBeNull();
-    const pill = screen.getByRole("button", { name: "Collapse sub-agents for Parent" });
-    expect(
-      pill.querySelector("[data-machine-marker]")?.getAttribute("class"),
-    ).toContain("text-timeline-accent");
   });
 
-  it("shows at most three sub-agent markers, neediest first, then the overflow", async () => {
+  it("shows a compact neediest-child marker and total count", async () => {
     setView({ group: "project", subgroup: null });
     renderSidebar({
       threads: [
@@ -922,12 +855,12 @@ describe("Status Sidebar", () => {
       ],
     });
     const pill = await screen.findByRole("button", {
-      name: "Collapse sub-agents for Parent",
+      name: "Expand sub-agents for Parent",
     });
     const markers = pill.querySelectorAll("[data-machine-marker]");
-    expect(markers).toHaveLength(3);
+    expect(markers).toHaveLength(1);
     expect(markers[0]!.getAttribute("class")).toContain("text-timeline-accent");
-    expect(pill.textContent).toContain("+2");
+    expect(pill.textContent).toContain("5");
     expect(pill.getAttribute("title")).toBe("5 sub-agents, working");
   });
 
@@ -1055,7 +988,7 @@ describe("Status Sidebar", () => {
 
 
 describe("focus view", () => {
-  it("keeps running agents quiet below retained work, with idle history collapsed", async () => {
+  it("keeps running agents quiet below retained work, with In flight and Recent collapsed by default", async () => {
     setView({ group: "focus", subgroup: null });
     renderSidebar({ threads: [
       thread({ id: "busy", title: "Busy", indicator: "runtime", updatedAt: Date.now() }),
@@ -1063,17 +996,19 @@ describe("focus view", () => {
       thread({ id: "done", title: "Done", isUnread: true }),
       thread({ id: "old", title: "Old" }),
     ] });
-    const attention = await screen.findByRole("region", { name: "Attention" });
+    const attention = await screen.findByRole("region", { name: "Needs you" });
     expect(within(attention).getByRole("link", { name: /Done/ })).toBeDefined();
-    const current = screen.getByRole("region", { name: "Current work" });
+    const current = screen.getByRole("region", { name: "In flight" });
+    expect(within(current).queryByRole("link")).toBeNull();
+    fireEvent.click(within(current).getByRole("button"));
     const links = within(current).getAllByRole("link");
-    expect(links.map((link) => link.textContent)).toHaveLength(2);
+    expect(links).toHaveLength(2);
     expect(links[0]!.getAttribute("aria-label")).toMatch(/^Keep/);
     expect(links[1]!.getAttribute("aria-label")).toMatch(/^Busy/);
-    const library = screen.getByRole("region", { name: "Library" });
-    expect(within(library).queryByRole("link")).toBeNull();
-    fireEvent.click(within(library).getByRole("button"));
-    expect(within(library).getByRole("link", { name: /Old.*Inactive/ })).toBeDefined();
+    const settled = screen.getByRole("region", { name: "Settled" });
+    expect(within(settled).queryByRole("link")).toBeNull();
+    fireEvent.click(within(settled).getByRole("button"));
+    expect(within(settled).getByRole("link", { name: /Old.*Inactive/ })).toBeDefined();
   });
 
   it("surfaces a snoozed parent's child request without waking a quiet monitor", async () => {
@@ -1084,7 +1019,7 @@ describe("focus view", () => {
       thread({ id: "child", parentThreadId: "parent", hasPendingInteraction: true }),
       thread({ id: "monitor", title: "Monitor", indicator: "runtime" }),
     ], snoozedRows: [{ threadId: "parent", untilAt }, { threadId: "monitor", untilAt }] });
-    const attention = await screen.findByRole("region", { name: "Attention" });
+    const attention = await screen.findByRole("region", { name: "Needs you" });
     expect(within(attention).getByRole("link", { name: /Parent, waiting on you/ })).toBeDefined();
     expect(screen.queryByRole("link", { name: /Monitor/ })).toBeNull();
     const snoozed = screen.getByRole("region", { name: "Snoozed" });
@@ -1094,25 +1029,26 @@ describe("focus view", () => {
 });
 
 
-it("keeps an opened Library thread in Library at the same compact height", async () => {
+it("keeps an opened Settled/Recent thread in its band at the same compact single-line height", async () => {
   setView({ group: "focus", subgroup: null });
   renderSidebar({ threads: [thread({ id: "old", title: "Old" })], activeThreadId: "old" });
-  const library = await screen.findByRole("region", { name: "Library" });
-  const header = within(library).getByRole("button");
-  expect(header.textContent).toBe("Library1");
+  const settled = await screen.findByRole("region", { name: "Settled" });
+  const header = within(settled).getByRole("button");
+  expect(header.textContent).toBe("Settled1");
   fireEvent.click(header);
-  const link = within(library).getByRole("link", { name: /Old/ });
+  const link = within(settled).getByRole("link", { name: /Old/ });
   expect(link.getAttribute("aria-current")).toBe("page");
   expect(link.parentElement!.className).not.toContain("min-h-10");
   expect(link.parentElement!.querySelector("[data-attention-detail]")).toBeNull();
-  expect(screen.queryByRole("region", { name: "Current work" })).toBeNull();
+  expect(screen.queryByRole("region", { name: "In flight" })).toBeNull();
 });
 
-it("keeps project metadata in place and uses Attention detail for status and age", async () => {
+it("keeps project metadata and single non-duplicated status in Needs you", async () => {
   setView({ group: "focus", subgroup: null });
   renderSidebar({ threads: [thread({ title: "Check permission", hasPendingInteraction: true, indicatorLabel: "Approve command", latestAttentionAt: Date.now() })] });
-  const attention = await screen.findByRole("region", { name: "Attention" });
-  expect(within(attention).getByText(/Needs input · now/)).toBeDefined();
+  const attention = await screen.findByRole("region", { name: "Needs you" });
+  expect(within(attention).getByText("Needs input")).toBeDefined();
+  expect(within(attention).getByText("now")).toBeDefined();
   expect(within(attention).getByText("bb").closest("[data-project-metadata]")).not.toBeNull();
   expect(within(attention).getByTitle("Approve command")).toBeDefined();
   expect(within(attention).queryByTitle("waiting on you")).toBeNull();
@@ -1126,7 +1062,8 @@ it.each(["recent", "status"])("keeps Focus status order across shared worktrees 
     thread({ id: "busy", title: "Busy", environment, isPinned: true, indicator: "runtime", latestAttentionAt: Date.now() }),
     thread({ id: "idle", title: "Idle", isPinned: true }),
   ], draftThreadIds: ["draft"] });
-  const current = await screen.findByRole("region", { name: "Current work" });
+  const current = await screen.findByRole("region", { name: "In flight" });
+  fireEvent.click(within(current).getByRole("button"));
   expect(within(current).getAllByRole("link").map((link) => link.getAttribute("aria-label")?.split(",")[0])).toEqual(["Draft", "Idle", "Busy"]);
   expect(within(current).queryByRole("group", { name: /same worktree/ })).toBeNull();
 });
