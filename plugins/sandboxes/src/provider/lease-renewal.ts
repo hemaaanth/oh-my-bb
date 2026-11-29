@@ -1,5 +1,6 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { PluginMachineProviderResource } from "@get-bb/plugin-sdk/machine-provider";
+import { createSandboxDiskGuard } from "./disk-guard.js";
 import type { SandboxBackend } from "./sandbox-backend.js";
 
 const DISCONNECTED_RECOVERY_GRACE_MS = 2 * 60_000;
@@ -14,6 +15,7 @@ export function registerNativeLeaseRenewal(
   const controller = new AbortController();
   let running = false;
   const lastRecoveryAttempt = new Map<string, number>();
+  const diskGuard = createSandboxDiskGuard(bb);
   bb.onDispose(() => controller.abort());
   bb.background.schedule("sandbox-lease-renewal", "* * * * *", async () => {
     if (running || controller.signal.aborted) return;
@@ -69,6 +71,7 @@ export function registerNativeLeaseRenewal(
         } catch (error) {
           bb.log.warn(`Could not renew sandbox deadline for ${host.id}: ${error instanceof Error ? error.message : String(error)}`);
         }
+        await diskGuard.checkHost(host.id, now);
       }
     } finally {
       running = false;
