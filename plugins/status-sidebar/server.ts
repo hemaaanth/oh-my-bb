@@ -1120,6 +1120,19 @@ export default async function plugin(bb: BbPluginApi) {
       .trim()
       .slice(0, 180);
   }
+  function replyAsksQuestion(text: string): boolean {
+    const cleaned = text
+      .replace(/```[\s\S]*?```/g, "")
+      .replace(/https?:\/\/\S+/g, "")
+      .replace(/`[^`]*`/g, "");
+    const tail = cleaned
+      .split(/\n+/)
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .slice(-3)
+      .join(" ");
+    return /\?(?:[\s"'”’)\]]|$)/.test(tail);
+  }
   bb.events.on("thread.idle", ({ thread, lastAssistantText }) => {
     void (async () => {
       if (thread.parentThreadId || thread.lifecycleOwnerThreadId) return;
@@ -1148,10 +1161,16 @@ export default async function plugin(bb: BbPluginApi) {
       const taskRuns = await listThreadTaskRuns({ fresh: true }).catch(() => ({ runs: [] }));
       const isFactoryThread = taskRuns.runs.some((run) => run.threadId === thread.id);
       if (!isFactoryThread) {
-        // Keep standalone chats in Needs you even after peeking, until replied/snoozed/dismissed.
-        db.prepare(`INSERT INTO sticky_attention (thread_id, marked_at) VALUES (?, ?)
-          ON CONFLICT(thread_id) DO UPDATE SET marked_at = excluded.marked_at`).run(thread.id, Date.now());
-        publishStickyAttention();
+        if (replyAsksQuestion(lastAssistantText ?? "")) {
+          // Replies that actually ask a question stay sticky in Needs you after peeking.
+          db.prepare(`INSERT INTO sticky_attention (thread_id, marked_at) VALUES (?, ?)
+            ON CONFLICT(thread_id) DO UPDATE SET marked_at = excluded.marked_at`).run(thread.id, Date.now());
+          publishStickyAttention();
+        } else {
+          // Plain informational updates ("Done, pushed") clear naturally when read.
+          const cleared = db.prepare(`DELETE FROM sticky_attention WHERE thread_id = ?`).run(thread.id).changes;
+          if (cleared > 0) publishStickyAttention();
+        }
       }
       if (isFactoryThread) return;
       if (thread.lastReadAt !== null && thread.lastReadAt >= thread.latestAttentionAt) return;

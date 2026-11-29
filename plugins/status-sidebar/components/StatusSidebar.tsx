@@ -522,17 +522,6 @@ export function StatusSidebar({
     return () => window.clearTimeout(timer);
   }, [openingThreadId]);
   const openThread = useStableCallback((threadId: string, split: boolean) => {
-    const clicked = threads.find((t) => t.id === threadId);
-    if (
-      clicked &&
-      clicked.isUnread &&
-      !clicked.parentThreadId &&
-      !clicked.lifecycleOwnerThreadId &&
-      !taskRunsByThreadId.has(threadId)
-    ) {
-      // Peeking at an unread chat keeps it in Needs you until replied, snoozed, or dismissed.
-      stickyAttention.keep(threadId);
-    }
     if (split || threadId === activeThreadId) {
       navigate.toThread(threadId, { split });
       onNavigate();
