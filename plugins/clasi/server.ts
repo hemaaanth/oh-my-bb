@@ -25,10 +25,15 @@ const DESIGN_COPY_CATEGORIES: ReadonlySet<z.infer<typeof napkinCategory>> =
   new Set(["Design", "Copy"]);
 const severity = z.enum(["minor", "major", "blocker"]);
 const SEVERITY_RANK = { minor: 1, major: 2, blocker: 3 } as const;
+const importanceLevel = z.enum(["low", "normal", "high", "critical"]);
+const IMPORTANCE_PRIORITY = { low: 25, normal: 50, high: 75, critical: 95 } as const;
 const lifecycle = z.enum(["open", "resolved", "dismissed"]);
 const safeKey = z.string().min(1).max(80).regex(/^[a-z0-9]+(?:[._-][a-z0-9]+)*$/);
 const safeText = z.string().min(1).max(240).refine(isSafeText, {
   message: "Use one generalized line without paths, source excerpts, or secrets",
+});
+const agentSafeText = z.string().min(1).max(360).refine(isSafeText, {
+  message: "Use one generalized line without file paths, source excerpts, or secrets",
 });
 const scopeRef = z.object({ type: scopeType, id: z.string().min(1).max(120) }).strict();
 
@@ -148,7 +153,7 @@ export default async function plugin(bb: BbPluginApi) {
   const settings = bb.settings.define({
     contextCharacterCap: {
       type: "select", label: "Active context character cap",
-      options: ["1000", "2000", "4000"], default: "2000",
+      options: ["1000", "2000", "4000", "6000"], default: "4000",
     },
     napkinsPerCategory: {
       type: "select", label: "Napkins per category",
@@ -229,9 +234,52 @@ export default async function plugin(bb: BbPluginApi) {
     return { type: "environment", id: thread.environmentId };
   };
 
+  const activeScopesForContext = async (ctx: ToolContext): Promise<ScopeRef[]> => {
+    const scopes: ScopeRef[] = [{ type: "global", id: "global" }];
+    if (ctx.projectId) {
+      scopes.push(projectScopeRef(await bb.sdk.projects.get({ projectId: ctx.projectId, signal: ctx.signal })));
+    }
+    if (ctx.threadId) {
+      const thread = await bb.sdk.threads.get({ threadId: ctx.threadId, signal: ctx.signal }).catch(() => null);
+      if (thread?.environmentId) scopes.push({ type: "environment", id: thread.environmentId });
+    }
+    return scopes;
+  };
+
+  bb.agents.registerTool({
+    name: "clasi_search",
+    description: "Search stored Context, Napkins, and Papercuts (including UUIDs) for the current project, environment, or global scope.",
+    presentation: {
+      label: {
+        pending: "Searching Clasi memory",
+        completed: "Searched Clasi memory",
+      },
+      icon: { glyph: "Search" },
+    },
+    parameters: z.object({
+      query: z.string().max(200).optional(),
+      type: z.enum(["all", "context", "napkin", "papercut"]).default("all"),
+      scope: z.enum(["all", "global", "project", "environment"]).default("all"),
+      lifecycle: z.enum(["open", "resolved", "dismissed", "all"]).default("open"),
+      limit: z.number().int().min(1).max(25).default(10),
+    }).strict(),
+    async execute(input, ctx) {
+      const allScopes = await activeScopesForContext(ctx);
+      const targetScopes = input.scope === "all"
+        ? allScopes
+        : allScopes.filter((s) => s.type === input.scope);
+      const results = searchStore(db, targetScopes, input);
+      return JSON.stringify({
+        query: input.query ?? "",
+        scopesSearched: targetScopes.map((s) => s.type),
+        count: results.length,
+        results,
+      });
+    },
+  });
   bb.agents.registerTool({
     name: "clasi_remember_context",
-    description: "Remember one durable generalized fact or preference at global, project, or environment scope.",
+    description: "Remember one durable generalized fact or preference at global, project, or environment scope. Prefer importance (low|normal|high|critical).",
     instructions: PRIVACY_INSTRUCTIONS,
     presentation: {
       label: {
@@ -241,14 +289,21 @@ export default async function plugin(bb: BbPluginApi) {
       icon: { glyph: "Brain" },
     },
     parameters: z.object({
-      scope: scopeType, logicalKey: safeKey, kind: contextKind, value: safeText,
-      priority: z.number().int().min(0).max(100).default(50),
+      scope: scopeType, logicalKey: safeKey, kind: contextKind, value: agentSafeText,
+      importance: importanceLevel.optional(),
+      priority: z.number().int().min(0).max(100).optional(),
       topic: contextTopic.default("engineering"),
     }).strict(),
     async execute(input, ctx) {
+      const scope = await targetScope(input.scope, ctx);
+      const priority = resolveAgentPriority(input.importance, input.priority);
       const record = store.saveContext({
-        ...input,
-        scope: await targetScope(input.scope, ctx),
+        scope,
+        logicalKey: input.logicalKey,
+        kind: input.kind,
+        value: input.value,
+        priority,
+        topic: input.topic,
         sourceThreadId: ctx.threadId,
         consentRef: null,
       });
@@ -257,7 +312,7 @@ export default async function plugin(bb: BbPluginApi) {
   });
   bb.agents.registerTool({
     name: "clasi_remember_napkin",
-    description: "Create or reinforce a short reusable working lesson.",
+    description: "Create or reinforce a short reusable working lesson. Prefer project scope unless cross-repo, and use importance (low|normal|high|critical).",
     instructions: PRIVACY_INSTRUCTIONS,
     presentation: {
       label: {
@@ -268,21 +323,41 @@ export default async function plugin(bb: BbPluginApi) {
     },
     parameters: z.object({
       scope: scopeType, logicalKey: safeKey, category: napkinCategory,
-      situation: safeText, action: safeText,
-      priority: z.number().int().min(0).max(100).default(50),
+      situation: agentSafeText, action: agentSafeText,
+      importance: importanceLevel.optional(),
+      priority: z.number().int().min(0).max(100).optional(),
     }).strict(),
     async execute(input, ctx) {
+      const scope = await targetScope(input.scope, ctx);
+      const priority = resolveAgentPriority(input.importance, input.priority);
+      const existingInScope = store.listNapkins(scope);
+      const similarExisting = findSimilarNapkins(
+        existingInScope,
+        `${input.logicalKey} ${input.situation} ${input.action}`,
+        input.logicalKey,
+      );
       const record = store.saveNapkin({
-        ...input,
-        scope: await targetScope(input.scope, ctx),
+        scope,
+        logicalKey: input.logicalKey,
+        category: input.category,
+        situation: input.situation,
+        action: input.action,
+        priority,
         sourceThreadId: ctx.threadId,
       });
-      return JSON.stringify({ status: "saved", record });
+      return JSON.stringify({
+        status: "saved",
+        record,
+        ...(similarExisting.length ? {
+          similarExisting,
+          hint: "Similar lessons already exist in this scope. Reuse an existing logicalKey next time to reinforce instead of duplicating.",
+        } : {}),
+      });
     },
   });
   bb.agents.registerTool({
     name: "clasi_mark_napkin_hit",
-    description: "Record that an injected napkin materially helped the current task.",
+    description: "Record that an injected napkin from a previous session materially helped the current task.",
     presentation: {
       label: {
         pending: "Recording lesson use",
@@ -292,7 +367,15 @@ export default async function plugin(bb: BbPluginApi) {
       suppress: true,
     },
     parameters: z.object({ id: z.string().uuid() }).strict(),
-    execute({ id }) {
+    execute({ id }, ctx) {
+      const existing = getNapkin(db, id);
+      if (existing.sourceThreadId && existing.sourceThreadId === ctx.threadId) {
+        return JSON.stringify({
+          status: "ignored",
+          reason: "Napkin was created in this same thread; hits only count cross-session reuse.",
+          record: existing,
+        });
+      }
       return JSON.stringify({ status: "updated", record: store.markHit(id) });
     },
   });
@@ -308,21 +391,35 @@ export default async function plugin(bb: BbPluginApi) {
       icon: { glyph: "Bug" },
     },
     parameters: z.object({
-      scope: scopeType, fingerprint: safeKey, summary: safeText, severity,
-      prevention: safeText, acceptanceCondition: safeText,
+      scope: scopeType, fingerprint: safeKey, summary: agentSafeText, severity,
+      prevention: agentSafeText, acceptanceCondition: agentSafeText,
     }).strict(),
     async execute(input, ctx) {
+      const scope = await targetScope(input.scope, ctx);
+      const existingOpen = store.listPapercuts(scope).filter((p) => p.lifecycle === "open");
+      const similarExisting = findSimilarPapercuts(
+        existingOpen,
+        `${input.fingerprint} ${input.summary} ${input.prevention}`,
+        input.fingerprint,
+      );
       const record = store.savePapercut({
         ...input,
-        scope: await targetScope(input.scope, ctx),
+        scope,
         sourceThreadId: ctx.threadId,
       });
-      return JSON.stringify({ status: "saved", record });
+      return JSON.stringify({
+        status: "saved",
+        record,
+        ...(similarExisting.length ? {
+          similarExisting,
+          hint: "Similar open papercuts already exist in this scope. Reuse an existing fingerprint to reinforce instead of duplicating.",
+        } : {}),
+      });
     },
   });
   bb.agents.registerTool({
     name: "clasi_update_papercut",
-    description: "Resolve, dismiss, or reopen a known papercut.",
+    description: "Resolve, dismiss, or reopen a known papercut. Use clasi_search(type='papercut') to find its UUID.",
     presentation: {
       label: {
         pending: "Updating workflow papercut",
@@ -352,6 +449,7 @@ export default async function plugin(bb: BbPluginApi) {
     ];
     return {
       tools: [
+        "clasi_search",
         "clasi_remember_context",
         "clasi_remember_napkin",
         "clasi_mark_napkin_hit",
@@ -365,6 +463,7 @@ export default async function plugin(bb: BbPluginApi) {
         Number(currentSettings.contextCharacterCap),
         Number(currentSettings.napkinsPerCategory),
         Number(currentSettings.designCopyReserve),
+        context.thread.title,
       ),
     };
   });
@@ -376,6 +475,7 @@ export default async function plugin(bb: BbPluginApi) {
       { name: "status", summary: "Show record counts", usage: "bb clasi status" },
       { name: "list", summary: "List one scope", usage: "bb clasi list [global|project:<id>|environment:<id>]" },
       { name: "remove", summary: "Delete a record", usage: "bb clasi remove <context|napkin|papercut> <uuid> --confirm" },
+      { name: "prune", summary: "Remove stale unused napkins", usage: "bb clasi prune [--days 60] [--confirm]" },
     ],
     async run(argv, ctx) {
       const command = argv[0] ?? "status";
@@ -400,7 +500,31 @@ export default async function plugin(bb: BbPluginApi) {
         }
         return { exitCode: 0, stdout: `${JSON.stringify({ removed: store.remove(parsedType.data, id.data) })}\n` };
       }
-      return { exitCode: 2, stderr: "usage: bb clasi <status|list|remove>\n" };
+      if (command === "prune") {
+        const daysIndex = argv.indexOf("--days");
+        const days = daysIndex >= 0 ? Number(argv[daysIndex + 1]) : 60;
+        if (!Number.isFinite(days) || days < 1) {
+          return { exitCode: 2, stderr: "usage: bb clasi prune [--days <positive-number>] [--confirm]\n" };
+        }
+        const cutoff = Date.now() - Math.floor(days * 86_400_000);
+        const confirmed = argv.includes("--confirm");
+        const staleCount = (db.prepare(`
+          SELECT count(*) AS count FROM napkins
+          WHERE hit_count = 0 AND recurrence = 1 AND updated_at < ?
+        `).get(cutoff) as { count: number }).count;
+        if (!confirmed) {
+          return {
+            exitCode: 0,
+            stdout: `${JSON.stringify({ dryRun: true, days, staleNapkins: staleCount, hint: "Re-run with --confirm to delete stale unused napkins." }, null, 2)}\n`,
+          };
+        }
+        const deleted = db.prepare(`
+          DELETE FROM napkins WHERE hit_count = 0 AND recurrence = 1 AND updated_at < ?
+        `).run(cutoff).changes;
+        if (deleted > 0) changed();
+        return { exitCode: 0, stdout: `${JSON.stringify({ dryRun: false, days, deleted }, null, 2)}\n` };
+      }
+      return { exitCode: 2, stderr: "usage: bb clasi <status|list|remove|prune>\n" };
     },
   });
 
@@ -525,10 +649,20 @@ function createStore(db: Db, changed: () => void) {
   };
 }
 
-export function buildActiveView(db: Db, scopes: ScopeRef[], cap = 2000, perCategory = 3, designCopyReserve = 400): string {
+export function buildActiveView(
+  db: Db,
+  scopes: ScopeRef[],
+  cap = 4000,
+  perCategory = 3,
+  designCopyReserve = 400,
+  threadTitle: string | null = null,
+): string {
   const placeholders = scopes.map(() => "(?, ?)").join(", ");
   const args = scopes.flatMap((scope) => [scope.type, scope.id]);
   const precedence = new Map(scopes.map((scope, index) => [`${scope.type}:${scope.id}`, index]));
+  const scopeRank = (row: { scope_type: ScopeType; scope_id: string }) =>
+    precedence.get(`${row.scope_type}:${row.scope_id}`) ?? -1;
+
   // Audit columns (source_thread_id, consent_ref) are intentionally never selected here:
   // provenance and consent metadata must never reach injected instructions.
   const contextRows = db.prepare(`
@@ -545,20 +679,17 @@ export function buildActiveView(db: Db, scopes: ScopeRef[], cap = 2000, perCateg
 
   const chooseSpecific = <T extends { scope_type: ScopeType; scope_id: string; logical_key: string }>(rows: T[]) => {
     const selected = new Map<string, T>();
-    for (const row of rows.sort((a, b) =>
-      (precedence.get(`${a.scope_type}:${a.scope_id}`) ?? -1) - (precedence.get(`${b.scope_type}:${b.scope_id}`) ?? -1))) {
+    for (const row of rows.sort((a, b) => scopeRank(a) - scopeRank(b))) {
       selected.set(row.logical_key, row);
     }
     return [...selected.values()];
   };
-  const allContexts = chooseSpecific(contextRows).sort((a, b) => b.priority - a.priority || b.updated_at - a.updated_at);
+  const allContexts = chooseSpecific(contextRows);
   const allNapkins = chooseSpecific(napkinRows);
-  // Design/copy records render inside a fixed reserve carved from the cap; every
-  // other topic (engineering, workflow) shares the remainder and renders exactly
-  // as the pre-topic algorithm did. With no design/copy records the reserve is
-  // not carved, so the output stays byte-identical to the pre-topic build.
   const contexts = allContexts.filter((row) => !DESIGN_COPY_TOPICS.has(row.topic));
-  const designCopyContexts = allContexts.filter((row) => DESIGN_COPY_TOPICS.has(row.topic));
+  const designCopyContexts = allContexts
+    .filter((row) => DESIGN_COPY_TOPICS.has(row.topic))
+    .sort((a, b) => scopeRank(b) - scopeRank(a) || b.priority - a.priority || b.updated_at - a.updated_at);
   const napkins = allNapkins.filter((row) => !DESIGN_COPY_CATEGORIES.has(row.category));
   const designCopyNapkins = allNapkins.filter((row) => DESIGN_COPY_CATEGORIES.has(row.category));
   const hasDesignCopy = designCopyContexts.length > 0 || designCopyNapkins.length > 0;
@@ -569,51 +700,363 @@ export function buildActiveView(db: Db, scopes: ScopeRef[], cap = 2000, perCateg
   const sections = [
     "# Clasi active context",
     "Current user instructions and repository state remain authoritative.",
-    `Open papercuts: ${counts.blocker} blocker, ${counts.major} major, ${counts.minor} minor.`,
+    `Open papercuts: ${counts.blocker} blocker, ${counts.major} major, ${counts.minor} minor. Use clasi_search to look up past lessons or open papercut UUIDs.`,
     "Before completing non-trivial work, evaluate whether a generalized fact, preference, reusable lesson, or recurring fixable friction emerged. If yes, use the matching Clasi tool once; otherwise retain nothing.",
   ];
-  const napkinSection = <T extends NapkinRow>(rows: T[], category: string, lines: string[]) => {
-    const selected = rows
-      .filter((row) => row.category === category)
-      .sort((a, b) => b.priority - a.priority || b.recurrence - a.recurrence || b.hit_count - a.hit_count)
-      .slice(0, perCategory);
-    if (!selected.length) return;
-    lines.push(`\n## Napkin: ${category}`);
-    for (const row of selected) lines.push(`- [${row.id}] When ${row.situation}; do ${row.action}`);
-  };
-  const lines: string[] = [];
-  if (contexts.length) {
-    lines.push("\n## Context");
-    for (const row of contexts) lines.push(`- [${row.scope_type}] ${row.logical_key}: ${row.value}`);
+  const header = `${sections.join("\n")}\n`;
+  const bodyBudget = Math.max(0, effectiveCap - header.length);
+
+  // Split Context into project/environment vs global so global rules can never starve project rules.
+  const scopedContextLines = contexts
+    .filter((row) => row.scope_type !== "global")
+    .sort((a, b) => scopeRank(b) - scopeRank(a) || b.priority - a.priority || b.updated_at - a.updated_at)
+    .map((row) => `- [${row.scope_type}] ${row.logical_key}: ${row.value}`);
+  const globalContextLines = contexts
+    .filter((row) => row.scope_type === "global")
+    .sort((a, b) => b.priority - a.priority || b.updated_at - a.updated_at)
+    .map((row) => `- [${row.scope_type}] ${row.logical_key}: ${row.value}`);
+
+  // Build Napkin lines: task-matched lessons first (when threadTitle is available),
+  // then category sections sorted by scope specificity -> priority -> hits -> recurrence.
+  const napkinLines: string[] = [];
+  const usedNapkinIds = new Set<string>();
+  const titleTokens = threadTitle ? tokenize(threadTitle) : new Set<string>();
+  if (titleTokens.size > 0 && napkins.length > 0) {
+    const matched = napkins
+      .map((row) => ({
+        row,
+        score: scoreQueryMatch(titleTokens, `${row.logical_key} ${row.category} ${row.situation} ${row.action}`),
+      }))
+      .filter((entry) => entry.score > 0)
+      .sort((a, b) =>
+        b.score - a.score
+        || scopeRank(b.row) - scopeRank(a.row)
+        || b.row.priority - a.row.priority
+        || b.row.hit_count - a.row.hit_count
+        || b.row.recurrence - a.row.recurrence
+        || b.row.updated_at - a.row.updated_at)
+      .slice(0, Math.max(perCategory, 4));
+    if (matched.length > 0) {
+      napkinLines.push("\n## Napkin: Relevant to this thread");
+      for (const { row } of matched) {
+        usedNapkinIds.add(row.id);
+        napkinLines.push(`- [${row.id}] (${row.scope_type}) When ${row.situation}; do ${row.action}`);
+      }
+    }
   }
+  const sortNapkins = <T extends NapkinRow & { scope_type: ScopeType; scope_id: string }>(rows: T[]) =>
+    rows.sort((a, b) =>
+      scopeRank(b) - scopeRank(a)
+      || b.priority - a.priority
+      || b.hit_count - a.hit_count
+      || b.recurrence - a.recurrence
+      || b.updated_at - a.updated_at);
+  const remainingNapkins = napkins.filter((row) => !usedNapkinIds.has(row.id));
   for (const category of napkinCategory.options) {
     if (DESIGN_COPY_CATEGORIES.has(category)) continue;
-    napkinSection(napkins, category, lines);
+    const selected = sortNapkins(remainingNapkins.filter((row) => row.category === category)).slice(0, perCategory);
+    if (!selected.length) continue;
+    napkinLines.push(`\n## Napkin: ${category}`);
+    for (const row of selected) {
+      napkinLines.push(`- [${row.id}] When ${row.situation}; do ${row.action}`);
+    }
   }
-  let result = `${sections.join("\n")}\n`;
-  for (const line of lines) {
-    if (result.length + line.length + 1 > effectiveCap) break;
-    result += `${line}\n`;
+
+  // Allocate bodyBudget across 3 dedicated boxes (Project Context 30%, Global Context 30%, Napkins 40%)
+  // with rollover so unused space in one box flows to the others.
+  const boxes = [
+    { key: "projectCtx", weight: 0.30, header: "\n## Project context", lines: scopedContextLines },
+    { key: "globalCtx", weight: 0.30, header: "\n## Context", lines: globalContextLines },
+    { key: "napkins", weight: 0.40, header: "", lines: napkinLines },
+  ];
+  const activeBoxes = boxes.filter((box) => box.lines.length > 0);
+  const totalWeight = activeBoxes.reduce((sum, box) => sum + box.weight, 0);
+  const renderedByKey = new Map<string, string>();
+  let remainingBudget = bodyBudget;
+
+  // First pass: give each active box its reserved share.
+  const shares = new Map<string, number>();
+  for (const box of activeBoxes) {
+    shares.set(box.key, Math.floor((bodyBudget * box.weight) / totalWeight));
+  }
+  const takenLines = new Map<string, string[]>();
+  const remainingLines = new Map<string, string[]>();
+  for (const box of activeBoxes) {
+    const share = shares.get(box.key) ?? 0;
+    const { taken, rest, used } = takeLinesWithinBudget(box.header, box.lines, share);
+    takenLines.set(box.key, taken);
+    remainingLines.set(box.key, rest);
+    remainingBudget -= used;
+  }
+
+  // Second pass: roll unused budget into Project Context -> Napkins -> Global Context.
+  for (const key of ["projectCtx", "napkins", "globalCtx"]) {
+    if (remainingBudget <= 0) break;
+    const rest = remainingLines.get(key);
+    if (!rest || rest.length === 0) continue;
+    const box = boxes.find((b) => b.key === key)!;
+    const alreadyHasHeader = (takenLines.get(key)?.length ?? 0) > 0;
+    const { taken, used } = takeLinesWithinBudget(alreadyHasHeader ? "" : box.header, rest, remainingBudget);
+    if (taken.length > 0) {
+      takenLines.set(key, [...(takenLines.get(key) ?? []), ...taken]);
+      remainingBudget -= used;
+    }
+  }
+
+  for (const box of activeBoxes) {
+    const taken = takenLines.get(box.key) ?? [];
+    if (taken.length === 0) continue;
+    const prefix = box.header ? `${box.header}\n` : "";
+    renderedByKey.set(box.key, `${prefix}${taken.join("\n")}\n`);
+  }
+
+  let result = header;
+  for (const key of ["projectCtx", "globalCtx", "napkins"]) {
+    const chunk = renderedByKey.get(key);
+    if (chunk) result += chunk;
   }
 
   if (hasDesignCopy) {
-    const designCopyLines: string[] = [];
+    const designCopyContextLines: string[] = [];
     for (const topic of ["design", "copy"] as const) {
       const rows = designCopyContexts.filter((row) => row.topic === topic);
       if (!rows.length) continue;
-      designCopyLines.push(`\n## ${topic === "design" ? "Design" : "Copy"} context`);
-      for (const row of rows) designCopyLines.push(`- [${row.scope_type}] ${row.logical_key}: ${row.value}`);
+      designCopyContextLines.push(`\n## ${topic === "design" ? "Design" : "Copy"} context`);
+      for (const row of rows) designCopyContextLines.push(`- [${row.scope_type}] ${row.logical_key}: ${row.value}`);
     }
-    napkinSection(designCopyNapkins, "Design", designCopyLines);
-    napkinSection(designCopyNapkins, "Copy", designCopyLines);
+    const designCopyNapkinLines: string[] = [];
+    for (const cat of ["Design", "Copy"] as const) {
+      const selected = sortNapkins(designCopyNapkins.filter((row) => row.category === cat)).slice(0, perCategory);
+      if (!selected.length) continue;
+      designCopyNapkinLines.push(`\n## Napkin: ${cat}`);
+      for (const row of selected) designCopyNapkinLines.push(`- [${row.id}] When ${row.situation}; do ${row.action}`);
+    }
+    const dcLines = [...designCopyContextLines, ...designCopyNapkinLines];
     let remaining = designCopyReserve;
-    for (const line of designCopyLines) {
+    for (const line of dcLines) {
       if (line.length + 1 > remaining) break;
       result += `${line}\n`;
       remaining -= line.length + 1;
     }
   }
   return result;
+}
+
+function takeLinesWithinBudget(header: string, lines: string[], budget: number) {
+  const taken: string[] = [];
+  let used = 0;
+  const headerCost = header ? header.length + 1 : 0;
+  let index = 0;
+  for (; index < lines.length; index += 1) {
+    const line = lines[index]!;
+    const cost = (taken.length === 0 ? headerCost : 0) + line.length + 1;
+    if (used + cost > budget) break;
+    used += cost;
+    taken.push(line);
+  }
+  return { taken, rest: lines.slice(index), used };
+}
+
+function resolveAgentPriority(
+  importance?: z.infer<typeof importanceLevel>,
+  priority?: number,
+): number {
+  if (importance) return IMPORTANCE_PRIORITY[importance];
+  if (priority === undefined) return 50;
+  // Normalize common 1-10 scale mistakes to 10-100 on agent tool calls.
+  if (priority >= 1 && priority <= 10) return priority * 10;
+  return priority;
+}
+
+const STOPWORDS = new Set([
+  "the", "and", "for", "with", "that", "this", "from", "when", "then", "into",
+  "only", "your", "have", "must", "does", "will", "should", "instead", "without",
+  "using", "check", "make", "sure", "before", "after", "about", "there", "their",
+  "what", "which", "where", "while", "task", "work",
+]);
+
+function tokenize(text: string): Set<string> {
+  const matches = text.toLowerCase().match(/[a-z0-9]{3,}/g) ?? [];
+  const tokens = new Set<string>();
+  for (const word of matches) {
+    if (!STOPWORDS.has(word)) tokens.add(word);
+  }
+  return tokens;
+}
+
+function jaccard(a: Set<string>, b: Set<string>): number {
+  if (a.size === 0 || b.size === 0) return 0;
+  let intersection = 0;
+  for (const token of a) {
+    if (b.has(token)) intersection += 1;
+  }
+  const union = a.size + b.size - intersection;
+  return union === 0 ? 0 : intersection / union;
+}
+
+function scoreQueryMatch(queryTokens: Set<string>, text: string): number {
+  if (queryTokens.size === 0) return 0;
+  const textTokens = tokenize(text);
+  let hits = 0;
+  for (const token of queryTokens) {
+    if (textTokens.has(token)) hits += 1;
+  }
+  return hits;
+}
+
+function findSimilarNapkins(
+  rows: Array<{ id: string; logicalKey: string; situation: string; action: string }>,
+  candidateText: string,
+  excludeKey: string,
+) {
+  const candidateTokens = tokenize(candidateText);
+  return rows
+    .filter((row) => row.logicalKey !== excludeKey)
+    .map((row) => ({
+      id: row.id,
+      logicalKey: row.logicalKey,
+      situation: row.situation,
+      similarity: Math.round(jaccard(candidateTokens, tokenize(`${row.logicalKey} ${row.situation} ${row.action}`)) * 100) / 100,
+    }))
+    .filter((item) => item.similarity >= 0.35)
+    .sort((a, b) => b.similarity - a.similarity)
+    .slice(0, 3);
+}
+
+function findSimilarPapercuts(
+  rows: Array<{ id: string; fingerprint: string; summary: string; prevention: string }>,
+  candidateText: string,
+  excludeFingerprint: string,
+) {
+  const candidateTokens = tokenize(candidateText);
+  return rows
+    .filter((row) => row.fingerprint !== excludeFingerprint)
+    .map((row) => ({
+      id: row.id,
+      fingerprint: row.fingerprint,
+      summary: row.summary,
+      similarity: Math.round(jaccard(candidateTokens, tokenize(`${row.fingerprint} ${row.summary} ${row.prevention}`)) * 100) / 100,
+    }))
+    .filter((item) => item.similarity >= 0.35)
+    .sort((a, b) => b.similarity - a.similarity)
+    .slice(0, 3);
+}
+
+function searchStore(
+  db: Db,
+  scopes: ScopeRef[],
+  input: {
+    query?: string;
+    type: "all" | "context" | "napkin" | "papercut";
+    lifecycle: "open" | "resolved" | "dismissed" | "all";
+    limit: number;
+  },
+) {
+  if (scopes.length === 0) return [];
+  const placeholders = scopes.map(() => "(?, ?)").join(", ");
+  const args = scopes.flatMap((scope) => [scope.type, scope.id]);
+  const precedence = new Map(scopes.map((scope, index) => [`${scope.type}:${scope.id}`, index]));
+  const queryText = (input.query ?? "").trim().toLowerCase();
+  const queryTokens = queryText ? tokenize(queryText) : new Set<string>();
+  const matches: Array<{ score: number; scopeRank: number; tieBreak: number; record: Record<string, unknown> }> = [];
+
+  if (input.type === "all" || input.type === "context") {
+    const rows = db.prepare(`
+      SELECT scope_type, scope_id, id, logical_key, kind, value, priority, topic, updated_at
+      FROM contexts WHERE (scope_type, scope_id) IN (${placeholders})
+    `).all(...args) as Array<ContextRow & { scope_type: ScopeType; scope_id: string }>;
+    for (const row of rows) {
+      const hay = `${row.logical_key} ${row.topic} ${row.value}`;
+      const score = queryText
+        ? scoreQueryMatch(queryTokens, hay) + (hay.toLowerCase().includes(queryText) ? 2 : 0)
+        : 1;
+      if (queryText && score === 0) continue;
+      matches.push({
+        score,
+        scopeRank: precedence.get(`${row.scope_type}:${row.scope_id}`) ?? 0,
+        tieBreak: row.priority * 1000 + Math.floor(row.updated_at / 1_000_000),
+        record: {
+          type: "context",
+          id: row.id,
+          scope: row.scope_type,
+          logicalKey: row.logical_key,
+          kind: row.kind,
+          topic: row.topic,
+          priority: row.priority,
+          value: row.value,
+        },
+      });
+    }
+  }
+
+  if (input.type === "all" || input.type === "napkin") {
+    const rows = db.prepare(`
+      SELECT scope_type, scope_id, id, logical_key, category, priority, recurrence, hit_count, situation, action, updated_at
+      FROM napkins WHERE (scope_type, scope_id) IN (${placeholders})
+    `).all(...args) as Array<NapkinRow & { scope_type: ScopeType; scope_id: string }>;
+    for (const row of rows) {
+      const hay = `${row.logical_key} ${row.category} ${row.situation} ${row.action}`;
+      const score = queryText
+        ? scoreQueryMatch(queryTokens, hay) + (hay.toLowerCase().includes(queryText) ? 2 : 0)
+        : 1;
+      if (queryText && score === 0) continue;
+      matches.push({
+        score,
+        scopeRank: precedence.get(`${row.scope_type}:${row.scope_id}`) ?? 0,
+        tieBreak: row.priority * 1000 + row.hit_count * 200 + row.recurrence * 100,
+        record: {
+          type: "napkin",
+          id: row.id,
+          scope: row.scope_type,
+          logicalKey: row.logical_key,
+          category: row.category,
+          priority: row.priority,
+          recurrence: row.recurrence,
+          hitCount: row.hit_count,
+          situation: row.situation,
+          action: row.action,
+        },
+      });
+    }
+  }
+
+  if (input.type === "all" || input.type === "papercut") {
+    const lifecycleFilter = input.lifecycle === "all" ? "" : "AND lifecycle = ?";
+    const pcArgs = input.lifecycle === "all" ? args : [...args, input.lifecycle];
+    const rows = db.prepare(`
+      SELECT scope_type, scope_id, id, fingerprint, summary, severity, prevention, acceptance_condition, lifecycle, recurrence, updated_at
+      FROM papercuts WHERE (scope_type, scope_id) IN (${placeholders}) ${lifecycleFilter}
+    `).all(...pcArgs) as Array<PapercutRow & { scope_type: ScopeType; scope_id: string }>;
+    for (const row of rows) {
+      const hay = `${row.fingerprint} ${row.summary} ${row.prevention} ${row.acceptance_condition}`;
+      const score = queryText
+        ? scoreQueryMatch(queryTokens, hay) + (hay.toLowerCase().includes(queryText) ? 2 : 0)
+        : 1;
+      if (queryText && score === 0) continue;
+      matches.push({
+        score,
+        scopeRank: precedence.get(`${row.scope_type}:${row.scope_id}`) ?? 0,
+        tieBreak: SEVERITY_RANK[row.severity] * 10_000 + row.recurrence * 100,
+        record: {
+          type: "papercut",
+          id: row.id,
+          scope: row.scope_type,
+          fingerprint: row.fingerprint,
+          severity: row.severity,
+          lifecycle: row.lifecycle,
+          recurrence: row.recurrence,
+          summary: row.summary,
+          prevention: row.prevention,
+          acceptanceCondition: row.acceptance_condition,
+        },
+      });
+    }
+  }
+
+  return matches
+    .sort((a, b) => b.score - a.score || b.scopeRank - a.scopeRank || b.tieBreak - a.tieBreak)
+    .slice(0, input.limit)
+    .map((item) => item.record);
 }
 
 function rememberScope(db: Db, scope: ScopeRef, label: string, parentId: string | null) {
@@ -728,7 +1171,7 @@ function canonicalGitRemote(remote: string): string {
 
 function isSafeText(value: string) {
   if (/\r|\n/.test(value)) return false;
-  if (/(?:^|\s)(?:\/[^\s]+|[A-Za-z]:\\[^\s]+)/.test(value)) return false;
+  if (/(?:^|\s)(?:\/[^\s/]+\/[^\s]+|[A-Za-z]:\\[^\s]+)/.test(value)) return false;
   return !/(?:BEGIN [A-Z ]*PRIVATE KEY|\b(?:gh[pousr]_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9]{20,}|AKIA[A-Z0-9]{16})\b|(?:password|token|secret)\s*[:=]\s*\S+)/i.test(value);
 }
 

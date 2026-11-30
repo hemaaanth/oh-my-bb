@@ -33,7 +33,7 @@ test("project Context shadows the same global key in injected instructions", asy
   assert.match(resolved.instructions!, /package-manager: Use pnpm\./);
   assert.doesNotMatch(resolved.instructions!, /Use npm\./);
   assert.deepEqual(resolved.skills, ["clasi"]);
-  assert.equal(resolved.tools.length, 5);
+  assert.equal(resolved.tools.length, 6);
   assert.match(resolved.instructions!, /Before completing non-trivial work/);
 });
 
@@ -235,7 +235,7 @@ test("engineering guidance includes scoped context and usable Napkin IDs", async
 test("engineering context honors its character cap in priority order", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "clasi", agentSkillIds: ["clasi"] });
   await plugin(bb);
-  for (let index = 1; index <= 14; index += 1) {
+  for (let index = 1; index <= 35; index += 1) {
     await harness.behavior.callRpc("saveContext", {
       scope: { type: "global", id: "global" },
       logicalKey: `note-${String(index).padStart(2, "0")}`, kind: "fact",
@@ -245,9 +245,9 @@ test("engineering context honors its character cap in priority order", async () 
 
   const resolved = await harness.behavior.resolveAgentConfiguration(configuration);
   const instructions = resolved.instructions!;
-  assert.ok(instructions.length <= 2000);
-  assert.match(instructions, /note-12/);
-  assert.doesNotMatch(instructions, /note-13/);
+  assert.ok(instructions.length <= 4000);
+  assert.match(instructions, /note-01/);
+  assert.doesNotMatch(instructions, /note-35/);
 });
 
 test("unsafe retained text is rejected at the RPC boundary", async () => {
@@ -387,7 +387,7 @@ test("a design flood cannot push engineering context below cap minus the reserve
   }
   assert.match(instructions, /## Design context/);
   assert.match(instructions, /design-1:/);
-  assert.ok(instructions.length <= 2000);
+  assert.ok(instructions.length <= 4000);
   assert.doesNotMatch(instructions, /thread-flood/);
   assert.doesNotMatch(instructions, /pin-\d/);
 });
@@ -601,4 +601,168 @@ test("thread activation never reads repository files and retained Napkins surviv
   } finally {
     await reloaded.harness.lifecycle.dispose();
   }
+});
+
+test("global context flood never starves project context or project napkins", async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: "clasi", agentSkillIds: ["clasi"] });
+  await plugin(bb);
+  for (let index = 1; index <= 30; index += 1) {
+    await harness.behavior.callRpc("saveContext", {
+      scope: { type: "global", id: "global" },
+      logicalKey: `global-rule-${String(index).padStart(2, "0")}`, kind: "preference",
+      value: overCapValue(index), priority: 95,
+    });
+  }
+  await harness.behavior.callRpc("saveContext", {
+    scope: { type: "project", id: "project-1" },
+    logicalKey: "proj-rule", kind: "fact",
+    value: "Project rule must remain visible even when global rules overflow.", priority: 50,
+  });
+  await harness.behavior.callRpc("saveNapkin", {
+    scope: { type: "project", id: "project-1" },
+    logicalKey: "proj-lesson", category: "Validation",
+    situation: "running smoke checks in this repo", action: "verify the rendered output before handoff",
+    priority: 50,
+  });
+
+  const resolved = await harness.behavior.resolveAgentConfiguration(configuration);
+  const instructions = resolved.instructions!;
+  assert.ok(instructions.length <= 4000);
+  assert.match(instructions, /## Project context/);
+  assert.match(instructions, /proj-rule: Project rule must remain visible/);
+  assert.match(instructions, /## Napkin: Validation/);
+  assert.match(instructions, /verify the rendered output before handoff/);
+});
+
+test("thread title surfaces matching napkins first in Relevant to this thread", async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: "clasi", agentSkillIds: ["clasi"] });
+  await plugin(bb);
+  await harness.behavior.callRpc("saveNapkin", {
+    scope: { type: "project", id: "project-1" },
+    logicalKey: "electron-mcp-worker", category: "Validation",
+    situation: "Electron worker subprocess exposes no MCP tools",
+    action: "launch helper in Node mode and verify live tool registration",
+    priority: 50,
+  });
+  await harness.behavior.callRpc("saveNapkin", {
+    scope: { type: "project", id: "project-1" },
+    logicalKey: "unrelated-high-priority", category: "Execution",
+    situation: "formatting release notes for weekly builds",
+    action: "group changes by user impact",
+    priority: 95,
+  });
+
+  const resolved = await harness.behavior.resolveAgentConfiguration({
+    ...configuration,
+    thread: { ...configuration.thread, title: "Debug Electron MCP worker tools" },
+  });
+  const instructions = resolved.instructions!;
+  assert.match(instructions, /## Napkin: Relevant to this thread/);
+  const relPos = instructions.indexOf("launch helper in Node mode");
+  const otherPos = instructions.indexOf("group changes by user impact");
+  assert.ok(relPos > 0 && (otherPos === -1 || relPos < otherPos));
+});
+
+test("clasi_search finds napkins and open papercuts with UUIDs across active scopes", async () => {
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "clasi",
+    agentSkillIds: ["clasi"],
+    sdk: {
+      projects: {
+        get: async () => ({
+          id: "project-1", kind: "standard" as const, name: "Project One",
+          gitRemoteUrl: null, createdAt: 1, updatedAt: 1, sources: [],
+        }),
+      },
+      threads: {
+        get: async () => makeThreadResponse({
+          id: "thread-search", projectId: "project-1", environmentId: "environment-1",
+        }),
+      },
+    },
+  });
+  await plugin(bb);
+  const pc = await harness.behavior.callRpc("savePapercut", {
+    scope: { type: "project", id: "project-1" },
+    fingerprint: "oauth.refresh-race",
+    summary: "Concurrent OAuth refreshes invalidate the active session.",
+    severity: "major",
+    prevention: "Serialize refresh per account.",
+    acceptanceCondition: "Parallel requests share one refresh.",
+  }) as { id: string };
+
+  const raw = await harness.behavior.callAgentTool("clasi_search", {
+    query: "OAuth refresh", type: "papercut", scope: "all",
+  }, { threadId: "thread-search", projectId: "project-1" });
+  const parsed = JSON.parse(raw as string) as {
+    count: number;
+    results: Array<{ id: string; fingerprint: string; type: string }>;
+  };
+  assert.equal(parsed.count, 1);
+  assert.equal(parsed.results[0]?.id, pc.id);
+  assert.equal(parsed.results[0]?.fingerprint, "oauth.refresh-race");
+});
+
+test("importance enum, 1-10 normalization, duplicate hints, route text, and self-hit guard work", async () => {
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "clasi",
+    agentSkillIds: ["clasi"],
+    sdk: {
+      projects: {
+        get: async () => ({
+          id: "project-1", kind: "standard" as const, name: "Project One",
+          gitRemoteUrl: null, createdAt: 1, updatedAt: 1, sources: [],
+        }),
+      },
+    },
+  });
+  await plugin(bb);
+
+  // Importance enum maps cleanly to numeric priority
+  const ctxRaw = await harness.behavior.callAgentTool("clasi_remember_context", {
+    scope: "project", logicalKey: "route-copy-rule", kind: "preference",
+    value: "Keep copy on /multiplexers concise and free of internal jargon.",
+    importance: "critical",
+  }, { threadId: "thread-a", projectId: "project-1" });
+  const ctxSaved = JSON.parse(ctxRaw as string) as { record: { priority: number } };
+  assert.equal(ctxSaved.record.priority, 95);
+
+  // 1-10 priority scale mistake auto-normalizes to 10-100
+  const nap1Raw = await harness.behavior.callAgentTool("clasi_remember_napkin", {
+    scope: "project", logicalKey: "pkill-pattern-self-match", category: "Tooling",
+    situation: "killing processes with pkill inside a compound shell command",
+    action: "use bracket pattern so pkill does not match its own shell command",
+    priority: 9,
+  }, { threadId: "thread-a", projectId: "project-1" });
+  const nap1 = JSON.parse(nap1Raw as string) as { record: { id: string; priority: number } };
+  assert.equal(nap1.record.priority, 90);
+
+  // Similar napkin write returns similarExisting hint
+  const nap2Raw = await harness.behavior.callAgentTool("clasi_remember_napkin", {
+    scope: "project", logicalKey: "pkill-f-self-match", category: "Tooling",
+    situation: "killing a process with pkill inside a compound shell command",
+    action: "use a bracket pattern so pkill does not kill its own shell command",
+    importance: "high",
+  }, { threadId: "thread-b", projectId: "project-1" });
+  const nap2 = JSON.parse(nap2Raw as string) as {
+    record: { priority: number };
+    similarExisting?: Array<{ logicalKey: string }>;
+  };
+  assert.equal(nap2.record.priority, 75);
+  assert.ok(nap2.similarExisting?.some((item) => item.logicalKey === "pkill-pattern-self-match"));
+
+  // Same-thread self-hit is ignored; cross-thread hit increments hitCount
+  const selfHitRaw = await harness.behavior.callAgentTool("clasi_mark_napkin_hit", {
+    id: nap1.record.id,
+  }, { threadId: "thread-a", projectId: "project-1" });
+  const selfHit = JSON.parse(selfHitRaw as string) as { status: string; record: { hitCount: number } };
+  assert.equal(selfHit.status, "ignored");
+  assert.equal(selfHit.record.hitCount, 0);
+
+  const crossHitRaw = await harness.behavior.callAgentTool("clasi_mark_napkin_hit", {
+    id: nap1.record.id,
+  }, { threadId: "thread-b", projectId: "project-1" });
+  const crossHit = JSON.parse(crossHitRaw as string) as { status: string; record: { hitCount: number } };
+  assert.equal(crossHit.status, "updated");
+  assert.equal(crossHit.record.hitCount, 1);
 });
