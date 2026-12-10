@@ -368,6 +368,30 @@ describe("estimateTokens", () => {
     expect(estimateTokens(media)).toBeLessThan(estimateTokens(text(0)) + 4000);
     expect(estimateTokens(text(350_000))).toBeGreaterThan(100_000);
   });
+
+  it("ignores opaque encrypted reasoning, compaction, and thinking signature blobs", () => {
+    const baseResponses = { input: [{ type: "reasoning", id: "rs_1", summary: [{ type: "summary_text", text: "short summary" }] }] };
+    const withEncrypted = {
+      input: [
+        { type: "reasoning", id: "rs_1", summary: [{ type: "summary_text", text: "short summary" }], encrypted_content: "R".repeat(800_000) },
+        { type: "compaction", encrypted_content: "C".repeat(800_000) },
+      ],
+    };
+    expect(estimateTokens(withEncrypted)).toBeLessThan(estimateTokens(baseResponses) + 100);
+
+    const baseMessages = { messages: [{ role: "assistant", content: [{ type: "thinking", thinking: "short thought" }, { type: "text", text: "hi" }] }] };
+    const withSignature = {
+      messages: [{
+        role: "assistant",
+        content: [
+          { type: "thinking", thinking: "short thought", signature: "S".repeat(800_000) },
+          { type: "redacted_thinking", data: "D".repeat(800_000) },
+          { type: "text", text: "hi" },
+        ],
+      }],
+    };
+    expect(estimateTokens(withSignature)).toBeLessThan(estimateTokens(baseMessages) + 100);
+  });
 });
 
 describe("replay identity", () => {

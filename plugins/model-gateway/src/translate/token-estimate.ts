@@ -26,8 +26,9 @@ function countCjk(text: string): number {
 /** Estimated input tokens for an Anthropic Messages (or count_tokens) or Responses body. */
 export function estimateTokens(body: unknown): number {
   let media = 0;
-  // Serialize everything except media payloads (Messages `source`, Responses data URLs);
-  // each media block costs a flat amount.
+  // Serialize everything except media payloads (Messages `source`, Responses data URLs)
+  // and opaque encrypted/signature blobs (`encrypted_content`, `thinking.signature`,
+  // `redacted_thinking.data`).
   const text = JSON.stringify(body ?? {}, (key, value: unknown) => {
     if (value && typeof value === "object" && !Array.isArray(value)) {
       const rec = value as Record<string, unknown>;
@@ -35,6 +36,17 @@ export function estimateTokens(body: unknown): number {
         || (rec.type === "input_image" && typeof rec.image_url === "string")
         || (rec.type === "input_file" && typeof rec.file_data === "string")) {
         media++;
+        return { type: rec.type };
+      }
+      if ((rec.type === "reasoning" || rec.type === "compaction") && typeof rec.encrypted_content === "string") {
+        const { encrypted_content: _, ...rest } = rec;
+        return rest;
+      }
+      if (rec.type === "thinking" && typeof rec.signature === "string") {
+        const { signature: _, ...rest } = rec;
+        return rest;
+      }
+      if (rec.type === "redacted_thinking" && typeof rec.data === "string") {
         return { type: rec.type };
       }
     }

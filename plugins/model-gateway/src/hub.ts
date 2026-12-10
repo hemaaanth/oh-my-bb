@@ -1040,8 +1040,23 @@ export class AccountPoolHub {
     let unavailable = false;
     let waitUntil: number | null = null;
     const waiting = (accounts: readonly Account[], entryModel: string | null) => {
+      const entryFamily = modelFamily(entryModel);
+      const hasWaitingAccount = accounts.some((account) => {
+        if (!account.enabled) return false;
+        const quota = this.options.quotas.get(account.id);
+        if (quota.error !== null) return false;
+        const hold = this.options.routes.holdUntil(account.id);
+        return (
+          (hold !== null && hold > now) ||
+          (quota.heldUntil !== null && quota.heldUntil > now) ||
+          isSharedQuotaExhausted(quota, settings.switchThreshold, now) ||
+          isQuotaExhausted(quota, entryFamily, settings.switchThreshold, now) ||
+          (this.capacity.get(this.capacityProvider(account), modelFor(account))?.retryAt ?? 0) > now
+        );
+      });
+      if (!hasWaitingAccount) return;
       unavailable = true;
-      const until = this.entryResetAt(accounts, rejected, modelFamily(entryModel), modelFor, true);
+      const until = this.entryResetAt(accounts, rejected, entryFamily, modelFor, true);
       if (until !== null) waitUntil = Math.min(waitUntil ?? until, until);
     };
     let served = false;

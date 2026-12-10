@@ -37,6 +37,7 @@ import { createAccountPoolPlugin } from "./server.js";
 import { createClaudeAdapter } from "./upstreams/claude-adapter.js";
 import { createCodexAdapter } from "./upstreams/codex-adapter.js";
 import { EMPTY_QUOTA, HubTokenStore } from "./upstreams/store.js";
+import { encodeReasoningEnvelope } from "./translate/reasoning-envelope.js";
 
 const fakeClaudeCli = fileURLToPath(new URL("./fixtures/native-claude-cli.mjs", import.meta.url));
 const cleanups: Array<() => Promise<void>> = [];
@@ -2351,6 +2352,43 @@ describe("chain failover in the hub", () => {
       const medium = [{ type: "message", role: "user", content: [{ type: "input_text", text: "x".repeat(1_400_000) }] }];
       expect((await post(key, codexBody(medium))).status).toBe(200);
       expect(gw.upstream.attempts).toEqual(["pro-token", "sk-kimi"]);
+    });
+
+    it("does not block ChatGPT fallback on large replayed encrypted_content envelopes", async () => {
+      gw0 = await gateway({ withCodex: true, config: { chains: { "claude-code": ["claude-oauth:*", "chatgpt-oauth:*"] } } });
+      gw0.upstream.maxExhausted = true;
+      gw0.upstream.reply = (who) => (who === "pro-token" ? completed("resp_enc") : undefined);
+      const signature = encodeReasoningEnvelope({ id: "rs_big", enc: "E".repeat(1_200_000) });
+      const turn = {
+        model: "claude-opus-5-5",
+        max_tokens: 1024,
+        messages: [
+          { role: "user", content: "hi" },
+          { role: "assistant", content: [{ type: "thinking", thinking: "brief", signature }, { type: "text", text: "done" }] },
+          { role: "user", content: "follow up" },
+        ],
+      };
+      expect((await post(await gw0.token("claude-code", "thr_enc"), turn, "/v1/messages")).status).toBe(200);
+      expect(gw0.upstream.attempts).toEqual(["max-token", "pro-token"]);
+    });
+
+    it("returns the typed too-long error when earlier entries are in permanent error state", async () => {
+      gw0 = await gateway({ withCodex: true, config: { chains: { "claude-code": ["claude-key:*", "chatgpt-oauth:*"] } } });
+      gw0.upstream.reply = (who) =>
+        who === "key-token"
+          ? new Response(JSON.stringify({ type: "error", error: { type: "authentication_error", message: "invalid x-api-key" } }), {
+              status: 401,
+              headers: { "content-type": "application/json" },
+            })
+          : completed("resp_ok");
+      const claudeKey = await gw0.token("claude-code", "thr_err_big");
+      // First call puts claude-key into permanent error state and falls back to ChatGPT.
+      expect((await post(claudeKey, { model: "claude-opus-5-5", max_tokens: 1024, messages: [{ role: "user", content: "hi" }] }, "/v1/messages")).status).toBe(200);
+      // Next call with a genuinely oversized prompt skips the errored key and must return 400 too-long, not a fake 429.
+      const big = { model: "claude-opus-5-5", max_tokens: 1024, messages: [{ role: "user", content: "x".repeat(1_200_000) }] };
+      const res = await post(claudeKey, big, "/v1/messages");
+      expect(res).toMatchObject({ status: 400, json: { type: "error", error: { type: "invalid_request_error" } } });
+      expect(res.json.error.message).toMatch(/^prompt is too long: Gateway: the gpt-6-sol fallback/u);
     });
   });
 
