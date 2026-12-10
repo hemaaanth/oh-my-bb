@@ -10,8 +10,7 @@ import { prepareSceneObjects } from "../../app/spec/gpu/expression.js";
 import { readScene, sceneAssets } from "../../app/spec/gpu/scene.js";
 import { isFunctionValue } from "../../app/spec/gpu/types.js";
 import schema from "./library.schema.json";
-import { evaluateSpec, literal, specElements } from "./evaluate.js";
-import { annotateSources, sourcedQuery } from "../../app/spec/source-metadata.js";
+import { evalQueryCall, evaluateSpec, orderQueries, specElements } from "./evaluate.js";
 import { evidenceAssets } from "../../app/spec/evidence-assets.js";
 import { mapMarkers } from "../../app/spec/map-input.js";
 
@@ -38,11 +37,7 @@ export const MAX_BAKED_ASSET_BYTES = 32 * 1024 * 1024;
 const BAKED_ASSET_LIMIT_MB = Math.round(MAX_BAKED_ASSET_BYTES / 1024 / 1024);
 
 let parser: ReturnType<typeof createParser> | undefined;
-const parse = (code: string) => {
-  const result = (parser ??= createParser(schema as unknown as LibraryJSONSchema)).parse(code);
-  annotateSources(result);
-  return result;
-};
+const parse = (code: string) => (parser ??= createParser(schema as unknown as LibraryJSONSchema)).parse(code);
 
 const props = (node: unknown): Record<string, unknown> => {
   const value = (node as { props?: unknown } | null)?.props;
@@ -69,17 +64,18 @@ export async function bakeSpecs(html: string, deps: BakeDeps): Promise<string> {
   for (const { code } of blocks) {
     const result = parse(code);
     const queries = new Map<string, unknown>();
-    for (const query of result.queryStatements) {
-      const tool = literal(query.toolAST);
-      const args = query.argsAST ? literal(query.argsAST) : {};
-      if (typeof tool !== "string" || !args || typeof args !== "object" || Array.isArray(args)) continue;
+    const { ordered } = orderQueries(result.queryStatements);
+    for (const query of ordered) {
+      const call = evalQueryCall(result, query, queries);
+      if (!call) continue;
+      const { tool, args } = call;
       const key = bakedKey("tool", tool, args);
       if (!(key in baked)) {
-        const answer = deps.tool(tool, args as Record<string, unknown>);
+        const answer = deps.tool(tool, args);
         if (answer) baked[key] = await answer;
       }
       const saved = baked[key];
-      if (saved?.ok) queries.set(query.statementId, sourcedQuery(tool, args as Record<string, unknown>, saved.data));
+      if (saved?.ok) queries.set(query.statementId, saved.data);
     }
     for (const element of specElements(evaluateSpec(result, queries).root)) {
       let sources = evidenceAssets(element.typeName, element.props);

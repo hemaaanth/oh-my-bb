@@ -4,7 +4,6 @@ import { checkSource } from "../server/spec/authoring.js";
 import { parseCheckedSpec } from "../server/spec/check.js";
 import { evaluateSpec, literal, specElements } from "../server/spec/evaluate.js";
 import { runTool } from "../server/spec/data.js";
-import { sourcedQuery } from "../app/spec/source-metadata.js";
 
 export interface GuidanceCase {
   id: string; category: string; request: string; evidence: string;
@@ -63,7 +62,7 @@ export async function scoreGuidanceReply(test: GuidanceCase, reply: string, proc
         for (const query of parsed.queryStatements) {
           const tool = literal(query.toolAST), args = literal(query.argsAST);
           if (tool !== "file" || !args || typeof args !== "object" || !("path" in args) || typeof args.path !== "string" || !Object.hasOwn(files, args.path)) throw new Error("Only explicit case fixture Query(file) reads are allowed");
-          queries.set(query.statementId, sourcedQuery(tool, { path: args.path }, await runTool(bb, { threadId: "thr_eval", tool, args: { path: args.path } })));
+          queries.set(query.statementId, await runTool(bb, { threadId: "thr_eval", tool, args: { path: args.path } }));
         }
         const checked = await checkSource(bb, "thr_eval", fence.code, "openui-lang");
         if (!checked.ok || checked.language !== "openui-lang" || checked.issues.some(issue => issue.kind === "probe")) {

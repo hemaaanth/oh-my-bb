@@ -61,10 +61,10 @@ Use @-prefixed built-in functions (@Count, @Sum, @Avg, @Min, @Max, @Round) on Qu
 @Max(numbers: number[]) → number — Maximum value in array
 @Sort(array: any[], field: string, direction?: "asc" | "desc") → any[] — Sort array by field. Direction: "asc" (default) or "desc"
 @Filter(array: any[], field: string, operator: "==" | "!=" | ">" | "<" | ">=" | "<=" | "contains", value: any) → any[] — Filter array by field value
-@Round(number: number, decimals?: number) → number — Round to N decimal places (default 0)
-@Abs(number: number) → number — Absolute value
-@Floor(number: number) → number — Round down to nearest integer
-@Ceil(number: number) → number — Round up to nearest integer
+@Round(number: number | number[], decimals?: number) → number | number[] — Round to N decimal places (default 0)
+@Abs(number: number | number[]) → number | number[] — Absolute value
+@Floor(number: number | number[]) → number | number[] — Round down to nearest integer
+@Ceil(number: number | number[]) → number | number[] — Round up to nearest integer
 @Each(array: any[], varName: string, template: any) — Evaluate template for each element. varName is the loop variable — use it ONLY inside the template expression (inline). Do NOT create a separate statement for the template.
 @Sin(x: number) — Sine of x radians.
 @Cos(x: number) — Cosine of x radians.
@@ -117,11 +117,12 @@ Use one step directly, or Action([...]) for several steps in order:
 
 - @ToAssistant(message: string, context?: any) — send a message to the assistant.
 - @OpenUrl(url: string) — open an HTTP(S) link.
+- @OpenFile(path: string, startLine?: number, endLine?: number) — open a workspace file in BB's file preview (chat only).
 - @Run(queryRef) — refresh a declared read-only Query.
 - @Set($variable, value) — update local UI state.
 - @Reset($variable) — restore local UI state to its declared default.
 
-Example: Button("Refresh", @Run(data)) where data is a declared Query.
+Example: Button("Refresh", @Run(data)) where data is a declared Query, or Button("Inspect", @OpenFile("src/app.ts", 42)).
 Mutation and write tools are unavailable. Local state changes do not write to files or services.
 
 ## Available Tools
@@ -199,7 +200,7 @@ Before finishing, walk your output and verify:
 ## Components
 
 Arguments marked with ? are optional. Sub-components can be inline or referenced; prefer references for better streaming.
-Props typed `ActionExpression` accept one @step, or Action([@steps...]) for several. See the Action section for available steps (@Run, @ToAssistant, @OpenUrl, @Set, @Reset).
+Props typed `ActionExpression` accept one @step, or Action([@steps...]) for several. See the Action section for available steps (@Run, @ToAssistant, @OpenUrl, @Set, @Reset, @OpenFile).
 Props marked `$binding<type>` accept a `$variable` reference for two-way binding.
 
 ### Layout (references/openui/layout.md)

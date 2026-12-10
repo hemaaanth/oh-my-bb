@@ -5,7 +5,6 @@ import { useFormName, useIsStreaming, type DefinedComponent } from "@openuidev/r
 import { Check, ChevronRight } from "./icons.generated.js";
 import { focusRing } from "../ui.js";
 import { useHost } from "./host.js";
-import { sourcedQuery } from "./source-metadata.js";
 
 export { focusRing };
 
@@ -142,6 +141,6 @@ export type Tools = Record<string, (args: Record<string, unknown>) => Promise<un
 
 /** The toolProvider for an example in the gallery and tests: its fixtures answer its Query calls. */
 export function fixtureTools(fixtures: Record<string, unknown> | undefined): Tools {
-  return Object.fromEntries(Object.entries(fixtures ?? {}).map(([name, value]) => [name, (args: Record<string, unknown>) => Promise.resolve(sourcedQuery(name, args, value))]));
+  return Object.fromEntries(Object.entries(fixtures ?? {}).map(([name, value]) => [name, () => Promise.resolve(value)]));
 }
 

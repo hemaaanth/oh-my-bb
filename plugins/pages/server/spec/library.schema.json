@@ -4460,5 +4460,32 @@
     "additionalProperties": false
    }
   }
+ },
+ "actions": {
+  "OpenFile": {
+   "description": "Open a workspace file in BB's file preview, optionally at a one-based line or line range.",
+   "params": {
+    "type": "object",
+    "properties": {
+     "path": {
+      "type": "string"
+     },
+     "startLine": {
+      "type": "integer",
+      "exclusiveMinimum": 0,
+      "maximum": 9007199254740991
+     },
+     "endLine": {
+      "type": "integer",
+      "exclusiveMinimum": 0,
+      "maximum": 9007199254740991
+     }
+    },
+    "required": [
+     "path"
+    ],
+    "additionalProperties": false
+   }
+  }
  }
 }

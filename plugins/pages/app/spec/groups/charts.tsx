@@ -14,6 +14,7 @@ import { childProps, type Group } from "../kit.js";
 import { useHost } from "../host.js";
 import { boxSummary, EDGES_ERROR, histogram, leftOutNote, readSample } from "./distribution.js";
 import { SourceLine } from "../SourceLine.js";
+import { bindSourceId, useComponentProvenance } from "../provenance.js";
 import { useAnimationsOff } from "../motion.js";
 
 const Series = defineComponent({
@@ -275,7 +276,8 @@ const Chart = defineComponent({
     source: z.string().optional(),
   }),
   description: 'A chart of Series. Ordinal types use one value per label. Histogram and box use raw observations: histogram labels are increasing numeric bin edges, or [] for shared automatic bins; box draws quartiles, 1.5 IQR whiskers and outliers. Heatmap uses labels as columns and Series as rows. scatter reads numeric labels as x values. source identifies where the numbers came from. xLabel and yLabel name the axes.',
-  component: ({ props }) => {
+  component: ({ props, bindSource }) => {
+    const provenance = useComponentProvenance(bindSourceId(bindSource));
     const raw = props.series.map((node) => childProps<{ name: string; values: unknown[]; tone?: SeriesData["tone"] }>(node)).filter((s): s is { name: string; values: unknown[]; tone?: SeriesData["tone"] } => typeof s?.name === "string" && Array.isArray(s.values));
     const series: SeriesData[] = raw.map((s) => ({ name: s.name, values: s.values.map((v) => isNum(v) ? v : null), tone: s.tone }));
     const labels = props.labels.map((label) => String(label ?? ""));
@@ -298,14 +300,14 @@ const Chart = defineComponent({
     if (invalid) return <p role="alert" className="m-0 text-sm text-destructive">{invalid}</p>;
     if (empty) return null;
     const summary = `${kinds[type] ?? "Bar"} chart of ${shown.map((s) => s.name).join(", ")} over ${labels.join(", ")}`;
-    return <figure className={`${chartClass} m-0 flex min-w-0 flex-col gap-1.5`}>
+    return <figure {...bindSource?.()} className={`${chartClass} m-0 flex min-w-0 flex-col gap-1.5`}>
       {props.title ? <div className="font-medium text-foreground">{props.title}</div> : null}
-      <div role="img" aria-label={props.title ? `${props.title}: ${summary}` : summary} className="relative min-w-0" style={{ height: type === "box" ? Math.max(180, shown.length * 64 + 80) : chartHeight(type, labels.length) }}>
+      <div {...bindSource?.("series")} role="img" aria-label={props.title ? `${props.title}: ${summary}` : summary} className="relative min-w-0" style={{ height: type === "box" ? Math.max(180, shown.length * 64 + 80) : chartHeight(type, labels.length) }}>
         <div ref={canvas} aria-hidden="true" className="absolute inset-0" />
       </div>
       <ChartFailed failed={failed} />
       {note ? <p className="m-0 text-xs text-muted-foreground">{note}</p> : null}
-      <SourceLine props={props} />
+      <SourceLine props={props} provenance={provenance} />
     </figure>;
   },
 });

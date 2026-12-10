@@ -15,6 +15,7 @@ import { Zoomable } from "../viewer.js";
 import { useHost } from "../host.js";
 import { SourceContext, SourceLine } from "../SourceLine.js";
 import { sameCaption, sourceCaption } from "../source.js";
+import { bindSourceId, elementSourceId, useComponentProvenance, useComponentsProvenance } from "../provenance.js";
 
 const Heading = defineComponent({
   name: "Heading",
@@ -48,25 +49,31 @@ const Stat = defineComponent({
   name: "Stat",
   props: z.object({ label: z.string(), value: z.union([z.string(), z.number()]), change: z.string().optional(), trend: z.enum(["neutral", "up", "down"]).optional(), tone: tone.optional(), source: z.string().optional() }),
   description: 'One headline number. change is a short note under it, like "+12%" or "since May". trend "up" is good (green), "down" is bad (red), "neutral" (default) is muted. tone colours the value itself: "success", "warning", "danger", "info", or "neutral" (default, plain).',
-  component: ({ props }) => <div className="flex min-w-24 flex-col">
-    <span className="text-muted-foreground">{props.label}</span>
-    <span className={`text-2xl font-semibold tabular-nums ${props.tone && props.tone !== "neutral" ? toneText[props.tone] : "text-foreground"}`}>{props.value}</span>
-    {props.change ? <span className={`tabular-nums ${trendText[props.trend ?? "neutral"]}`}>{props.change}</span> : null}
-    <SourceLine props={props} />
-  </div>,
+  component: ({ props, bindSource }) => {
+    const provenance = useComponentProvenance(bindSourceId(bindSource));
+    return <div {...bindSource?.()} className="flex min-w-24 flex-col">
+      <span className="text-muted-foreground">{props.label}</span>
+      <span {...bindSource?.("value")} className={`text-2xl font-semibold tabular-nums ${props.tone && props.tone !== "neutral" ? toneText[props.tone] : "text-foreground"}`}>{props.value}</span>
+      {props.change ? <span {...bindSource?.("change")} className={`tabular-nums ${trendText[props.trend ?? "neutral"]}`}>{props.change}</span> : null}
+      <SourceLine props={props} provenance={provenance} />
+    </div>;
+  },
 });
 
 const Stats = defineComponent({
   name: "Stats",
   props: z.object({ items: z.array(Stat.ref) }),
   description: "A row of Stat numbers that wraps on narrow screens.",
-  component: ({ props, renderNode }) => {
+  component: ({ props, renderNode, bindSource }) => {
     const items = props.items.map((item) => childProps<Record<string, unknown>>(item) ?? {});
-    const caption = items.length ? sourceCaption(items[0]) : null;
-    const common = caption && items.every((item) => sameCaption(caption, sourceCaption(item))) ? caption : null;
-    return <div className="flex min-w-0 flex-col gap-1.5">
+    const itemProvenances = useComponentsProvenance(props.items.map(elementSourceId));
+    const groupProvenance = useComponentProvenance(bindSourceId(bindSource));
+    const captions = items.map((item, i) => sourceCaption(item, itemProvenances[i]?.filePaths));
+    const caption = captions[0] ?? null;
+    const common = caption && captions.every((item) => sameCaption(caption, item)) ? caption : null;
+    return <div {...bindSource?.()} className="flex min-w-0 flex-col gap-1.5">
       <SourceContext.Provider value={common}><div className="flex flex-wrap gap-x-8 gap-y-3">{renderNode(props.items)}</div></SourceContext.Provider>
-      {common ? <SourceLine props={items[0]} /> : null}
+      {common ? <SourceLine props={items[0]} provenance={groupProvenance} /> : null}
     </div>;
   },
 });

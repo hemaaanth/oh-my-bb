@@ -50,11 +50,12 @@ Use one step directly, or Action([...]) for several steps in order:
 
 - @ToAssistant(message: string, context?: any) — send a message to the assistant.
 - @OpenUrl(url: string) — open an HTTP(S) link.
+- @OpenFile(path: string, startLine?: number, endLine?: number) — open a workspace file in BB's file preview (chat only).
 - @Run(queryRef) — refresh a declared read-only Query.
 - @Set($variable, value) — update local UI state.
 - @Reset($variable) — restore local UI state to its declared default.
 
-Example: Button("Refresh", @Run(data)) where data is a declared Query.
+Example: Button("Refresh", @Run(data)) where data is a declared Query, or Button("Inspect", @OpenFile("src/app.ts", 42)).
 Mutation and write tools are unavailable. Local state changes do not write to files or services.
 `;
     return section

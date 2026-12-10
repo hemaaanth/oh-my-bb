@@ -9,7 +9,6 @@ import { specTools } from "./spec/tools.js";
 import { NativeCode } from "./NativeCode.js";
 import { hostResources } from "./spec/resources.js";
 import { NativeApp } from "./apps/NativeApp.js";
-import { sourcedQuery } from "./spec/source-metadata.js";
 
 // BB's `*` scrollbar-color reaches into the viewer's shadow DOM and turns off its hidden scrollbar, so the
 // system bar shows and reserves a gutter on the right. Reset it, and drop the bottom padding kept for that bar.
@@ -62,5 +61,5 @@ export function useBbHost(kind: Host["kind"], scope: { threadId?: string; blockK
 /** The Renderer's toolProvider in chat: each listed tool goes to the Pages server with this thread. */
 export function useBbTools(threadId: string): Tools {
   const rpc = useRpc<PagesRpc>();
-  return useMemo(() => Object.fromEntries(specTools.map(({ name }) => [name, async (args: Record<string, unknown>) => sourcedQuery(name, args, unwrap(await rpc.call("specTool", { threadId, tool: name, args })))])), [rpc, threadId]);
+  return useMemo(() => Object.fromEntries(specTools.map(({ name }) => [name, async (args: Record<string, unknown>) => unwrap(await rpc.call("specTool", { threadId, tool: name, args }))])), [rpc, threadId]);
 }

@@ -60,4 +60,31 @@ describe("bakeSpecs", () => {
     expect(html.match(/<\/script>/gu)).toHaveLength(2);
     expect(bakedOf(html)[bakedKey("tool", "file", { path: "a" })]).toEqual({ ok: true, data: { text: "</script><img src=x onerror=alert(1)>" } });
   });
+
+  it("bakes chained queries and statement-referenced query args in dependency order", async () => {
+    const calls: string[] = [];
+    const deps: BakeDeps = {
+      tool: (tool, args) => {
+        calls.push(bakedKey("tool", tool, args));
+        if (args.path === "index.json") return Promise.resolve({ ok: true, data: { data: { next: "detail.json" } } });
+        return Promise.resolve({ ok: true, data: { data: { total: 42 } } });
+      },
+      web: null,
+    };
+    const code = 'cfg = {path: "index.json"}\nidx = Query("file", cfg, {data: {next: ""}})\ndetail = Query("file", {path: idx.data.next}, {data: {total: 0}})\nroot = Stat("Total", detail.data.total)';
+    const html = await bakeSpecs(block(code), deps);
+    expect(calls).toEqual([
+      bakedKey("tool", "file", { path: "index.json" }),
+      bakedKey("tool", "file", { path: "detail.json" }),
+    ]);
+    expect(Object.keys(bakedOf(html))).toEqual(calls);
+  });
+
+  it("skips cyclic queries without hanging", async () => {
+    const { deps, calls } = fakes(["file"]);
+    const code = 'a = Query("file", {path: b.data.p})\nb = Query("file", {path: a.data.p})\nroot = TextContent("x")';
+    const html = await bakeSpecs(block(code), deps);
+    expect(calls).toEqual([]);
+    expect(html).not.toContain(BAKED_ATTRIBUTE);
+  });
 });

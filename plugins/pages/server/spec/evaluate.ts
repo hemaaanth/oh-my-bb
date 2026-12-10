@@ -1,12 +1,63 @@
-import { evaluate, type ASTNode, type ElementNode, type EvaluationContext, type ParseResult } from "@openuidev/lang-core";
+import { evaluate, type ASTNode, type ElementNode, type EvaluationContext, type ParseResult, type QueryStatementInfo } from "@openuidev/lang-core";
 import { mathRuntimeFunctions } from "../../app/spec/math.js";
 
 export type ResolveQuery = (tool: string, args: Record<string, unknown>, id: string) => unknown;
+
+/** Evaluate one deterministic Query's tool name and args against already-resolved queries (skipping dynamic $state reads). */
+export function evalQueryCall(
+  _result: ParseResult,
+  query: QueryStatementInfo,
+  queries: ReadonlyMap<string, unknown>,
+): { tool: string; args: Record<string, unknown> } | null {
+  const ctx: EvaluationContext = {
+    functions: mathRuntimeFunctions,
+    getState: (name) => { throw new Error(`Dynamic state ${name}.`); },
+    resolveRef: (name) => {
+      if (queries.has(name)) return queries.get(name);
+      throw new Error(`Unresolved query ${name}.`);
+    },
+  };
+  try {
+    const tool = query.toolAST ? evaluate(query.toolAST, ctx) : null;
+    const args = query.argsAST ? evaluate(query.argsAST, ctx) : {};
+    if (typeof tool !== "string" || !args || typeof args !== "object" || Array.isArray(args)) return null;
+    return { tool, args: args as Record<string, unknown> };
+  } catch {
+    return null;
+  }
+}
+
+/** Order query statements by their `waitFor` dependencies; cyclic queries are returned in `cyclic`. */
+export function orderQueries(statements: readonly QueryStatementInfo[]): { ordered: QueryStatementInfo[]; cyclic: QueryStatementInfo[] } {
+  const byId = new Set(statements.map((q) => q.statementId));
+  const pending = [...statements];
+  const done = new Set<string>();
+  const ordered: QueryStatementInfo[] = [];
+  while (pending.length > 0) {
+    let progressed = false;
+    for (let i = 0; i < pending.length;) {
+      const query = pending[i]!;
+      const deps = (query.waitFor ?? []).filter((dep) => byId.has(dep));
+      if (deps.every((dep) => done.has(dep))) {
+        ordered.push(query);
+        done.add(query.statementId);
+        pending.splice(i, 1);
+        progressed = true;
+      } else {
+        i++;
+      }
+    }
+    if (!progressed) break;
+  }
+  return { ordered, cyclic: pending };
+}
+
 /** Evaluate the native parser's tree without importing React or running component renderers. */
 export function evaluateSpec(result: ParseResult, queries: ReadonlyMap<string, unknown> = new Map(), overrides: Record<string, unknown> = {}, resolveQuery?: ResolveQuery): { root: ElementNode | null; errors: string[] } {
   const errors: string[] = [];
   const states = { ...result.stateDeclarations, ...overrides };
   const reading = new Set<string>();
+  const resolvingQueries = new Set<string>();
   const defaults = new Map<string, unknown>();
   const ctx: EvaluationContext = {
     functions: mathRuntimeFunctions,
@@ -19,14 +70,18 @@ export function evaluateSpec(result: ParseResult, queries: ReadonlyMap<string, u
     resolveRef: (name) => {
       if (queries.has(name)) return queries.get(name);
       if (defaults.has(name)) return defaults.get(name);
+      if (resolvingQueries.has(name)) throw new Error(`Circular query reference ${name}.`);
       const query = result.queryStatements.find((query) => query.statementId === name);
       if (query && resolveQuery) {
-        const tool = query.toolAST ? evaluate(query.toolAST, ctx) : null;
-        const args = query.argsAST ? evaluate(query.argsAST, ctx) : {};
-        if (typeof tool !== "string" || !args || typeof args !== "object" || Array.isArray(args)) throw new Error("Query has an invalid tool name or arguments.");
-        const value = resolveQuery(tool, args as Record<string, unknown>, name);
-        defaults.set(name, value);
-        return value;
+        resolvingQueries.add(name);
+        try {
+          const tool = query.toolAST ? evaluate(query.toolAST, ctx) : null;
+          const args = query.argsAST ? evaluate(query.argsAST, ctx) : {};
+          if (typeof tool !== "string" || !args || typeof args !== "object" || Array.isArray(args)) throw new Error("Query has an invalid tool name or arguments.");
+          const value = resolveQuery(tool, args as Record<string, unknown>, name);
+          defaults.set(name, value);
+          return value;
+        } finally { resolvingQueries.delete(name); }
       }
       const value = query?.defaultsAST ? evaluate(query.defaultsAST, ctx) : null;
       defaults.set(name, value);

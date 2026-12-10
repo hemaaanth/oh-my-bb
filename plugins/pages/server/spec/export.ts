@@ -3,7 +3,6 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { SPEC_LANGUAGES } from "../../render/spec-baked.js";
 import { snapshotMarkdown } from "../../app/spec/markdown.js";
 import { specTools } from "../../app/spec/tools.js";
-import { sourcedQuery } from "../../app/spec/source-metadata.js";
 import { parseCheckedSpec, MAX_SPEC_CHARS } from "./check.js";
 import { evaluateSpec, specElements } from "./evaluate.js";
 import { runTool } from "./data.js";
@@ -29,7 +28,7 @@ export async function exportOpenUi(bb: BbPluginApi, threadId: string, code: stri
       if (!allowedTools.has(tool)) throw new Error(`Unknown Query tool ${JSON.stringify(tool)}.`);
       if (++reads > MAX_READS) throw new Error(`Markdown export accepts at most ${MAX_READS} data reads.`);
       const value = await runTool(bb, { threadId, tool, args });
-      queries.set(id, sourcedQuery(tool, args, value));
+      queries.set(id, value);
       continue;
     }
     if (evaluated.errors.length) throw new Error(evaluated.errors.join("\n"));

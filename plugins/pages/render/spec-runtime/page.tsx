@@ -10,7 +10,6 @@ import type { Tools } from "../../app/spec/kit.js";
 import { hostResources } from "../../app/spec/resources.js";
 import { specTools } from "../../app/spec/tools.js";
 import { APP_READY_ATTRIBUTE, BAKED_ATTRIBUTE, MERMAID_SELECTOR, SPEC_TYPE, bakedKey, unescapeSpec, type Baked } from "../spec-baked.js";
-import { annotateSources, sourcedQuery } from "../../app/spec/source-metadata.js";
 import { MotionBoundary } from "../../app/spec/motion.js";
 import { SpecRenderer } from "../../app/spec/SpecRenderer.js";
 
@@ -71,7 +70,7 @@ export function pageHost(baked: Baked): Host {
 
 /** The Renderer's toolProvider on a page: each listed tool answers from the baked results. */
 export function bakedTools(baked: Baked): Tools {
-  return Object.fromEntries(specTools.map(({ name }) => [name, async (args: Record<string, unknown>) => sourcedQuery(name, args, await answer(baked[bakedKey("tool", name, args)], `Query("${name}") was not saved with this page.`))]));
+  return Object.fromEntries(specTools.map(({ name }) => [name, async (args: Record<string, unknown>) => answer(baked[bakedKey("tool", name, args)], `Query("${name}") was not saved with this page.`)]));
 }
 
 /** The baked answers on the page, or none. */
@@ -95,7 +94,7 @@ export function SpecBlock({ code, host, tools, onError }: SpecBlockProps) {
   };
   return <HostContext.Provider value={host}>
     <MotionBoundary>
-    <SpecRenderer response={code} library={specLibrary} isStreaming={false} toolProvider={tools} onAction={onAction} onError={onError} onParseResult={annotateSources} />
+    <SpecRenderer response={code} library={specLibrary} isStreaming={false} toolProvider={tools} onAction={onAction} onError={onError} />
     </MotionBoundary>
   </HostContext.Provider>;
 }

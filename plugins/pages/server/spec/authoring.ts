@@ -6,9 +6,8 @@ import { specTools } from "../../app/spec/tools.js";
 import { checkApp, MAX_APP_CHARS } from "./app-lint.js";
 import { checkOpenUi, MAX_SPEC_CHARS, parseCheckedSpec, type SpecCheck, type SpecIssue } from "./check.js";
 import { runTool } from "./data.js";
-import { literal } from "./evaluate.js";
+import { evalQueryCall, orderQueries } from "./evaluate.js";
 import examples from "./examples.json";
-import { sourcedQuery } from "../../app/spec/source-metadata.js";
 import { exportMarkdown } from "./export.js";
 import { specBlocks } from "../../render/spec-baked.js";
 import { CODE_WORK_INSTRUCTIONS, EXAMPLES_INSTRUCTIONS } from "../guidance.js";
@@ -44,13 +43,14 @@ async function checkProgram(bb: BbPluginApi, threadId: string | undefined, code:
   catch (error) { return { ok: false, checks: 0, issues: [{ severity: "error", kind: "parse", message: error instanceof Error ? error.message : String(error) }] }; }
   const queries = new Map<string, unknown>();
   const issues: SpecIssue[] = [];
-  for (const query of parsed.queryStatements) {
-    const tool = literal(query.toolAST);
-    const args = query.argsAST ? literal(query.argsAST) : {};
-    if (typeof tool !== "string" || !args || typeof args !== "object" || Array.isArray(args)) {
+  const { ordered } = orderQueries(parsed.queryStatements);
+  for (const query of ordered) {
+    const call = evalQueryCall(parsed, query, queries);
+    if (!call) {
       issues.push({ severity: "warning", kind: "probe", component: "Query", message: "A dynamic Query was checked with its declared default, not fetched." });
       continue;
     }
+    const { tool, args } = call;
     if (!queryTools.has(tool)) {
       issues.push({ severity: "error", kind: "runtime", component: "Query", message: `Unknown Query tool ${JSON.stringify(tool)}.` });
       continue;
@@ -60,7 +60,7 @@ async function checkProgram(bb: BbPluginApi, threadId: string | undefined, code:
       break;
     }
     budget.loaded++;
-    try { queries.set(query.statementId, sourcedQuery(tool, args as Record<string, unknown>, await runTool(bb, { threadId, tool, args: args as Record<string, unknown> }))); }
+    try { queries.set(query.statementId, await runTool(bb, { threadId, tool, args })); }
     catch (error) { issues.push({ severity: "error", kind: "runtime", component: "Query", message: `Query(${JSON.stringify(tool)}): ${error instanceof Error ? error.message : String(error)}` }); }
   }
   const checked = checkOpenUi(code, queries, parsed);

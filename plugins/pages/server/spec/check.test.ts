@@ -19,4 +19,13 @@ describe("bound-state author checks", () => {
     expect(checked.issues.some((issue) => issue.kind === "shader" && issue.state === '$mode="bad"' && issue.message.includes("typo"))).toBe(true);
     expect(checked.issues.some((issue) => issue.kind === "shader" && issue.state === undefined)).toBe(false);
   });
+
+  it("reports cyclic Query statements and accepts @OpenFile actions", () => {
+    const cyclic = checkOpenUi('a = Query("file", {path: b.data.p})\nb = Query("file", {path: a.data.p})\nroot = TextContent("x")');
+    expect(cyclic.ok).toBe(false);
+    expect(cyclic.issues.some((issue) => issue.kind === "parse" && issue.component === "Query")).toBe(true);
+
+    const openFile = checkOpenUi('root = Button("Inspect", @OpenFile("src/app.ts", 42))');
+    expect(openFile.ok).toBe(true);
+  });
 });

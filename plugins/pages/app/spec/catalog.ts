@@ -14,6 +14,7 @@ import { group as project } from "./groups/project.js";
 import { group as widgets } from "./groups/widgets.js";
 import { group as gpu } from "./groups/gpu.js";
 import { mathFunctions } from "./math.js";
+import { specActions } from "./actions.js";
 import { group as apps } from "./groups/apps.js";
 
 export const GROUPS: Group[] = [layout, content, data, charts, inputs, media, gpu, apps, dev, project, manage, evidence, widgets];
@@ -23,5 +24,6 @@ export const specLibrary = createLibrary({
   root: "Stack",
   components: GROUPS.flatMap((group) => group.entries.map((entry) => entry.component)),
   functions: mathFunctions,
+  actions: specActions,
   componentGroups: GROUPS.filter((group) => group.entries.length > 0).map((group) => ({ name: group.name, components: group.entries.map((entry) => entry.component.name), ...(group.notes ? { notes: group.notes } : {}) })),
 });

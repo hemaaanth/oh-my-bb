@@ -6,7 +6,6 @@ import { HostContext } from "./spec/host.js";
 import { SentContext } from "./spec/kit.js";
 import { useBbHost, useBbTools } from "./specHost.js";
 import { QuietLine, messageOf } from "./ui.js";
-import { annotateSources } from "./spec/source-metadata.js";
 import { MotionBoundary } from "./spec/motion.js";
 import { SpecRenderer } from "./spec/SpecRenderer.js";
 import { recordReply, type ReplyThreads } from "./reply.js";
@@ -48,7 +47,6 @@ export function SpecFence({ code, language, status, index, message, Original }: 
   const card = useRef<HTMLDivElement>(null);
 
   const onParseResult = useCallback((result: ParseResult | null) => {
-    annotateSources(result);
     setHasRoot(Boolean(result?.root));
     fields.current = formFields(result);
   }, []);
@@ -63,6 +61,17 @@ export function SpecFence({ code, language, status, index, message, Original }: 
   const onAction = useCallback((event: ActionEvent) => {
     if (event.type === BuiltinActionType.OpenUrl) {
       host.openUrl(String(event.params.url ?? ""));
+      return;
+    }
+    if (event.type === "OpenFile") {
+      const path = typeof event.params.path === "string" ? event.params.path : "";
+      const startLine = typeof event.params.startLine === "number" ? event.params.startLine : undefined;
+      const endLine = typeof event.params.endLine === "number" ? event.params.endLine : undefined;
+      if (!path || !host.openFile) return;
+      setError(null);
+      host.openFile(path, startLine, endLine)
+        .then((opened) => { if (!opened) setError(`Could not open ${path}.`); })
+        .catch((cause: unknown) => setError(messageOf(cause, `Could not open ${path}.`)));
       return;
     }
     if (event.type !== BuiltinActionType.ContinueConversation) return;

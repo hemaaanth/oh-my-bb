@@ -9,14 +9,15 @@ export type SourceCaption =
   | { readonly kind: "files"; readonly paths: readonly string[] };
 
 /** The caption for a component's props; null when it has none (`source: ""` hides the automatic one). */
-export function sourceCaption(props: Readonly<Record<string, unknown>>): SourceCaption | null {
+export function sourceCaption(props: Readonly<Record<string, unknown>>, loadedFiles?: readonly string[]): SourceCaption | null {
   if (typeof props.source === "string") {
     const text = props.source.trim().replace(/\s+/g, " ");
     if (text === "") return null;
     const url = /^https:\/\/\S+$/i.test(text) ? parseUrl(text) : null;
     return url === null ? { kind: "text", text } : { kind: "url", url, label: urlLabel(url) };
   }
-  const paths = Array.isArray(props.__pagesSources) ? [...new Set(props.__pagesSources.filter((path): path is string => typeof path === "string" && path !== ""))] : [];
+  const raw = loadedFiles ?? (Array.isArray(props.loadedFrom) ? props.loadedFrom : []);
+  const paths = [...new Set(raw.filter((path): path is string => typeof path === "string" && path !== ""))];
   return paths.length === 0 ? null : { kind: "files", paths };
 }
 

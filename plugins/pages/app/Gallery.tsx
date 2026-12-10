@@ -12,7 +12,6 @@ import { Chevron, Reveal, SentContext, field, fixtureTools, focusRing, type Entr
 import { useBbHost } from "./specHost.js";
 import { siteLook } from "../render/spec-runtime/css.js";
 import themeCss from "../assets/theme.css" with { type: "text" };
-import { annotateSources } from "./spec/source-metadata.js";
 import { MotionBoundary } from "./spec/motion.js";
 import { SpecRenderer } from "./spec/SpecRenderer.js";
 
@@ -32,6 +31,11 @@ function ExampleView({ example, host, look, named }: { example: Example; host: H
   } }), [look, example.tools]);
   const onAction = (event: ActionEvent) => {
     if (event.type === BuiltinActionType.OpenUrl) host.openUrl(String(event.params.url ?? ""));
+    if (event.type === "OpenFile" && host.openFile && typeof event.params.path === "string") {
+      const startLine = typeof event.params.startLine === "number" ? event.params.startLine : undefined;
+      const endLine = typeof event.params.endLine === "number" ? event.params.endLine : undefined;
+      void host.openFile(event.params.path, startLine, endLine);
+    }
     if (event.type === BuiltinActionType.ContinueConversation) setSent((current) => ({ ...current, [event.formName ?? ""]: event.humanFriendlyMessage || "sent" }));
   };
   return <figure className="m-0 flex min-w-0 flex-col gap-2 overflow-x-clip [overflow-clip-margin:4px]">
@@ -39,7 +43,7 @@ function ExampleView({ example, host, look, named }: { example: Example; host: H
     <HostContext.Provider value={previewHost}>
       <MotionBoundary>
       <SentContext.Provider value={sentValue}>
-        <SpecRenderer response={example.code} library={specLibrary} isStreaming={false} onAction={onAction} toolProvider={tools} onParseResult={annotateSources} />
+        <SpecRenderer response={example.code} library={specLibrary} isStreaming={false} onAction={onAction} toolProvider={tools} />
       </SentContext.Provider>
       </MotionBoundary>
     </HostContext.Provider>

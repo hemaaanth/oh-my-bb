@@ -1,5 +1,6 @@
-import type { ElementNode, ParseResult } from "@openuidev/lang-core";
+import { dataSources, type ElementNode, type ParseResult } from "@openuidev/lang-core";
 import { evaluateSpec, type ResolveQuery } from "../../server/spec/evaluate.js";
+import { componentFilePaths, elementSourceId } from "./provenance.js";
 import { toMarkdown } from "./reports/markdown.js";
 import type { ComponentName, UiNode, Value } from "./reports/types.js";
 import { snippetLines } from "./file-lines.js";
@@ -34,7 +35,14 @@ const fence = (source: string, language = ""): string => {
 export function snapshotMarkdown(parsed: ParseResult, snapshot: MarkdownSnapshot = {}): string {
   const parseErrors = parsed.meta.errors.filter(error => error.severity !== "warning");
   if (parseErrors.length || parsed.meta.incomplete || parsed.meta.unresolved.length) throw new Error(parseErrors.map(error => error.message).join("\n") || "Wait for a complete, valid component before exporting.");
-  const result = evaluateSpec(parsed, new Map(), snapshot.state, snapshot.resolveQuery);
+  const programSources = dataSources(parsed);
+  const resolvedFiles = new Map<string, string>();
+  const resolveQuery: ResolveQuery | undefined = snapshot.resolveQuery ? (tool, args, id) => {
+    const value = snapshot.resolveQuery!(tool, args, id);
+    if (tool === "file" && typeof args.path === "string" && args.path !== "") resolvedFiles.set(id, args.path);
+    return value;
+  } : undefined;
+  const result = evaluateSpec(parsed, new Map(), snapshot.state, resolveQuery);
   if (result.errors.length) throw new Error(result.errors.join("\n"));
   if (!result.root) throw new Error("The component has no exportable content yet.");
   let ordinal = 0;
@@ -63,7 +71,10 @@ export function snapshotMarkdown(parsed: ParseResult, snapshot: MarkdownSnapshot
       if (name === "Checklist") props.options = converted(raw.items, ownForm);
       if (name === "Swatches") props.colors = converted(raw.colors, ownForm);
     }
-    if (Array.isArray(raw.__pagesSources)) props.loadedFrom = converted(raw.__pagesSources);
+    if (name === "Table" || name === "Chart" || name === "Stat") {
+      const paths = componentFilePaths(programSources, resolvedFiles, elementSourceId(node));
+      if (paths.length) props.loadedFrom = paths;
+    }
     switch (name) {
       case "Heading": return markdown(`## ${text(raw.text)}`);
       case "Tag": return markdown(text(raw.text));

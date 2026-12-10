@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 import { createParser, type LibraryJSONSchema } from "@openuidev/lang-core";
 import schema from "../../server/spec/library.schema.json";
 import { snapshotMarkdown } from "./markdown.js";
-import { annotateSources, sourcedQuery } from "./source-metadata.js";
 
 const parser = createParser(schema as unknown as LibraryJSONSchema);
 
@@ -25,11 +24,10 @@ describe("native current-value Markdown", () => {
 
   it("uses the changed file query arguments and keeps its source caption", () => {
     const parsed = parser.parse('$file = "old.json"\ndata = Query("file", {path: $file})\nroot = Table(data.columns, data.rows)');
-    annotateSources(parsed);
     const requested: unknown[] = [];
     const result = snapshotMarkdown(parsed, { state: { $file: "new.json" }, resolveQuery: (tool, args) => {
       requested.push([tool, args]);
-      return sourcedQuery(tool, args, { columns: ["Name", "Value"], rows: [["A|B", 42]] });
+      return { columns: ["Name", "Value"], rows: [["A|B", 42]] };
     } });
     expect(requested).toEqual([["file", { path: "new.json" }]]);
     expect(result).toContain("| A\\|B | 42 |");

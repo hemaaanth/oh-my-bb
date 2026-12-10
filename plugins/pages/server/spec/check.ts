@@ -8,7 +8,6 @@ import { evaluateSpec, specElements } from "./evaluate.js";
 import { checkShader } from "./glsl-check.js";
 import schema from "./library.schema.json";
 import { checkApp } from "./app-lint.js";
-import { annotateSources } from "../../app/spec/source-metadata.js";
 
 export interface SpecIssue { severity: "error" | "warning"; kind: "parse" | "runtime" | "scene" | "shader" | "chart" | "probe"; component?: string; state?: string; message: string }
 export interface SpecCheck { ok: boolean; checks: number; issues: SpecIssue[] }
@@ -84,7 +83,6 @@ export function checkOpenUi(code: string, queries: ReadonlyMap<string, unknown> 
   let result: ParseResult;
   try { result = parsed ?? parser.parse(code); }
   catch (error) { return { ok: false, checks, issues: [{ severity: "error", kind: "parse", message: error instanceof Error ? error.message : String(error) }] }; }
-  annotateSources(result);
   for (const error of result.meta.errors) report({ severity: error.severity ?? "error", kind: "parse", component: error.component, message: error.message });
   if (result.meta.incomplete) report({ severity: "error", kind: "parse", message: "The program is incomplete." });
   for (const name of result.meta.unresolved) report({ severity: "error", kind: "parse", message: `Unresolved reference ${name}.` });
@@ -125,7 +123,5 @@ export function checkOpenUi(code: string, queries: ReadonlyMap<string, unknown> 
 
 export function parseCheckedSpec(code: string): ParseResult {
   if (code.length > MAX_SPEC_CHARS) throw new Error(`A UI check accepts at most ${MAX_SPEC_CHARS} characters.`);
-  const result = parser.parse(code);
-  annotateSources(result);
-  return result;
+  return parser.parse(code);
 }
