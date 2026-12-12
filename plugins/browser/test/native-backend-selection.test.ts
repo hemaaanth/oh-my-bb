@@ -22,3 +22,8 @@ it('still requires Hyprland for desktop placement and legacy sessions', () => {
 it('keeps native home-routing restrictions', () => {
   expect(() => select('private', 'thr_test', true)).toThrow('local only');
 });
+it('does not pin .backend on doctor and allows relay discard when relay is unavailable', () => {
+  expect(source).toContain("if(command!=='doctor'){writePrivate(file,backend+'\\n');wroteBackendFile=file;}");
+  expect(source).toContain('if(relayUnavailable && command === "thread" && rest[0] === "discard")');
+  expect(source).toContain('if (process.exitCode !== 0 && wroteBackendFile) rmSync(wroteBackendFile, { force: true });');
+});

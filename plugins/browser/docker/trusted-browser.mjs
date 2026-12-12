@@ -3391,7 +3391,10 @@ function profilesCommand(args) {
   return 0;
 }
 
+let wroteBackendFile = "";
+
 function main(argv) {
+  wroteBackendFile = "";
   const [command, ...rest] = argv;
   if (command === "profiles") return profilesCommand(rest);
   if (command === "--version" && rest.length === 0) {
@@ -3410,7 +3413,7 @@ function main(argv) {
     }else{
       if(backend&&!['native','existing','agent','isolated','relay'].includes(backend))fail('Unknown browser backend');
       backend=backend||(usesUserspaceTailscale()?'isolated':selectedBackend(argv.some(arg=>arg==='--state-name'||arg.startsWith('--state-name='))?'selected':undefined));env.BB_BROWSER_BACKEND=backend;
-      writePrivate(file,backend+'\n');
+      if(command!=='doctor'){writePrivate(file,backend+'\n');wroteBackendFile=file;}
     }
   }
   const isolated = backend === 'isolated' || !backend && usesUserspaceTailscale() && !!threadOwner();
@@ -3418,6 +3421,11 @@ function main(argv) {
   if (runtimeCommand && (backend === "relay" || command === "fast")) {
     if (!threadOwner()) fail("relay requires BB_THREAD_ID");
     const result = spawnSync("bb", ["plugin", "run", "browser", Buffer.from(JSON.stringify({argv})).toString("base64url")], {encoding:'utf8', timeout:command === 'fast' ? 70_000 : 35_000,maxBuffer:12*1024*1024});
+    const relayUnavailable = backend === "relay" && result.status !== 0 && /Paired browser relay unavailable or revoked/u.test(result.stderr || "");
+    if(relayUnavailable && command === "thread" && rest[0] === "discard"){
+      rmSync(threadHoldPath(),{force:true});
+      return 0;
+    }
     if(result.stderr)process.stderr.write(result.stderr);
     if(result.status===0&&command==='thread'){
       if(rest[0]==='pause')writePrivate(threadHoldPath(),'manual\n');
@@ -3536,7 +3544,11 @@ function main(argv) {
 }
 
 function run(args) {
-  process.exitCode = main(args);
+  try {
+    process.exitCode = main(args);
+  } finally {
+    if (process.exitCode !== 0 && wroteBackendFile) rmSync(wroteBackendFile, { force: true });
+  }
   if(process.exitCode===0&&threadOwner()&&!existsSync(threadHoldPath())&&(args[0]==='close'&&args.includes('--all')||args[0]==='thread'&&['close','discard'].includes(args[1]))){
     if(!networkClosed&&setting('','network-service')==='sandboxes-v1'&&existsSync(join(home,'shared-network.json')))networkControl(false);
     rmSync(join(threadDir(),threadOwner()+'.backend'),{force:true});
