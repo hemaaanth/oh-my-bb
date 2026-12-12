@@ -384,6 +384,49 @@ describe("Catalog Executor connections", () => {
     expect((await harness.behavior.callRpc("executorConnections", null)).broken).toHaveLength(1);
   });
 
+  it("alerts immediately on live OAuth renewal failures and clears once the app succeeds", async () => {
+    let broken = true;
+    const executor = fakeExecutor({
+      connections: ["gtm"],
+      inventory: { apps: [{ id: "app_ph", slug: "posthog", name: "PostHog" }], accounts: [] },
+      execute: () => broken
+        ? JSON.stringify({
+            status: "completed",
+            execution: {
+              ok: false,
+              error: { kind: "ToolFailure", message: "AppProviderFailed (HTTP 502): PostHog rejected the credentials. OAuth refresh failed: invalid_client", response: { code: "AppProviderFailed" } },
+              toolCalls: [{ name: "posthog.exec", outcome: "failure" }],
+            },
+            unavailableApps: [],
+          })
+        : JSON.stringify({
+            status: "completed",
+            execution: { ok: true, value: "ok", toolCalls: [{ name: "posthog.exec", outcome: "success" }] },
+            unavailableApps: [],
+          }),
+    });
+    vi.stubGlobal("fetch", executor.fetcher);
+    const { bb, harness } = catalogHost();
+    await plugin(bb);
+    await signIn(harness, executor, "gtm");
+    await harness.behavior.runCli(["executor", "use", "gtm", "--project", "gtm"]);
+    const context = { threadId: "thr", projectId: "proj_gtm", signal: new AbortController().signal };
+
+    await executeTool(harness).execute({ code: "return tools.posthog.exec()" }, context);
+    expect((await harness.behavior.callRpc("executorConnections", null)).broken).toEqual([
+      expect.objectContaining({ address: "live:gtm:posthog", name: "posthog (gtm)", problem: "oauth_renewal_failed: invalid_client" }),
+    ]);
+
+    // Scheduled inventory check without app-scoped health must not wipe the live alert.
+    await harness.runSchedule("check-executor-connections");
+    expect((await harness.behavior.callRpc("executorConnections", null)).broken).toHaveLength(1);
+
+    // Once a real tool call succeeds, the live alert clears.
+    broken = false;
+    await executeTool(harness).execute({ code: "return tools.posthog.exec()" }, context);
+    expect((await harness.behavior.callRpc("executorConnections", null)).broken).toEqual([]);
+  });
+
   it("runs a plugin backend's code only in connections mapped to that plugin", async () => {
     const executor = fakeExecutor({ connections: ["fixture-worker", "gtm"] });
     vi.stubGlobal("fetch", executor.fetcher);

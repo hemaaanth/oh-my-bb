@@ -347,10 +347,93 @@ export function refreshTokens(origin: string, clientId: string, refreshToken: st
 // ---------------------------------------------------------------------------
 // Organization reads with a PAT
 
-/** One app's latest check of one account. Only `credentials_rejected` and `forbidden` need a person. */
+const AUTH_FAILURE_PATTERN = /OAuthRenewalFailed|OAuthReconnectRequired|AppProviderFailed|invalid_client|invalid_grant|invalid_token|INVALID_API_KEY|Invalid access token|rejected the credentials|Renewing the account.+failed/u;
+
+function classifyAuthFailure(detail: string): string | null {
+  if (!AUTH_FAILURE_PATTERN.test(detail)) return null;
+  if (/invalid_client/iu.test(detail)) return "oauth_renewal_failed: invalid_client";
+  if (/invalid_grant/iu.test(detail)) return "oauth_renewal_failed: invalid_grant";
+  if (/OAuthReconnectRequired/iu.test(detail)) return "expired: oauth_reconnect_required";
+  if (/OAuthRenewalFailed|Renewing the account.+failed/iu.test(detail)) return "oauth_renewal_failed";
+  return "credentials_rejected: invalid_token";
+}
+
+function appOfTool(name: unknown): string {
+  if (typeof name !== "string") return "";
+  const dot = name.indexOf(".");
+  return dot > 0 ? name.slice(0, dot).trim() : "";
+}
+
+/** Extracts live per-app auth failures and recoveries from one Executor execute result. */
+export function readExecutionAuthSignals(
+  outputText: string,
+  structured?: Record<string, unknown>,
+): { failed: Array<{ app: string; problem: string }>; succeeded: string[] } {
+  let payload = structured && ("execution" in structured || "unavailableApps" in structured) ? structured : undefined;
+  if (!payload && outputText.trim().startsWith("{")) {
+    try {
+      const parsed: unknown = JSON.parse(outputText);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) payload = parsed as Record<string, unknown>;
+    } catch {
+      return { failed: [], succeeded: [] };
+    }
+  }
+  if (!payload) return { failed: [], succeeded: [] };
+
+  const failed = new Map<string, string>();
+  const unavailable = Array.isArray(payload.unavailableApps) ? payload.unavailableApps : [];
+  for (const item of unavailable) {
+    const entry = record(item);
+    const app = (text(entry.name) || text(entry.app)).trim();
+    const reason = typeof entry.reason === "string" ? entry.reason : JSON.stringify(entry.reason ?? "");
+    const problem = classifyAuthFailure(reason);
+    if (app && problem) failed.set(app, problem);
+  }
+
+  const execution = record(payload.execution);
+  const toolCalls = Array.isArray(execution.toolCalls) ? execution.toolCalls.map(record) : [];
+  if (execution.ok === false) {
+    const error = record(execution.error);
+    const response = record(error.response);
+    const detail = [text(response.code), text(response.message), text(error.message)].filter(Boolean).join(" ");
+    const problem = classifyAuthFailure(detail);
+    if (problem) {
+      const failedApps = [...new Set(toolCalls.filter((call) => call.outcome === "failure").map((call) => appOfTool(call.name)).filter(Boolean))];
+      if (failedApps.length) {
+        for (const app of failedApps) failed.set(app, problem);
+      } else {
+        const match = /([A-Za-z0-9_-]+)\s+rejected the credentials/u.exec(detail);
+        if (match?.[1]) failed.set(match[1].toLowerCase(), problem);
+      }
+    }
+  } else if (execution.value !== undefined) {
+    const valueText = typeof execution.value === "string" ? execution.value : JSON.stringify(execution.value);
+    const problem = /INVALID_API_KEY|Invalid access token/u.test(valueText) ? "credentials_rejected: invalid_token" : null;
+    if (problem) {
+      for (const call of toolCalls) {
+        const app = call.outcome === "failure" ? appOfTool(call.name) : "";
+        if (app) failed.set(app, problem);
+      }
+    }
+  }
+
+  const succeeded = new Set<string>();
+  if (execution.ok !== false) {
+    for (const call of toolCalls) {
+      const app = call.outcome === "success" ? appOfTool(call.name) : "";
+      if (app && !failed.has(app)) succeeded.add(app);
+    }
+  }
+  return {
+    failed: [...failed.entries()].map(([app, problem]) => ({ app, problem })),
+    succeeded: [...succeeded],
+  };
+}
+
+/** One app's latest check of one account. Only auth/client failures need a person. */
 export interface AccountProblem { account: string; label: string; app: string; appName: string; problem: string }
 
-const BROKEN_CHECKS = new Set(["credentials_rejected", "forbidden"]);
+const BROKEN_CHECKS = new Set(["credentials_rejected", "forbidden", "oauth_renewal_failed", "unauthorized", "expired", "client_error"]);
 
 export class ExecutorApi {
   private organization: Promise<string> | null = null;

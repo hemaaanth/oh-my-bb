@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   ExecutorApi, McpConnectionClient, authorizationUrl, connectionUrl, exchangeCode, parseConnectionRef, parseRpcResponse,
-  readOutcome, refreshTokens, registerClient,
+  readExecutionAuthSignals, readOutcome, refreshTokens, registerClient,
 } from "./executor.js";
 import { fakeExecutor } from "./test-support/executor-fake.js";
 
@@ -102,5 +102,42 @@ describe("Executor client", () => {
     expect(await api.context()).toEqual({ organization: "org_1", slug: "hex", role: "owner" });
     expect(await api.accountProblems()).toEqual([{ account: "acct_1", label: "Goldsky", app: "slack", appName: "Slack", problem: "credentials_rejected: invalid_grant" }]);
     await expect(new ExecutorApi(ORIGIN, "wrong", executor.fetcher).context()).rejects.toMatchObject({ status: 401 });
+  });
+
+  it("extracts live OAuth renewal and invalid API key signals from execute responses", () => {
+    const renewal = JSON.stringify({
+      status: "completed",
+      execution: {
+        ok: false,
+        error: {
+          kind: "ToolFailure",
+          message: "AppProviderFailed (HTTP 502): PostHog rejected the credentials for account “goldsky” (HTTP 401). Renewing the account’s access failed: invalid_client",
+          response: { code: "AppProviderFailed", status: 502 },
+        },
+        toolCalls: [{ name: "posthog.exec", outcome: "failure" }],
+      },
+      unavailableApps: [],
+    });
+    expect(readExecutionAuthSignals(renewal)).toEqual({
+      failed: [{ app: "posthog", problem: "oauth_renewal_failed: invalid_client" }],
+      succeeded: [],
+    });
+
+    const discovery = JSON.stringify({
+      status: "completed",
+      execution: { ok: true, toolCalls: [{ name: "slack.read", outcome: "success" }] },
+      unavailableApps: [{ app: "posthog", reason: "OAuth refresh stage, HTTP 401, provider error invalid_client" }],
+    });
+    expect(readExecutionAuthSignals(discovery)).toEqual({
+      failed: [{ app: "posthog", problem: "oauth_renewal_failed: invalid_client" }],
+      succeeded: ["slack"],
+    });
+
+    const recovered = JSON.stringify({
+      status: "completed",
+      execution: { ok: true, value: "ok", toolCalls: [{ name: "posthog.exec", outcome: "success" }] },
+      unavailableApps: [],
+    });
+    expect(readExecutionAuthSignals(recovered)).toEqual({ failed: [], succeeded: ["posthog"] });
   });
 });

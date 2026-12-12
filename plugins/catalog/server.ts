@@ -7,7 +7,7 @@ import type { BbPluginApi, ExperimentalPluginRpcHandlerContext, PluginCliResult 
 import { z } from "zod";
 import {
   ExecutorApi, ExecutorError, McpConnectionClient, authorizationUrl, connectionIdPattern, connectionUrl, exchangeCode,
-  normalizeExecutorUrl, parseConnectionRef, refreshTokens, registerClient,
+  normalizeExecutorUrl, parseConnectionRef, readExecutionAuthSignals, refreshTokens, registerClient,
   type ApprovalRequired, type OAuthClient, type RemoteSkill, type ToolOutput,
 } from "./executor.js";
 import { harnessCatalog, materializeSkills } from "./materialize.js";
@@ -424,10 +424,40 @@ export default async function plugin(bb: BbPluginApi) {
       changed = true;
     }
     for (const [key, entry] of Object.entries(connectionAlerts)) {
-      if (current.has(key)) continue;
+      if (key.startsWith("live:") || current.has(key)) continue;
       const name = entry.name ?? key;
       recovered.push({ address: key, name, removed: false });
       bb.log.info(`Executor account ${name} works again.`);
+      delete connectionAlerts[key];
+      changed = true;
+    }
+    if (!changed) return;
+    await bb.storage.kv.set(CONNECTION_ALERTS_KEY, connectionAlerts);
+    bb.realtime.publish(CONNECTIONS_CHANGED, { recovered });
+  }
+  /** Surfaces live per-app auth/OAuth failures even when inventory omits app-scoped health. */
+  async function observeExecutionHealth(connection: string, output: Pick<ToolOutput, "text"> & { structured?: Record<string, unknown> }) {
+    const { failed, succeeded } = readExecutionAuthSignals(output.text, output.structured);
+    if (!failed.length && !succeeded.length) return;
+    const now = Date.now();
+    let changed = false;
+    const recovered: { address: string; name: string; removed: boolean }[] = [];
+    for (const { app, problem } of failed) {
+      const key = `live:${connection}:${app}`;
+      const known = connectionAlerts[key];
+      if (known?.problem === problem) continue;
+      const name = `${app} (${connection})`;
+      connectionAlerts[key] = { name, problem, since: known?.since ?? now };
+      bb.log.warn(`Executor app ${name} needs attention: ${problem}`);
+      changed = true;
+    }
+    for (const app of succeeded) {
+      const key = `live:${connection}:${app}`;
+      const entry = connectionAlerts[key];
+      if (!entry) continue;
+      const name = entry.name ?? key;
+      recovered.push({ address: key, name, removed: false });
+      bb.log.info(`Executor app ${name} works again.`);
       delete connectionAlerts[key];
       changed = true;
     }
@@ -708,7 +738,7 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   /** Asks for every approval the call needs, then returns its final output. */
-  async function finishCall(client: McpConnectionClient, context: ThreadContext, connection: string, first: ToolOutput): Promise<string> {
+  async function finishCall(client: McpConnectionClient, context: ThreadContext, connection: string, first: ToolOutput & { structured?: Record<string, unknown> }): Promise<string> {
     let output = first;
     for (let approvals = 0; output.approval && approvals < MAX_APPROVALS_PER_CALL; approvals += 1) {
       const approval = output.approval;
@@ -726,6 +756,7 @@ export default async function plugin(bb: BbPluginApi) {
       await client.resume(output.input.requestId, "decline", context.signal).catch(() => undefined);
       return `${output.input.address} asked for form input (${output.input.message || "no message"}). BB does not fill in forms for the user, so it declined the request. Pass the values as tool arguments instead.`;
     }
+    await observeExecutionHealth(connection, output).catch(() => undefined);
     return output.text;
   }
 
@@ -814,7 +845,10 @@ export default async function plugin(bb: BbPluginApi) {
         throw new Error(`${output.input.address} asked for form input, which plugin calls cannot give, so this plugin declined it.`);
       }
       const approval = output.approval;
-      if (!approval) return { text: output.text, paused: null };
+      if (!approval) {
+        await observeExecutionHealth(toolkit, output).catch(() => undefined);
+        return { text: output.text, paused: null };
+      }
       if (mode === "read") {
         outcome("declined");
         await client.resume(approval.requestId, "decline", AbortSignal.timeout(PLUGIN_CALL_TIMEOUT_MS))
