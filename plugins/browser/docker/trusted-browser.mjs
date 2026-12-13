@@ -1393,6 +1393,28 @@ function privateDisplayServer() {
   return which("Xtigervnc") || which("Xvnc");
 }
 
+function inWorkloadCgroup() {
+  if (process.platform !== "linux") return false;
+  try { return readFileSync("/proc/self/cgroup", "utf8").includes("/bbworkloads.slice/"); }
+  catch { return false; }
+}
+
+function systemdUserBusAvailable() {
+  if (env.DBUS_SESSION_BUS_ADDRESS) return true;
+  return Boolean(env.XDG_RUNTIME_DIR && existsSync(join(env.XDG_RUNTIME_DIR, "bus")));
+}
+
+// Long-lived browser/display daemons must not inherit a BB agent's
+// bbworkloads.slice scope (TasksMax=512 / MemoryMax=4G), or Brave's zygotes
+// and renderers stay trapped in that cap and crash with SIGILL/SIGTRAP.
+function spawnOutsideWorkload(command, args, options) {
+  const systemdRun = inWorkloadCgroup() && systemdUserBusAvailable() ? which("systemd-run") : null;
+  if (systemdRun) {
+    return spawn(systemdRun, ["--user", "--scope", "--quiet", "--slice=app.slice", "--", command, ...args], options);
+  }
+  return spawn(command, args, options);
+}
+
 // Starts a private display: a cookie file, TigerVNC on a 0600 unix socket with
 // no TCP listener, and Openbox to maximize windows.
 function startPrivateDisplay(identity, children) {
@@ -1414,7 +1436,7 @@ function startPrivateDisplay(identity, children) {
   const vncSocket = `/tmp/bb-vnc-${randomBytes(16).toString("hex")}.sock`;
   const log = openSync(join(identity.dir, "display.log"), "a", 0o600);
   try {
-    const x = spawn(server, [name, "-geometry", `${NATIVE_WINDOW.width}x${NATIVE_WINDOW.height}`, "-depth", "24", "-rfbport", "-1", "-rfbunixpath", vncSocket, "-rfbunixmode", "0600", "-SecurityTypes", "None", "-AcceptSetDesktopSize", "0", "-AlwaysShared", "-nolisten", "tcp", "-auth", authority], { detached: true, stdio: ["ignore", log, log] });
+    const x = spawnOutsideWorkload(server, [name, "-geometry", `${NATIVE_WINDOW.width}x${NATIVE_WINDOW.height}`, "-depth", "24", "-rfbport", "-1", "-rfbunixpath", vncSocket, "-rfbunixmode", "0600", "-SecurityTypes", "None", "-AcceptSetDesktopSize", "0", "-AlwaysShared", "-nolisten", "tcp", "-auth", authority], { detached: true, stdio: ["ignore", log, log] });
     x.on("error", () => {});
     x.unref();
     if (x.pid) children.push(x.pid);
@@ -1423,7 +1445,8 @@ function startPrivateDisplay(identity, children) {
     if (!waitFor(() => existsSync(`/tmp/.X11-unix/X${number}`) && existsSync(vncSocket), 10_000)) fail(`the private browser display did not start; see ${join(identity.dir, "display.log")}`);
     const config=join(identity.dir,"openbox.xml");
     writePrivate(config,'<?xml version="1.0"?><openbox_config xmlns="http://openbox.org/3.4/rc"><applications><application type="normal"><maximized>yes</maximized></application></applications></openbox_config>');
-    const manager = spawn("openbox", ["--sm-disable","--config-file",config], { detached: true, stdio: ["ignore", log, log], env: { ...agentBrowserEnv(), DISPLAY: name, XAUTHORITY: authority, WAYLAND_DISPLAY: "" } });
+    const openboxBin = which("openbox") || "openbox";
+    const manager = spawnOutsideWorkload(openboxBin, ["--sm-disable","--config-file",config], { detached: true, stdio: ["ignore", log, log], env: { ...agentBrowserEnv(), DISPLAY: name, XAUTHORITY: authority, WAYLAND_DISPLAY: "" } });
     manager.on("error", () => {});
     manager.unref();
     if (manager.pid) children.push(manager.pid);
@@ -1533,7 +1556,7 @@ function startNativeBrowser(identity, children, placement = "desktop") {
       const env = display
         ? { ...agentBrowserEnv(), DISPLAY: display.name, XAUTHORITY: display.authority, WAYLAND_DISPLAY: "", GTK_USE_PORTAL: "0", GDK_BACKEND: "x11", GDK_SCALE: "1", GDK_DPI_SCALE: "1" }
         : agentBrowserEnv();
-      child = spawn(identity.brave.path, flags, { detached: true, stdio: ["ignore", log, log], env });
+      child = spawnOutsideWorkload(identity.brave.path, flags, { detached: true, stdio: ["ignore", log, log], env });
       child.unref();
       if (child.pid) children.push(child.pid);
       logNativeLifecycle(identity, "launch-started", { pid: child.pid, port }, { method });
@@ -2759,13 +2782,22 @@ let step = 'connect';
  } else if (input.op === 'show') {
    if (!owned.length) throw Error('thread window is no longer open');
    output = {ok:true}; // Attention requests never activate a desktop window.
- } else if (input.op === 'prepare') {
+ } else if (input.op === 'prepare' || input.op === 'focus') {
    if(!owned.length)throw Error('thread window is no longer open');
-   for(const target of owned){
-     const {sessionId}=await call('Target.attachToTarget',{targetId:target.targetId,flatten:true});
-     try{await call('Page.setInterceptFileChooserDialog',{enabled:false},sessionId);}finally{await detach(sessionId);}
+   if (input.op === 'prepare') {
+     for(const target of owned){
+       const {sessionId}=await call('Target.attachToTarget',{targetId:target.targetId,flatten:true});
+       try{await call('Page.setInterceptFileChooserDialog',{enabled:false},sessionId);}finally{await detach(sessionId);}
+     }
    }
-   if(input.privateDisplay)await call('Browser.setWindowBounds',{windowId:record.windowId,bounds:{windowState:'maximized'}});
+   if(input.privateDisplay){
+     const last = record?.lastSession && record?.sessions?.[record.lastSession];
+     const active = (last && owned.find(t => t.targetId === last)) || owned[0];
+     await call('Target.activateTarget',{targetId:active.targetId});
+     const {sessionId}=await call('Target.attachToTarget',{targetId:active.targetId,flatten:true});
+     try{await call('Page.bringToFront',{},sessionId);}finally{await detach(sessionId);}
+     await call('Browser.setWindowBounds',{windowId:record.windowId,bounds:{windowState:'maximized'}});
+   }
  } else if (input.op === 'close') {
    for (const target of [...owned].reverse()) { try { await call('Target.closeTarget', {targetId:target.targetId}); } catch {} }
    const ids = new Set(owned.map(t => t.targetId));
@@ -2957,6 +2989,7 @@ function threadCommand(args) {
       const display = privateDisplayLive(browser);
       if (!display) fail(identity.thread?"Thread private desktop unavailable; open this browser first":"the browser runs on this host's own desktop; open the browser workspace there");
       if (!existsSync(threadHoldPath()) && args[1] !== "--watch") fail("pause this thread's browser for interactive access, or pass --watch");
+      if (identity.thread) withThreadLock(identity, () => { if (readThreadRecord(identity)) threadCdp(identity, browser, "focus"); });
       console.log(JSON.stringify({display:display.name, authority:display.authority, vncSocket:display.vncSocket, owner:{pid:browser.pid, start:processStart(browser.pid)}, displayOwner:{pid:display.pid, start:display.start}}));
       return 0;
     });

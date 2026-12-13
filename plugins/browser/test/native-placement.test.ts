@@ -114,3 +114,49 @@ it('drops saved windows before every native launch',()=>{
  });
  expect(removed).toEqual(['/p/Default/Sessions']);
 });
+it('escapes bbworkloads.slice via systemd-run when launching browser/display daemons',()=>{
+ const helper=source.slice(source.indexOf('function inWorkloadCgroup()'),source.indexOf('// Starts a private display:'));
+ const run=(opts:{platform?:string;cgroup?:string;env?:Record<string,string>;bus?:boolean;systemdRun?:string|null})=>{
+  const calls:Array<[string,string[]]>=[];
+  runInNewContext(helper+';spawnOutsideWorkload("/opt/brave",["--flag"],{detached:true})',{
+   process:{platform:opts.platform??'linux'},
+   env:opts.env??{XDG_RUNTIME_DIR:'/run/user/1000'},
+   join:(...p:string[])=>p.join('/'),
+   readFileSync:()=>opts.cgroup??'0::/user.slice/user-1000.slice/user@1000.service/bbworkloads.slice/run-1.scope\n',
+   existsSync:(p:string)=>opts.bus!==false&&p==='/run/user/1000/bus',
+   which:(bin:string)=>bin==='systemd-run'?(opts.systemdRun===undefined?'/usr/bin/systemd-run':opts.systemdRun):null,
+   spawn:(cmd:string,args:string[])=>{calls.push([cmd,args]);return {pid:1};},
+  });
+  return calls;
+ };
+ expect(run({})).toEqual([['/usr/bin/systemd-run',['--user','--scope','--quiet','--slice=app.slice','--','/opt/brave','--flag']]]);
+ expect(run({env:{DBUS_SESSION_BUS_ADDRESS:'unix:path=/run/user/1000/bus'},bus:false})).toEqual([['/usr/bin/systemd-run',['--user','--scope','--quiet','--slice=app.slice','--','/opt/brave','--flag']]]);
+ expect(run({env:{}})).toEqual([['/opt/brave',['--flag']]]);
+ expect(run({cgroup:'0::/user.slice/user-1000.slice/user@1000.service/app.slice/app.scope\n'})).toEqual([['/opt/brave',['--flag']]]);
+ expect(run({bus:false})).toEqual([['/opt/brave',['--flag']]]);
+ expect(run({systemdRun:null})).toEqual([['/opt/brave',['--flag']]]);
+ expect(run({platform:'darwin'})).toEqual([['/opt/brave',['--flag']]]);
+});
+it('raises the calling thread window on private displays during thread desktop',()=>{
+ const desktopOp=source.slice(source.indexOf('  if (op === "desktop") {'),source.indexOf('  if (![\'show\','));
+ const cdpOps:string[]=[];
+ const printed:string[]=[];
+ runInNewContext(`(function(){const op="desktop",args=["desktop"];${desktopOp}})()`,{
+  plannedIdentity:()=>({backend:'native',thread:'thr_a'}),
+  withNativeBrowser:(_:unknown,launch:boolean,f:(b:unknown)=>unknown)=>{expect(launch).toBe(false);return f({pid:10,placement:'private',display:{name:':99',authority:'/a',vncSocket:'/tmp/s',pid:11,start:1}});},
+  privateDisplayLive:(b:any)=>b.display,
+  existsSync:()=>true,threadHoldPath:()=>'/hold',
+  withThreadLock:(_:unknown,f:()=>unknown)=>f(),
+  readThreadRecord:()=>({windowId:42,sessions:{s1:'t1'}}),
+  threadCdp:(_:unknown,__:unknown,action:string)=>{cdpOps.push(action);return {};},
+  processStart:()=>1,fail:(m:string)=>{throw Error(m)},console:{log:(s:string)=>printed.push(s)},JSON,
+ });
+ expect(cdpOps).toEqual(['focus']);
+ expect(JSON.parse(printed[0]!).display).toBe(':99');
+});
+it('activates and brings the active thread tab to front only on private displays',()=>{
+ const cdpBlock=source.slice(source.indexOf(" } else if (input.op === 'prepare' || input.op === 'focus') {"),source.indexOf(" } else if (input.op === 'close') {"));
+ expect(cdpBlock).toContain("Target.activateTarget");
+ expect(cdpBlock).toContain("Page.bringToFront");
+ expect(cdpBlock).toContain("if(input.privateDisplay)");
+});
