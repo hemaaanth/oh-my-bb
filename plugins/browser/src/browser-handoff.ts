@@ -30,13 +30,24 @@ export function browserThreadControl(input: { threadId: string; action: "pause" 
   });
 }
 
-export const BROWSER_AGENT_INSTRUCTIONS = 'Use bb-browser for browser work. Keep BB_THREAD_ID set so the thread owns its windows. Threads using the same native project and BB_BROWSER_PROFILE share sign-ins and storage. Each thread owns its window and named tab group. Set BB_BROWSER_NATIVE_PROFILE_MODE=isolated for disposable sign-ins and storage. Native placement follows BB_BROWSER_DISPLAY=auto|desktop|private: auto uses the local workspace while the host screen is on and unlocked, otherwise a private display when bb Connect has remote presence. A running browser keeps its placement until it closes. Honor an explicit local workspace request with BB_BROWSER_DISPLAY=desktop and keep BB_THREAD_ID intact. Isolated sessions use private desktops. Use browser_handoff when login, OAuth, a bot check, or another manual browser action needs the user, or when the user should see or use a window. The thread browser closes when the turn ends unless browser_handoff holds it, so never point the user at a workspace window without one. It pauses automation until Done, Reply or Cancel. On sandbox hosts with the optional Sandboxes integration, browser_handoff and browser_live embed isolated private desktops. Shared native profiles use page-only handoff. On the user\'s own computer, browser_live is unavailable and handoff offers page-only controls in BB; it names the workspace when the window is on the desktop. Native desktop placement uses the configured workspace without focusing it; private placement stays off the user workspace. Never activate windows, change workspaces, or capture the user desktop. Relay/existing keep their supported page-only behavior. After opening a page with bb-browser, show a view-only browser_live card by default and immediately emit ::browser-live{} once on its own line in a progress message before continuing browser actions. Reuse the existing card during that browser session rather than posting one per action. Respect a user-closed view or a request to keep browsing hidden; do not reopen it automatically. If desktop streaming is unavailable, continue without enabling integrations or repeatedly retrying the viewer. Close owned browser sessions with bb-browser close --all when finished unless the user is still watching.';
+export const BROWSER_AGENT_INSTRUCTIONS = 'Use bb-browser for browser work. Keep BB_THREAD_ID set so the thread owns its windows. Threads using the same native project and BB_BROWSER_PROFILE share sign-ins and storage. Each thread owns its window and named tab group. Set BB_BROWSER_NATIVE_PROFILE_MODE=isolated for disposable sign-ins and storage. Native placement follows BB_BROWSER_DISPLAY=auto|desktop|private: auto uses a private display when bb Connect has recent remote activity or when the host screen is locked/off with remote presence, and otherwise uses the local workspace. A running browser keeps its placement until it closes. Honor an explicit local workspace request with BB_BROWSER_DISPLAY=desktop and keep BB_THREAD_ID intact. Isolated sessions use private desktops. Use browser_handoff when login, OAuth, a bot check, or another manual browser action needs the user, or when the user should see or use a window. The thread browser closes when the turn ends unless browser_handoff holds it, so never point the user at a workspace window without one. It pauses automation until Done, Reply or Cancel. On sandbox hosts with the optional Sandboxes integration, browser_handoff and browser_live embed isolated private desktops. On the user\'s own computer, browser_live is unavailable; desktop-placed handoffs name the workspace with no remote page viewer, while private-display handoffs stream through Sandboxes in a new browser tab. Native desktop placement uses the configured workspace without focusing it; private placement stays off the user workspace. Never activate windows, change workspaces, or capture the user desktop. Relay/existing keep their supported page-only behavior. After opening a page with bb-browser, show a view-only browser_live card by default and immediately emit ::browser-live{} once on its own line in a progress message before continuing browser actions. Reuse the existing card during that browser session rather than posting one per action. Respect a user-closed view or a request to keep browsing hidden; do not reopen it automatically. If desktop streaming is unavailable, continue without enabling integrations or repeatedly retrying the viewer. Close owned browser sessions with bb-browser close --all when finished unless the user is still watching.';
+
+const VIEWER_TTL_MS = 15 * 60_000;
+const LOCAL_HANDOFF_TIMEOUT_MS = 24 * 60 * 60_000;
+const SANDBOX_HANDOFF_TIMEOUT_MS = 60 * 60_000;
 
 export function registerBrowserHandoff(bb: BbPluginApi, idle?: { hold(hostId: string, threadId: string): void | Promise<void>; release(hostId: string, threadId: string): void | Promise<void>;openDesktop?(hostId:string,threadId:string,viewOnly?:boolean):Promise<string|null>;closeDesktop?(threadId:string):Promise<void> },connect?:ConnectStatus) {
   const viewer = registerViewer(bb,connect);
   const client = bb.hosts.experimental_client({ contract: browserHandoffHostContract });
   const controller = new AbortController();
   const pending = new Set<string>();
+  const pendingHandoffs = new Map<string, {
+    hostId: string;
+    sandbox: boolean;
+    localDesktop: boolean;
+    localPrivate: boolean;
+    refreshing?: Promise<{ viewerUrl?: string; viewerExpiresAt?: number; inlineViewer: boolean }>;
+  }>();
   const active = new Set<string>();
   bb.events.on("thread.active", ({ thread }) => { active.add(thread.id); });
   bb.onDispose(() => controller.abort());
@@ -69,6 +80,19 @@ export function registerBrowserHandoff(bb: BbPluginApi, idle?: { hold(hostId: st
     })().finally(()=>opening.delete(id));
     opening.set(id,task);return task;
   };
+  const openHandoffViewer = async (
+    threadId: string,
+    meta: { hostId: string; sandbox: boolean; localDesktop: boolean; localPrivate: boolean },
+  ): Promise<{ viewerUrl?: string; viewerExpiresAt?: number; inlineViewer: boolean }> => {
+    const desktopUrl = meta.localDesktop ? null : await idle?.openDesktop?.(meta.hostId, threadId);
+    // Sandbox desktops embed inline; local private displays open in a new tab
+    // because per-port getbb.app shares cannot complete sign-in inside an iframe.
+    // Local desktop windows never expose the /viewer screenshot fallback.
+    const inlineViewer = !!desktopUrl && meta.sandbox;
+    const viewerUrl = desktopUrl ?? (meta.localDesktop || meta.localPrivate ? undefined : await viewer.issue(threadId, meta.hostId));
+    const viewerExpiresAt = viewerUrl ? Date.now() + VIEWER_TTL_MS : undefined;
+    return { inlineViewer, ...(viewerUrl ? { viewerUrl } : {}), ...(viewerExpiresAt ? { viewerExpiresAt } : {}) };
+  };
   bb.rpc.register(browserHandoffRpcContract, {
     openBrowserView:({threadId})=>startLive(threadId),
     getBrowserView:async({threadId})=>state(threadId),
@@ -76,6 +100,14 @@ export function registerBrowserHandoff(bb: BbPluginApi, idle?: { hold(hostId: st
     showBrowserHandoff: async ({ threadId: id }) => {
       if (!pending.has(id)) throw new Error("This thread is not waiting for browser input");
       return control(id, "show");
+    },
+    refreshBrowserHandoff: async ({ threadId: id }) => {
+      const meta = pendingHandoffs.get(id);
+      if (!meta) throw new Error("This thread is not waiting for browser input");
+      meta.refreshing ??= openHandoffViewer(id, meta).finally(() => {
+        if (pendingHandoffs.get(id) === meta) meta.refreshing = undefined;
+      });
+      return meta.refreshing;
     },
   });
   bb.agents.registerTool({
@@ -91,7 +123,7 @@ export function registerBrowserHandoff(bb: BbPluginApi, idle?: { hold(hostId: st
   bb.agents.registerTool({
     name: "browser_handoff",
     description: "Pause this thread's browser and ask the user to complete a login, OAuth, button click, or bot check. Shows a native BB action card. Returns after Done, Reply or Cancel.",
-    instructions: "Use when browser work needs a person. Open the relevant page with bb-browser first. Explain the exact action. Do not ask for passwords or codes in chat. While this tool waits, leave the browser alone. After Done, take a fresh snapshot and verify the result before continuing. A reply returns the user’s context or direction without confirming completion; follow that direction. On cancellation stop this browser task.",
+    instructions: "Use when browser work needs a person. Open the relevant page with bb-browser first. Explain the exact action. Refer to the pending browser action card without saying 'above'. Do not ask for passwords or codes in chat. While this tool waits, leave the browser alone. After Done, take a fresh snapshot and verify the result before continuing. A reply returns the user’s context or direction without confirming completion; follow that direction. On cancellation stop this browser task.",
     parameters: z.object({ reason: z.enum(["login", "oauth", "bot-check", "button", "other"]), instructions: z.string().trim().min(1).max(2000) }).strict(),
     presentation: { label: { pending: "Browser needs your attention", completed: "Browser handoff answered" }, icon: { glyph: "Globe" } },
     execute: async (input, context) => {
@@ -100,6 +132,7 @@ export function registerBrowserHandoff(bb: BbPluginApi, idle?: { hold(hostId: st
       if (pending.has(context.threadId)) throw new Error("This thread already has a browser handoff");
       pending.add(context.threadId);
       let completed = false;
+      let timedOut = false;
       let reply: string | null = null;
       let cleanupOk = false;
       let pauseAttempted = false;
@@ -110,17 +143,38 @@ export function registerBrowserHandoff(bb: BbPluginApi, idle?: { hold(hostId: st
         const paused = await control(context.threadId, "pause", context.signal, hostId);
         if (!paused.ok) throw new Error(`Could not pause the browser for manual input: ${paused.error || "bb-browser thread pause failed on this host"}`);
         const host = await bb.sdk.hosts.get({ hostId });
-        const desktopUrl=await idle?.openDesktop?.(hostId,context.threadId);
-        // A window on the desktop is easiest to use there. The page view works from anywhere.
-        const pageNotice = paused.placement === "desktop" && !host.machineProviderId?.startsWith("sandbox-")
-          ? `The browser window is on workspace ${paused.workspace ?? "8"} of ${host.name}. If you are at that computer, use it there. Otherwise open the page view. It has no browser toolbar or system dialogs.`
-          : "Open the page view to act in the browser. It has no browser toolbar or system dialogs.";
+        const sandbox = !!host.machineProviderId?.startsWith("sandbox-");
+        const localDesktop = !sandbox && paused.placement === "desktop";
+        const localPrivate = !sandbox && paused.placement === "private";
+        const meta = { hostId, sandbox, localDesktop, localPrivate };
+        const { inlineViewer, viewerUrl, viewerExpiresAt } = await openHandoffViewer(context.threadId, meta);
+        const hasDesktopStream = !!viewerUrl && (inlineViewer || localPrivate || !viewerUrl.startsWith("/api/v1/plugins/browser/http/viewer"));
+        const viewerNotice = localDesktop
+          ? `The browser window is on workspace ${paused.workspace ?? "8"} of ${host.name}. Use it there, then select Done.`
+          : localPrivate && hasDesktopStream
+            ? "Open the browser session in a new tab to act in the browser, then select Done here."
+            : localPrivate
+              ? `Remote browser streaming requires Sandboxes integration in Browser settings. Enable it and retry, or use BB_BROWSER_DISPLAY=desktop at ${host.name}.`
+              : !hasDesktopStream
+                ? "Open the page view to act in the browser. It has no browser toolbar or system dialogs."
+                : undefined;
+        pendingHandoffs.set(context.threadId, meta);
         const result = await bb.ui.requestInput({
           threadId: context.threadId, rendererId: BROWSER_HANDOFF_RENDERER,
-          title: "Browser needs your attention", payload: { ...input, host: host.name, inlineViewer:!!desktopUrl,viewerUrl:desktopUrl??await viewer.issue(context.threadId,hostId),...(!desktopUrl?{viewerNotice:pageNotice}:{}) }, timeoutMs: 15 * 60_000,
+          title: "Browser needs your attention",
+          payload: {
+            ...input,
+            host: host.name,
+            inlineViewer,
+            ...(viewerUrl ? { viewerUrl } : {}),
+            ...(viewerExpiresAt ? { viewerExpiresAt } : {}),
+            ...(viewerNotice ? { viewerNotice } : {}),
+          },
+          timeoutMs: sandbox ? SANDBOX_HANDOFF_TIMEOUT_MS : LOCAL_HANDOFF_TIMEOUT_MS,
           presentation: { label: { pending: "Waiting for your browser action", completed: "Browser action answered" }, icon: { glyph: "Globe" } },
           describeSubmission: value => { const parsed = browserHandoffAnswer.safeParse(value); return { title: parsed.success && "reply" in parsed.data ? "Replied to browser request" : parsed.success && "done" in parsed.data && parsed.data.done ? "Finished browser action" : "Cancelled browser action" }; },
         }, { signal: context.signal });
+        timedOut = result.outcome === "cancelled" && result.reason === "timeout";
         const answer = result.outcome === "submitted" ? browserHandoffAnswer.safeParse(result.value) : null;
         if (answer?.success) {
           if ("reply" in answer.data) reply = answer.data.reply;
@@ -128,6 +182,9 @@ export function registerBrowserHandoff(bb: BbPluginApi, idle?: { hold(hostId: st
         }
 
       } finally {
+        const meta = pendingHandoffs.get(context.threadId);
+        pendingHandoffs.delete(context.threadId);
+        await meta?.refreshing?.catch(() => {});
         viewer.revoke(context.threadId);
         let desktopClosed=true;
         try{await idle?.closeDesktop?.(context.threadId);}catch{desktopClosed=false;bb.log.warn("Desktop viewer cleanup could not be confirmed; discarding its browser");}
@@ -141,7 +198,10 @@ export function registerBrowserHandoff(bb: BbPluginApi, idle?: { hold(hostId: st
       }
       if (!cleanupOk) return { content: [{ type: "text" as const, text: "Browser handoff cleanup could not be confirmed. Stop automation. Check that its viewer has closed before reopening the browser." }], isError: true };
       if (reply !== null) return `The user replied to the browser request:\n\n${reply}\n\nThe browser action is not confirmed complete. The session is available. Follow the user’s direction before further checks or actions; do not treat this as Done.`;
-      return completed ? "The user finished the browser action. Take a fresh bb-browser snapshot and verify it before continuing." : { content: [{ type: "text" as const, text: "Browser handoff cancelled or expired. Stop this browser task. Its window has been closed." }], isError: true };
+      if (completed) return "The user finished the browser action. Take a fresh bb-browser snapshot and verify it before continuing.";
+      // Return a non-error string on timeout so BB delivers it to an idle thread instead of dropping it silently.
+      if (timedOut) return "Browser handoff expired after waiting with no response. Its window has been closed. Tell the user the handoff expired and offer to reopen it if they still want to continue; do not say a handoff card is still open.";
+      return { content: [{ type: "text" as const, text: "Browser handoff cancelled or expired. Stop this browser task. Its window has been closed." }], isError: true };
     },
   });
 

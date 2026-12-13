@@ -104,18 +104,29 @@ it('offers page-only handoff without probing Sandboxes when desktop integration 
  expect(harness.inspection.sdk.callsTo('plugins.callRpc')).toEqual([]);
  harness.behavior.submitInteraction(harness.pendingInteractions[0].id,{done:true});await done;
 });
-it('points a person at the desktop window and still offers the page view',async()=>{
+it('points a person at the desktop window without exposing a /viewer link',async()=>{
  const {harness,thread,start,setWindow}=setup();
  expect(await harness.behavior.callAgentTool('browser_live',{action:'open'},{threadId:thread.id})).toContain('only on sandbox hosts');
  setWindow({placement:'desktop',workspace:'8'});
  const done=start();await vi.waitFor(()=>expect(harness.pendingInteractions).toHaveLength(1));
- expect(harness.pendingInteractions[0].payload).toMatchObject({inlineViewer:false,viewerUrl:expect.stringContaining('/http/viewer?token='),viewerNotice:expect.stringContaining('workspace 8 of My desktop')});
+ expect(harness.pendingInteractions[0].payload).toMatchObject({inlineViewer:false,viewerNotice:expect.stringContaining('workspace 8 of My desktop')});
+ expect(harness.pendingInteractions[0].payload).not.toHaveProperty('viewerUrl');
  harness.behavior.submitInteraction(harness.pendingInteractions[0].id,{done:true});await done;
 });
-it('does not name a workspace for a private display',async()=>{
+it('streams a local private display in a new tab instead of /viewer',async()=>{
+ const openDesktop=vi.fn(async()=>'https://local--4567.getbb.app/#grant'),closeDesktop=vi.fn(async()=>{});
+ const {harness,start,setWindow}=setup({openDesktop,closeDesktop},false);setWindow({placement:'private',workspace:'8'});
+ const done=start();await vi.waitFor(()=>expect(harness.pendingInteractions).toHaveLength(1));
+ expect(harness.pendingInteractions[0].payload).toMatchObject({inlineViewer:false,viewerUrl:'https://local--4567.getbb.app/#grant',viewerNotice:expect.stringContaining('new tab')});
+ expect(harness.pendingInteractions[0].payload).toMatchObject({viewerNotice:expect.not.stringContaining('workspace')});
+ harness.behavior.submitInteraction(harness.pendingInteractions[0].id,{done:true});await done;
+ expect(closeDesktop).toHaveBeenCalledWith('thr_browser');
+});
+it('does not fall back to /viewer when a local private display cannot stream',async()=>{
  const {harness,start,setWindow}=setup();setWindow({placement:'private',workspace:'8'});
  const done=start();await vi.waitFor(()=>expect(harness.pendingInteractions).toHaveLength(1));
- expect(harness.pendingInteractions[0].payload).toMatchObject({inlineViewer:false,viewerNotice:expect.not.stringContaining('workspace')});
+ expect(harness.pendingInteractions[0].payload).toMatchObject({inlineViewer:false,viewerNotice:expect.stringContaining('Sandboxes integration')});
+ expect(harness.pendingInteractions[0].payload).not.toHaveProperty('viewerUrl');
  harness.behavior.submitInteraction(harness.pendingInteractions[0].id,{done:true});await done;
 });
 it('revokes watching before an interactive inline handoff and prevents watch reopening while pending',async()=>{
@@ -161,4 +172,51 @@ it("reports the host pause error without suggesting an unverified update", async
   const {start, setOk} = setup();
   setOk(false, "native desktop requires a Hyprland session");
   await expect(start()).rejects.toThrow("Could not pause the browser for manual input: native desktop requires a Hyprland session");
+});
+
+it("keeps local handoffs open past 15 minutes, refreshes expired viewer links on demand, and returns a deliverable timeout message", async () => {
+  vi.useFakeTimers();
+  try {
+    let issued = 0;
+    const openDesktop = vi.fn(async () => `https://local--4567.getbb.app/#grant-${++issued}`);
+    const closeDesktop = vi.fn(async () => {});
+    const { harness, thread, start, actions, setWindow } = setup({ openDesktop, closeDesktop }, false);
+    setWindow({ placement: "private", workspace: "8" });
+    const done = start();
+    await vi.waitFor(() => expect(harness.pendingInteractions).toHaveLength(1));
+    expect(harness.pendingInteractions[0]).toMatchObject({
+      timeoutMs: 24 * 60 * 60_000,
+      payload: {
+        viewerUrl: "https://local--4567.getbb.app/#grant-1",
+        viewerExpiresAt: expect.any(Number),
+      },
+    });
+    await vi.advanceTimersByTimeAsync(16 * 60_000);
+    expect(harness.pendingInteractions).toHaveLength(1);
+    const refreshed = await harness.behavior.callRpc("refreshBrowserHandoff", { threadId: thread.id });
+    expect(refreshed).toMatchObject({
+      inlineViewer: false,
+      viewerUrl: "https://local--4567.getbb.app/#grant-2",
+      viewerExpiresAt: expect.any(Number),
+    });
+    await vi.advanceTimersByTimeAsync(24 * 60 * 60_000);
+    const response = await done;
+    expect(typeof response).toBe("string");
+    expect(response).toContain("expired");
+    expect(actions()).toEqual(["pause", "discard"]);
+    await expect(harness.behavior.callRpc("refreshBrowserHandoff", { threadId: thread.id })).rejects.toThrow("not waiting");
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("uses a 60-minute handoff timeout on sandbox hosts", async () => {
+  const openDesktop = vi.fn(async () => "https://sandbox--1234.getbb.app/#grant");
+  const closeDesktop = vi.fn(async () => {});
+  const { harness, start } = setup({ openDesktop, closeDesktop }, true);
+  const done = start();
+  await vi.waitFor(() => expect(harness.pendingInteractions).toHaveLength(1));
+  expect(harness.pendingInteractions[0].timeoutMs).toBe(60 * 60_000);
+  harness.behavior.submitInteraction(harness.pendingInteractions[0].id, { done: true });
+  await done;
 });

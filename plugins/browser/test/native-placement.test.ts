@@ -3,12 +3,12 @@ import {runInNewContext} from 'node:vm';
 import {expect,it} from 'vitest';
 const source=readFileSync('docker/trusted-browser.mjs','utf8');
 const functions=source.slice(source.indexOf('function displayMode()'),source.indexOf('function privateDisplayServer()'))+source.slice(source.indexOf('function withNativeBrowser('),source.indexOf('function stateMarkerPath('));
-type Seat={session?:boolean;locked?:boolean;dpms?:boolean};
+type Seat={session?:boolean;locked?:boolean;dpms?:boolean;recentRemote?:boolean};
 const placementContext=(mode:string,remote:boolean,seat:Seat={},running:unknown=null,leased=true)=>{
  const launched:string[]=[],moves:unknown[]=[];
  const context:any={
   setting:()=>mode,env:{},which:()=>'/fixture/bb',
-  spawnSync:(command:string)=>({stdout:command==='hyprctl'?JSON.stringify([{name:'DP-1',disabled:false,dpmsStatus:seat.dpms??true}]):JSON.stringify({remoteClients:remote?1:0})}),
+  spawnSync:(command:string)=>({stdout:command==='hyprctl'?JSON.stringify([{name:'DP-1',disabled:false,dpmsStatus:seat.dpms??true}]):JSON.stringify({remoteClients:remote?1:0,...(seat.recentRemote?{lastRemoteActivityAt:Date.now()}:{})})}),
   hyprlandSession:()=>seat.session??false,readdirSync:()=>['1','2','self'],statSync:()=>({uid:1000}),
   readFileSync:(path:string)=>path==='/proc/2/comm'&&seat.locked?'hyprlock\n':'bash\n',
   fail:(message:string)=>{throw Error(message)},
@@ -25,8 +25,10 @@ const placementContext=(mode:string,remote:boolean,seat:Seat={},running:unknown=
 };
 it.each([
  ['auto',false,{},'desktop'],['auto',true,{},'private'],['desktop',true,{},'desktop'],['private',false,{session:true},'private'],
- // A connected phone or web client does not hide someone who sits at the host.
+ // An idle connected phone or web client does not hide someone who sits at the host.
  ['auto',true,{session:true},'desktop'],
+ // Recent remote interaction chooses a private display even if the local monitor has not locked yet.
+ ['auto',true,{session:true,recentRemote:true},'private'],
  ['auto',true,{session:true,locked:true},'private'],['auto',true,{session:true,dpms:false},'private'],
 ] as const)('native threads honor %s with remote presence %s and seat %j', (mode,remote,seat,expected)=>{
  expect(placementContext(mode,remote,seat).launched).toEqual([expected]);

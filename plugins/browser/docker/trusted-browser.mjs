@@ -1342,13 +1342,16 @@ function displayMode() {
 function wantedPlacement() {
   const mode = displayMode();
   if (mode !== "auto") return mode;
+  const remote = remotePresence();
+  if (remote.recent) return "private";
   if (localSeatActive()) return "desktop";
-  return remoteViewer() ? "private" : "desktop";
+  return remote.connected ? "private" : "desktop";
 }
 
 // Someone is at this host when its Hyprland session shows a lit, unlocked
-// screen. A bb Connect client can stay connected while its owner sits here, so
-// this check comes first.
+// screen. A stale idle bb Connect tab does not pull the browser away from a
+// local user, but recent remote activity (within five minutes) prefers a
+// private display so a remote user can stream the session.
 function localSeatActive() {
   if (!hyprlandSession()) return false;
   try {
@@ -1372,15 +1375,17 @@ function localSeatActive() {
 
 // Same rule as bb's own presence check: a connected remote client, or remote
 // activity in the last five minutes. Unknown means local.
-function remoteViewer() {
+function remotePresence() {
   const bb = env.BB_CLI || which("bb");
-  if (!bb) return false;
+  if (!bb) return { connected: false, recent: false };
   const result = spawnSync(bb, ["connect", "status", "--json"], { encoding: "utf8", timeout: 5_000, maxBuffer: 1024 * 1024 });
   try {
     const status = JSON.parse(result.stdout);
-    return status.remoteClients > 0 || Date.now() - Number(status.lastRemoteActivityAt) < 300_000;
+    const connected = Number(status.remoteClients) > 0;
+    const recent = Number.isFinite(Number(status.lastRemoteActivityAt)) && Date.now() - Number(status.lastRemoteActivityAt) < 300_000;
+    return { connected, recent };
   } catch {
-    return false;
+    return { connected: false, recent: false };
   }
 }
 
@@ -2948,7 +2953,6 @@ function threadCommand(args) {
     if (args.length > 2 || (args[1] && args[1] !== "--watch")) fail("usage: bb-browser thread desktop [--watch]");
     const identity = plannedIdentity();
     if (identity.backend !== "native") fail("thread desktop is for the native browser on a private display");
-    if (identity.shared) fail("a shared native profile only supports the thread's page viewer");
     return withNativeBrowser(identity, false, browser => {
       const display = privateDisplayLive(browser);
       if (!display) fail(identity.thread?"Thread private desktop unavailable; open this browser first":"the browser runs on this host's own desktop; open the browser workspace there");
@@ -2988,8 +2992,7 @@ function threadCommand(args) {
     result = withNativeBrowser(identity, false, browser => withNativeLock(identity, () => withThreadLock(identity, () => {
       show(browser);
       if (browser.placement === "private") {
-        console.log(JSON.stringify({ok:true, desktop:!identity.shared, message:identity.shared ?
-          "Use the thread's page viewer for this shared profile." : "The browser is on a private display; open it from the thread's live view."}));
+        console.log(JSON.stringify({ok:true, desktop:true, message:"The browser is on a private display; open it from the thread's browser handoff."}));
         return 0;
       }
       const record = readThreadRecord(identity);

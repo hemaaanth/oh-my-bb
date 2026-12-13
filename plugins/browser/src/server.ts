@@ -62,14 +62,15 @@ export default async function plugin(bb: BbPluginApi,connect?:ConnectStatus) {
   registerBrowserHandoff(bb, { openDesktop:async(hostId,threadId,viewOnly=false)=>{
     await closeDesktop(threadId);
     const host=await bb.sdk.hosts.get({hostId}),sandbox=!!host.machineProviderId?.startsWith('sandbox-');
-    // Only a sandbox's private display streams. A local host would need a bb Connect
-    // port share on a new getbb.app subdomain. Each one asks for a fresh sign-in,
-    // and that sign-in cannot load inside the chat frame. The page view runs on
-    // BB's own origin, so local hosts use it.
-    if(!sandbox)return null;
+    // Inline live watch stays sandbox-only. A local host uses a bb Connect port
+    // share on a getbb.app subdomain whose sign-in cannot load inside a chat
+    // iframe, so local streaming is used only for interactive handoffs opened in
+    // a new tab.
+    if(!sandbox&&viewOnly)return null;
+    if(!sandbox&&!(await settings.get()).sandboxesIntegration)return null;
     await requireSandboxes();
     const target=await desktopClient.call('browserDesktopTarget',{threadId,watch:viewOnly},{hostId,timeoutMs:30000});
-    if(!target)return null; // Paired regular profiles, scratch headless sessions, and desktop-placed browsers remain page-only.
+    if(!target)return null; // Paired regular profiles, scratch headless sessions, and desktop-placed browsers do not stream a desktop.
     desktopSessions.add(threadId);
     const result=await bb.sdk.plugins.callRpc({pluginId:'sandboxes',method:'desktopOpenV1',input:{threadId,target,viewOnly},outputSchema:z.object({url:z.string(),expires:z.number()})});
     return result.url;

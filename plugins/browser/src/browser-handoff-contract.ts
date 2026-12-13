@@ -16,6 +16,10 @@ export const browserHandoffRpcContract = defineRpcContract({
   getBrowserView:{input:z.object({threadId}).strict(),output:browserLiveState},
   closeBrowserView:{input:z.object({threadId}).strict(),output:z.null()},
   showBrowserHandoff: { input: z.object({ threadId }).strict(), output: z.object({ ok: z.boolean() }) },
+  refreshBrowserHandoff: {
+    input: z.object({ threadId }).strict(),
+    output: z.object({ viewerUrl: z.string().optional(), viewerExpiresAt: z.number().optional(), inlineViewer: z.boolean() }),
+  },
 });
 
 export const browserHandoffAnswer = z.union([

@@ -96,7 +96,7 @@ it('applies the two global browser policies to every sandbox without sharing see
  expect(JSON.stringify(fake.harness.logEntries)).not.toContain('private-fixture');
 });
 
-it('keeps a handoff on the user computer on the page view even with Sandboxes on',async()=>{
+it('keeps a desktop handoff on the user computer without /viewer or Sandboxes RPCs',async()=>{
  const {makeHostResponse,makeThreadResponse}=await import('@get-bb/plugin-sdk/testing');
  const thread=makeThreadResponse({id:'thr_local',environmentId:'env_local'});
  const host=makeHostResponse({id:'local',name:'My desktop',status:'connected',machineProviderId:null});
@@ -110,9 +110,30 @@ it('keeps a handoff on the user computer on the page view even with Sandboxes on
  expect(await fake.harness.behavior.callAgentTool('browser_live',{action:'open'},{threadId:thread.id})).toContain('only on sandbox hosts');
  const done=fake.harness.behavior.callAgentTool('browser_handoff',{reason:'login',instructions:'Sign in, then select Done.'},{threadId:thread.id});
  await vi.waitFor(()=>expect(fake.harness.pendingInteractions).toHaveLength(1));
- expect(fake.harness.pendingInteractions[0]!.payload).toMatchObject({inlineViewer:false,viewerUrl:expect.stringContaining('/http/viewer?token='),viewerNotice:expect.stringContaining('workspace 8 of My desktop')});
+ expect(fake.harness.pendingInteractions[0]!.payload).toMatchObject({inlineViewer:false,viewerNotice:expect.stringContaining('workspace 8 of My desktop')});
+ expect(fake.harness.pendingInteractions[0]!.payload).not.toHaveProperty('viewerUrl');
  fake.harness.behavior.submitInteraction(fake.harness.pendingInteractions[0]!.id,{done:true});await done;
- // No getbb.app desktop share: no desktop target on the host and no Sandboxes desktop RPC.
+ // Desktop-placed local handoffs never open a desktop share or /viewer.
  expect(fake.harness.experimental_hostRpcCalls.map(call=>call.method)).not.toContain('browserDesktopTarget');
  expect(pluginCalls.filter(method=>method.startsWith('desktop'))).toEqual([]);
+});
+
+it('streams a local private-display handoff through Sandboxes in a new tab',async()=>{
+ const {makeHostResponse,makeThreadResponse}=await import('@get-bb/plugin-sdk/testing');
+ const thread=makeThreadResponse({id:'thr_local_priv',environmentId:'env_local'});
+ const host=makeHostResponse({id:'local',name:'My desktop',status:'connected',machineProviderId:null});
+ const pluginCalls:string[]=[];
+ const fake=createFakePluginHost({pluginId:'browser',experimental_hostEntry:true,settings:{sandboxesIntegration:true},
+  experimental_callHostRpc:async({method,input})=>method==='browserThreadControl'
+   ?{ok:true,...((input as {action:string}).action==='pause'?{placement:'private',workspace:'8'}:{})}
+   :{display:':200',authority:'/private/Xauthority',vncSocket:'/tmp/bb-vnc-0123456789abcdef0123456789abcdef.sock',owner:{pid:42,start:'100'},displayOwner:{pid:43,start:'101'}},
+  sdk:{threads:{get:async()=>thread},environments:{get:async()=>({hostId:host.id})},hosts:{get:async()=>host},
+   plugins:{callRpc:async({method})=>{pluginCalls.push(method);if(method==='desktopOpenV1')return {url:'https://owner--4567.getbb.app/#grant',expires:Date.now()+60000} as never;if(method==='desktopCloseV1')return null as never;throw Error('unexpected RPC '+method);}}},
+ });dispose.push(()=>fake.harness.lifecycle.dispose());
+ await plugin(fake.bb,async()=>JSON.stringify({state:'connected',url:'https://owner.getbb.app'}));
+ const done=fake.harness.behavior.callAgentTool('browser_handoff',{reason:'login',instructions:'Sign in, then select Done.'},{threadId:thread.id});
+ await vi.waitFor(()=>expect(fake.harness.pendingInteractions).toHaveLength(1));
+ expect(fake.harness.pendingInteractions[0]!.payload).toMatchObject({inlineViewer:false,viewerUrl:'https://owner--4567.getbb.app/#grant',viewerNotice:expect.stringContaining('new tab')});
+ fake.harness.behavior.submitInteraction(fake.harness.pendingInteractions[0]!.id,{done:true});await done;
+ expect(pluginCalls).toEqual(['desktopOpenV1','desktopCloseV1']);
 });

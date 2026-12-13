@@ -70,3 +70,39 @@ it('clears a prepared URL on expiry and session replacement, including old-docum
  announce(frame,{...ready,expires:Date.now()+60000});expect(button).toHaveProperty('disabled',true);
  announce(frame,{state:'ready',url:url+'&ticket=new-ticket',expires:Date.now()+60000});expect(button).toHaveProperty('disabled',false);
 });
+
+it('switches a browser handoff card to refresh when the 15m link expires and restores the session on click',async()=>{
+ vi.useFakeTimers();
+ vi.setSystemTime(new Date('2026-12-12T12:00:00Z'));
+ const refreshBrowserHandoff=vi.fn(async()=>({viewerUrl:'https://local--4567.getbb.app/#grant-2',viewerExpiresAt:Date.now()+15*60_000,inlineViewer:false}));
+ const slot=renderSlot(
+  app.pendingInteractions.find(v=>v.id==='browser-handoff')!,
+  {
+   interaction:{
+    id:'pint_1',
+    threadId:'thr_browser',
+    title:'Browser needs your attention',
+    createdAt:Date.now(),
+    expiresAt:Date.now()+24*60*60_000,
+    payload:{
+     instructions:'Sign in to ClickHouse Cloud.',
+     host:'My desktop',
+     inlineViewer:false,
+     viewerUrl:'https://local--4567.getbb.app/#grant-1',
+     viewerExpiresAt:Date.now()+1000,
+     viewerNotice:'Open the browser session in a new tab to act in the browser, then select Done here.',
+    },
+   },
+   submit:vi.fn(async()=>{}),
+   cancel:vi.fn(async()=>{}),
+  } as never,
+  {rpc:{refreshBrowserHandoff} as never},
+ );
+ expect((slot.getByRole('link',{name:'Open session'}) as HTMLAnchorElement).href).toBe('https://local--4567.getbb.app/#grant-1');
+ await act(async()=>{await vi.advanceTimersByTimeAsync(1000);});
+ expect(slot.queryByRole('link',{name:'Open session'})).toBeNull();
+ expect(slot.getByText(/Session link expired/)).toBeTruthy();
+ await act(async()=>{fireEvent.click(slot.getByRole('button',{name:'Refresh link'}));});
+ expect(refreshBrowserHandoff).toHaveBeenCalledWith({threadId:'thr_browser'});
+ expect((slot.getByRole('link',{name:'Open session'}) as HTMLAnchorElement).href).toBe('https://local--4567.getbb.app/#grant-2');
+});

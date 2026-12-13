@@ -9,8 +9,8 @@ same desktop for mouse and keyboard input. Its fixed 1920×1080 screen scales
 without cropping. Only one viewer streams at once. Pop-out transfers ownership;
 **View here** returns it. Fullscreen keeps the same connection.
 
-Without desktop integration, handoff offers page-only controls. Browser chrome
-and OS dialogs are unavailable there. Native placement follows `BB_BROWSER_DISPLAY=auto|desktop|private`. Auto uses the configured local workspace while the screen is on and unlocked, and a private display when you are away and connected remotely. A running browser keeps its placement until it closes. Desktop placement never focuses the window. On your own computer, handoff uses the page view and names the workspace that holds the window. Existing native profiles are preserved, not copied.
+Without desktop integration, relay and scratch headless handoffs offer page-only controls. Browser chrome
+and OS dialogs are unavailable there. Native placement follows `BB_BROWSER_DISPLAY=auto|desktop|private`. Auto uses a private display when you have recent remote activity or when the screen is off/locked with remote presence, and otherwise uses the configured local workspace. A running browser keeps its placement until it closes. Desktop placement never focuses the window. On your own computer, desktop-placed handoffs name the workspace with no remote page viewer; private-display handoffs stream through Sandboxes in a new tab. Existing native profiles are preserved, not copied.
 Default authentication seeds apply once; new sign-ins stay private to the thread.
 Some sites require manual login. A copied seed does not verify the account.
 
