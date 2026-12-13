@@ -10,14 +10,15 @@ import {
   type ProjectRoutingHint,
 } from "./project-router.js";
 import {
-  appendTrace,
   createTrace,
   matchSuggestion,
   normalizePrompt,
   routingExamples,
+  routingTraceSchema,
   type RecordedSuggestion,
   type RoutingTrace,
 } from "./routing-trace.js";
+import type { ProjectsStore } from "./store.js";
 
 const JEV_ENDPOINT = "https://api.typesafe.ai/v1/systemone";
 const JEV_TIMEOUT_MS = 15_000;
@@ -66,10 +67,12 @@ async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs: numbe
 export function createJevRouting(bb: BbPluginApi, deps: {
   apiKey: () => Promise<string | undefined>;
   loadCatalog: () => Promise<ProjectRoutingCandidate[]>;
+  store: Pick<ProjectsStore, "listRoutingTraces" | "saveRoutingTrace" | "importRoutingTraces">;
 }) {
   let catalogCache: { expiresAt: number; projects: ProjectRoutingCandidate[] } | null = null;
   let catalogLoad: Promise<ProjectRoutingCandidate[]> | null = null;
   let taskHintsCache: { expiresAt: number; hints: ProjectRoutingHint[] } | null = null;
+  let tracesMigrated: Promise<void> | null = null;
   const recentSuggestions: RecordedSuggestion[] = [];
 
   function resetCatalog() {
@@ -110,9 +113,29 @@ export function createJevRouting(bb: BbPluginApi, deps: {
     }
   }
 
+  function ensureTracesMigrated(): Promise<void> {
+    tracesMigrated ??= (async () => {
+      const legacy = await bb.storage.kv.get<{ version?: unknown; traces?: unknown }>(ROUTING_TRACES_KEY);
+      if (legacy === undefined) return;
+      if (legacy?.version === 1 && Array.isArray(legacy.traces)) {
+        const valid = legacy.traces.flatMap((entry) => {
+          const parsed = routingTraceSchema.safeParse(entry);
+          return parsed.success ? [parsed.data] : [];
+        });
+        deps.store.importRoutingTraces(valid);
+        bb.log.info(`Migrated ${valid.length} Jev routing traces from KV to SQLite`);
+      }
+      await bb.storage.kv.delete(ROUTING_TRACES_KEY);
+    })().catch((cause) => {
+      tracesMigrated = null;
+      throw cause;
+    });
+    return tracesMigrated;
+  }
+
   async function readTraces(): Promise<RoutingTrace[]> {
-    const stored = await bb.storage.kv.get<{ version: 1; traces: RoutingTrace[] }>(ROUTING_TRACES_KEY);
-    return stored?.version === 1 ? stored.traces : [];
+    await ensureTracesMigrated();
+    return deps.store.listRoutingTraces();
   }
 
   async function routeProject(prompt: string): Promise<ProjectSuggestion> {
@@ -216,7 +239,8 @@ export function createJevRouting(bb: BbPluginApi, deps: {
       suggestion,
       finalProjectId: projectId === personalProjectId ? null : projectId,
     });
-    await bb.storage.kv.set(ROUTING_TRACES_KEY, { version: 1, traces: appendTrace(await readTraces(), trace) });
+    await ensureTracesMigrated();
+    deps.store.saveRoutingTrace(trace);
     bb.log.info(`Recorded a Jev routing ${trace.outcome} for thread ${threadId}`);
     return true;
   }

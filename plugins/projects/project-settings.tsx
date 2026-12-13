@@ -14,7 +14,6 @@ import {
 } from "@get-bb/plugin-sdk/app";
 import * as Popover from "@radix-ui/react-popover";
 import { HexColorPicker } from "react-colorful";
-import { EmojiStyle, Theme } from "emoji-picker-react";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "./components/ui/tabs";
 import "./settings.css";
 import type { rpcContract, ProjectGroupColor } from "./contract";
@@ -378,7 +377,7 @@ export function GroupsSettings() {
   );
 }
 type Assignments = PluginRpcResult<(typeof rpcContract)["snapshot"]>;
-const EmojiPicker = lazy(() => import("emoji-picker-react"));
+const EmojiPicker = lazy(() => import("./emoji-picker"));
 
 function ProjectIcon({
   icon,
@@ -433,15 +432,9 @@ function ProjectIcon({
                   }
                 >
                   <EmojiPicker
-                    width="100%"
-                    height={360}
-                    emojiStyle={EmojiStyle.NATIVE}
-                    theme={Theme.AUTO}
-                    previewConfig={{ showPreview: false }}
-                    lazyLoadEmojis
-                    onEmojiClick={(data) => {
+                    onSelect={(emoji) => {
                       setOpen(false);
-                      void save(data.emoji);
+                      void save(emoji);
                     }}
                   />
                 </Suspense>

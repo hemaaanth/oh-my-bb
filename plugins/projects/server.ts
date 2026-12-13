@@ -240,6 +240,7 @@ export default async function plugin(bb: BbPluginApi) {
   const jevRouting = createJevRouting(bb, {
     apiKey: async () => (await settings.get()).jevApiKey,
     loadCatalog: routingCatalog,
+    store,
   });
 
   const profileGeneration = new Map<string, Promise<{ changed: boolean }>>();

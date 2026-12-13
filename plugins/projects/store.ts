@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
 import type { ProjectGroup, ProjectGroupColor } from "./contract.js";
 import { assignmentAbortMigration, assignmentMigration } from "./assignment-store.js";
+import { MAX_ROUTING_TRACES, routingTraceSchema, type RoutingTrace } from "./routing-trace.js";
 
 export const migrations = [
   `CREATE TABLE project_groups (
@@ -47,6 +48,15 @@ export const migrations = [
   assignmentMigration,
   assignmentAbortMigration,
   ...environmentMigrations,
+  `CREATE TABLE routing_traces (
+     thread_id TEXT PRIMARY KEY,
+     created_at INTEGER NOT NULL,
+     message TEXT NOT NULL,
+     suggested_json TEXT NOT NULL,
+     final_project_id TEXT,
+     outcome TEXT NOT NULL
+   );
+   CREATE INDEX routing_traces_created_at ON routing_traces(created_at DESC);`,
 ];
 
 interface GroupRow {
@@ -373,4 +383,83 @@ export class ProjectsStore {
 
   hasMigration(name: string): boolean { return Boolean(this.db.prepare("SELECT 1 FROM migration_markers WHERE name = ?").get(name)); }
   markMigration(name: string): void { this.db.prepare("INSERT OR IGNORE INTO migration_markers (name, imported_at) VALUES (?, ?)").run(name, new Date().toISOString()); }
+
+  listRoutingTraces(): RoutingTrace[] {
+    const rows = this.db.prepare(
+      `SELECT thread_id, created_at, message, suggested_json, final_project_id, outcome
+       FROM routing_traces ORDER BY created_at DESC LIMIT ?`,
+    ).all(MAX_ROUTING_TRACES) as Array<{
+      thread_id: string;
+      created_at: number;
+      message: string;
+      suggested_json: string;
+      final_project_id: string | null;
+      outcome: string;
+    }>;
+    const traces: RoutingTrace[] = [];
+    for (const row of rows) {
+      try {
+        const parsed = routingTraceSchema.safeParse({
+          threadId: row.thread_id,
+          createdAt: row.created_at,
+          message: row.message,
+          suggested: JSON.parse(row.suggested_json),
+          finalProjectId: row.final_project_id,
+          outcome: row.outcome,
+        });
+        if (parsed.success) traces.push(parsed.data);
+      } catch {
+        // Ignore malformed legacy rows so one bad entry cannot block routing.
+      }
+    }
+    return traces;
+  }
+
+  private pruneRoutingTraces(): void {
+    this.db.prepare(
+      `DELETE FROM routing_traces WHERE thread_id NOT IN (
+         SELECT thread_id FROM routing_traces ORDER BY created_at DESC LIMIT ?
+       )`,
+    ).run(MAX_ROUTING_TRACES);
+  }
+
+  saveRoutingTrace(trace: RoutingTrace): void {
+    this.db.transaction(() => {
+      this.db.prepare(
+        `INSERT OR REPLACE INTO routing_traces
+           (thread_id, created_at, message, suggested_json, final_project_id, outcome)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      ).run(
+        trace.threadId,
+        trace.createdAt,
+        trace.message,
+        JSON.stringify(trace.suggested),
+        trace.finalProjectId,
+        trace.outcome,
+      );
+      this.pruneRoutingTraces();
+    })();
+  }
+
+  importRoutingTraces(traces: readonly RoutingTrace[]): void {
+    if (!traces.length) return;
+    const insert = this.db.prepare(
+      `INSERT OR IGNORE INTO routing_traces
+         (thread_id, created_at, message, suggested_json, final_project_id, outcome)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    );
+    this.db.transaction(() => {
+      for (const trace of traces) {
+        insert.run(
+          trace.threadId,
+          trace.createdAt,
+          trace.message,
+          JSON.stringify(trace.suggested),
+          trace.finalProjectId,
+          trace.outcome,
+        );
+      }
+      this.pruneRoutingTraces();
+    })();
+  }
 }

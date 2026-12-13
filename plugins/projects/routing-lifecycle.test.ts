@@ -186,9 +186,10 @@ describe("explicit routing profile generation", () => {
       await host.harness.behavior.emitThreadEvent("thread.created", { thread });
       await host.harness.behavior.emitThreadEvent("thread.active", { thread });
       await vi.advanceTimersByTimeAsync(0);
-      expect(await host.bb.storage.kv.get("routing-traces")).toMatchObject({
-        version: 1, traces: [{ threadId: thread.id, finalProjectId: projects[0]!.id, outcome: "hit" }],
-      });
+      expect(host.store.listRoutingTraces()).toMatchObject([
+        { threadId: thread.id, finalProjectId: projects[0]!.id, outcome: "hit" },
+      ]);
+      expect(await host.bb.storage.kv.get("routing-traces")).toBeUndefined();
       const before = host.rows();
       const fileReads = host.harness.inspection.sdk.callsTo("projects.fileContent").length;
       await vi.advanceTimersByTimeAsync(61_000);
@@ -204,6 +205,37 @@ describe("explicit routing profile generation", () => {
         learnedFor: ["Explicitly learned synthetic guidance"], learnedNotFor: ["Explicit learned exclusion"],
       });
       expect(host.store.getConfiguration(projects[20]!.id).routingProfile.description).toBe("Preserved description 20");
+    } finally { await host.harness.lifecycle.dispose(); }
+  });
+
+  it("migrates legacy KV routing traces to SQLite and stores traces past the 256 KB KV limit", async () => {
+    const host = await fixture();
+    try {
+      const legacyTrace = {
+        threadId: "legacy-thread",
+        createdAt: 100,
+        message: "Fix github.com/example/synthetic-0",
+        suggested: { kind: "project" as const, projectId: projects[0]!.id, probability: 1, confidence: 1, autoApply: true },
+        finalProjectId: projects[0]!.id,
+        outcome: "hit" as const,
+      };
+      await host.bb.storage.kv.set("routing-traces", { version: 1, traces: [legacyTrace] });
+      const history = await host.harness.behavior.runCli(["history"]);
+      expect(history.exitCode).toBe(0);
+      expect(JSON.parse(history.stdout!)).toMatchObject({ traces: 1, hits: 1 });
+      expect(await host.bb.storage.kv.get("routing-traces")).toBeUndefined();
+
+      const largeMessage = "x".repeat(950);
+      for (let index = 0; index < 320; index += 1) {
+        host.store.saveRoutingTrace({
+          ...legacyTrace,
+          threadId: `large-${index}`,
+          createdAt: 1_000 + index,
+          message: `${index} ${largeMessage}`,
+        });
+      }
+      expect(host.store.listRoutingTraces()).toHaveLength(321);
+      expect(Buffer.byteLength(JSON.stringify(host.store.listRoutingTraces()), "utf8")).toBeGreaterThan(262_144);
     } finally { await host.harness.lifecycle.dispose(); }
   });
 });
