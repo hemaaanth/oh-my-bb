@@ -36,9 +36,9 @@ it("requires BB confirmation for a scoped preview approval and never treats it a
     proposedLearning: { topic: "design", logicalKey: "quiet-buttons", text: "Prefer quiet secondary buttons in account settings." },
   });
   const app = await loadPluginApp(() => import("./app"));
-  const panel = app.threadPanelActions.find((action) => action.id === "browser")!;
+  const panel = app.tabs.find((tab) => tab.id === "browser")!;
   const rpc = Object.fromEntries(["config", "list", "setLiveTarget", "clearLiveTarget", "update", "remove"].map((method) => [method, (input: unknown) => harness.behavior.callRpc(method, input)]));
-  const slot = renderSlot(panel, { threadId: "thread-test", projectId: "project-test", isCompactViewport: true, params: { url: "https://preview.example.test/" } } as never, { rpc });
+  const slot = renderSlot(panel, { threadId: "thread-test", environment: null, params: { url: "https://preview.example.test/" } }, { rpc });
   const stored = async (threadId: string) => rpcContract.list.output.parse(await harness.behavior.callRpc("list", { threadId })).rows[0]!;
   try {
     fireEvent.keyDown(await screen.findByRole("button", { name: "Pinpoint feedback" }), { key: "Enter" });

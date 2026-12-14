@@ -64,8 +64,7 @@ export function isThreadActive(thread: PluginSidebarThread): boolean {
   return (
     activity.workflows +
       activity.backgroundAgents +
-      activity.planMode +
-      activity.goals >
+      activity.planMode >
       0 || ACTIVE_INDICATORS.has(thread.indicator) ||
     (activity.backgroundCommands > 0 && thread.status !== "idle" && thread.status !== "error")
   );

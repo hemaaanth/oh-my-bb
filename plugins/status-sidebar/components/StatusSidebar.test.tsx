@@ -73,6 +73,7 @@ function thread(
     titleFallback: null,
     displayTitle: "A thread",
     parentThreadId: null,
+    parentNotifications: "auto",
     lifecycleOwnerThreadId: null,
     sourceThreadId: null,
     sectionId: null,
@@ -88,7 +89,6 @@ function thread(
       backgroundAgents: 0,
       backgroundCommands: 0,
       planMode: 0,
-      goals: 0,
     },
     indicator: "none",
     indicatorLabel: null,
@@ -101,11 +101,13 @@ function thread(
     href: "/threads/thr_1",
     isHidden: false,
     environment: null,
+    experimental_workEnvironmentIds: [],
     host: null,
     createdAt: 100,
     updatedAt: 100,
     lastReadAt: 100,
     latestAttentionAt: 100,
+    experimental_statusChangedAt: 100,
     ...overrides,
   };
 }
@@ -115,7 +117,7 @@ const props = {
   activeProjectId: null,
   isCompactViewport: false,
   onNavigate: () => {},
-  searchQuery: "",
+  experimental_scrollElement: document.createElement("div"),
 };
 
 const workspaces: SidebarWorkspace[] = [
@@ -150,7 +152,6 @@ function renderSidebar({
   agents = null,
   openAgent,
   shortcutPublications,
-  searchQuery = "",
   activeThreadId = null,
   draftThreadIds = [],
   threadActions,
@@ -167,7 +168,6 @@ function renderSidebar({
   channels?: readonly ChannelSummary[] | null;
   agents?: AgentSidebarSnapshot | null;
   openAgent?: (profileId: string) => Promise<{ threadId: string }>;
-  searchQuery?: string;
   activeThreadId?: string | null;
   draftThreadIds?: string[];
   threadActions?: TestThreadActionsResolver;
@@ -175,7 +175,7 @@ function renderSidebar({
   isCompactViewport?: boolean;
   integrations?: boolean;
 }) {
-  return renderSlot(sidebar, { ...props, activeThreadId, searchQuery, onNavigate, isCompactViewport }, {
+  return renderSlot(sidebar, { ...props, activeThreadId, onNavigate, isCompactViewport }, {
     sidebarThreads: { status: "ready", threads, projects },
     sidebarDraftThreadIds: draftThreadIds,
     threadActions,
@@ -569,19 +569,6 @@ describe("Status Sidebar", () => {
     );
   });
 
-  it("disables thread and project reordering while search hides siblings", async () => {
-    setView({ group: "workspace", subgroup: "project" });
-    renderSidebar({
-      threads: [thread({ id: "visible", title: "Visible" })],
-      searchQuery: "Visible",
-    });
-    const row = (await screen.findByText("Visible")).closest("li")!;
-    expect(row.getAttribute("draggable")).toBe("false");
-    const project = screen.getByRole("region", { name: "bb" });
-    expect(within(project).getAllByRole("button")[0]?.getAttribute("draggable"))
-      .toBe("false");
-  });
-
   it("starts a new thread with a right-clicked project already selected", async () => {
     setView({ group: "workspace", subgroup: "project" });
     const mounted = renderSidebar({ threads: [thread()] });
@@ -740,7 +727,7 @@ describe("Status Sidebar", () => {
           title: "Child",
           parentThreadId: "parent",
           projectId: "proj_2",
-          host: { id: "host_daytona", name: "Daytona · bb" },
+          host: { id: "host_daytona", name: "Daytona · bb", experimental_icon: "cloud" },
         }),
       ],
       sandboxStatuses: [
@@ -872,8 +859,7 @@ describe("Status Sidebar", () => {
       providerId: null,
       path: null,
       isWorktree: true,
-      workspaceDisplayKind: "managed-worktree" as const,
-    };
+    } as PluginSidebarThread["environment"];
     renderSidebar({
       threads: [
         thread({ id: "a", title: "First", environment }),
@@ -924,7 +910,7 @@ describe("Status Sidebar", () => {
         thread({
           id: "daytona",
           originPluginId: "sandboxes",
-          host: { id: "host_daytona", name: "Daytona · bb" },
+          host: { id: "host_daytona", name: "Daytona · bb", experimental_icon: "cloud" },
           environment: {
             id: "env_daytona",
             name: null,
@@ -932,8 +918,7 @@ describe("Status Sidebar", () => {
             providerId: null,
             path: null,
             isWorktree: true,
-            workspaceDisplayKind: "unmanaged-worktree",
-          },
+          } as PluginSidebarThread["environment"],
         }),
       ],
       sandboxStatuses: [
@@ -956,26 +941,6 @@ describe("Status Sidebar", () => {
         marker.getAttribute("aria-label"),
       ),
     ).toEqual(["Daytona sandbox live"]);
-  });
-
-  it("filters across workspace, project, thread, and subthread content", async () => {
-    renderSidebar({
-      threads: [
-        thread({ id: "alpha", title: "Alpha" }),
-        thread({ id: "parent", title: "Parent" }),
-        thread({
-          id: "needle",
-          title: "Nested needle",
-          parentThreadId: "parent",
-        }),
-        thread({ id: "work", projectId: "proj_2", title: "Work" }),
-      ],
-      searchQuery: "needle",
-    });
-    expect(await screen.findByText("Parent")).toBeDefined();
-    expect(screen.getByText("Nested needle")).toBeDefined();
-    expect(screen.queryByText("Alpha")).toBeNull();
-    expect(screen.queryByText("Work", { selector: "span[title]" })).toBeNull();
   });
 
   it("has no per-row actions button; the context menu is the only entry", async () => {
@@ -1056,7 +1021,7 @@ it("keeps project metadata and single non-duplicated status in Needs you", async
 
 it.each(["recent", "status"])("keeps Focus status order across shared worktrees with %s sort", async (sort) => {
   setView({ group: "focus", subgroup: null, sort });
-  const environment = { id: "shared", name: null, branchName: "main", path: "/test", isWorktree: true, providerId: null, workspaceDisplayKind: "managed-worktree" } as PluginSidebarThread["environment"];
+  const environment = { id: "shared", name: null, branchName: "main", path: "/test", isWorktree: true, providerId: null } as PluginSidebarThread["environment"];
   renderSidebar({ threads: [
     thread({ id: "draft", title: "Draft", environment }),
     thread({ id: "busy", title: "Busy", environment, isPinned: true, indicator: "runtime", latestAttentionAt: Date.now() }),

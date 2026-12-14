@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { locate, runTool, type ReadRoot } from "./data.js";
 import { parseFile } from "./data-parse.js";
 import { SpecError } from "./errors.js";
@@ -69,5 +69,141 @@ describe("runTool", () => {
     expect(await runTool(fakeBb, { threadId: "t1", tool: "asset", args: { path: "./before.png" }, roots })).toEqual({ dataUrl: "data:image/png;base64,AAAA" });
     expect(await runTool(fakeBb, { threadId: "t1", tool: "asset", args: { path: "proof/before.png" }, roots })).toEqual({ dataUrl: "data:image/png;base64,AAAA" });
     expect(await runTool(fakeBb, { threadId: "t1", tool: "asset", args: { path: "shared/logo.png" }, roots })).toEqual({ dataUrl: "data:image/png;base64,BBBB" });
+  });
+
+  it("reads commits through bb--git workspaceStatus RPC", async () => {
+    const callRpc = vi.fn(async ({ outputSchema }: { pluginId: string; method: string; input: unknown; outputSchema: { parse: (v: unknown) => unknown } }) =>
+      outputSchema.parse({
+        outcome: "available",
+        workspace: {
+          branch: { currentBranch: "feat/pages", defaultBranch: "main" },
+          mergeBase: {
+            mergeBaseBranch: "main",
+            aheadCount: 2,
+            behindCount: 1,
+            commits: [
+              { sha: "1111111", shortSha: "1111111", subject: "First", authorName: "Ada", authoredAt: 1_700_000_000_000 },
+              { sha: "2222222", shortSha: "2222222", subject: "Second", authorName: "Lin", authoredAt: 1_700_000_001_000 },
+            ],
+          },
+        },
+      }),
+    );
+    const fakeBb = {
+      sdk: {
+        threads: { get: async () => ({ environment: { id: "env-1", branchName: "feat/pages" } }) },
+        plugins: { callRpc },
+      },
+    } as never;
+    const out = await runTool(fakeBb, { threadId: "t1", tool: "commits", args: { limit: 1 } });
+    expect(callRpc).toHaveBeenCalledWith(expect.objectContaining({
+      pluginId: "bb--git",
+      method: "workspaceStatus",
+      input: { environmentId: "env-1" },
+    }));
+    expect(out).toEqual({
+      branch: "feat/pages",
+      base: "main",
+      ahead: 2,
+      behind: 1,
+      commits: [{ sha: "1111111", shortSha: "1111111", subject: "First", author: "Ada", date: new Date(1_700_000_000_000).toISOString() }],
+    });
+
+    callRpc.mockResolvedValueOnce({ outcome: "not_applicable", message: "Not a git repo." });
+    await expect(runTool(fakeBb, { threadId: "t1", tool: "commits", args: {} })).rejects.toThrow("Not a git repo.");
+  });
+
+  it("reads uncommitted changes through bb--git files RPC", async () => {
+    const callRpc = vi.fn(async ({ outputSchema }: { pluginId: string; method: string; input: unknown; outputSchema: { parse: (v: unknown) => unknown } }) =>
+      outputSchema.parse({
+        outcome: "available",
+        files: [
+          { path: "a.ts", previousPath: null, changeKind: "modified", additions: 3, deletions: 1, binary: false, origin: "tracked", loadMode: "auto", revision: "r1" },
+        ],
+        initialPatches: [{ path: "a.ts", patch: "@@ -1 +1 @@\n-old\n+new", truncated: false }],
+        truncated: false,
+      }),
+    );
+    const fakeBb = {
+      sdk: {
+        threads: { get: async () => ({ environment: { id: "env-1" } }) },
+        plugins: { callRpc },
+      },
+    } as never;
+    const out = await runTool(fakeBb, { threadId: "t1", tool: "changes", args: {} });
+    expect(callRpc).toHaveBeenCalledWith(expect.objectContaining({
+      pluginId: "bb--git",
+      method: "files",
+      input: { environmentId: "env-1", target: { type: "uncommitted" }, ignoreWhitespace: false },
+    }));
+    expect(out).toEqual({
+      files: [{ path: "a.ts", previousPath: null, status: "modified", additions: 3, deletions: 1, binary: false, patch: "@@ -1 +1 @@\n-old\n+new" }],
+      additions: 3,
+      deletions: 1,
+      truncated: false,
+    });
+
+    callRpc.mockResolvedValueOnce({ outcome: "unavailable", failure: { message: "Host offline" } });
+    await expect(runTool(fakeBb, { threadId: "t1", tool: "changes", args: {} })).rejects.toThrow("Host offline");
+  });
+
+  it("reads pull request status through bb--github-pr-status pullRequests RPC", async () => {
+    const callRpc = vi.fn(async ({ outputSchema }: { pluginId: string; method: string; input: unknown; outputSchema: { parse: (v: unknown) => unknown } }) =>
+      outputSchema.parse({
+        "env-1": {
+          outcome: "available",
+          pullRequest: {
+            number: 42,
+            title: "Migrate pages",
+            url: "https://github.com/org/repo/pull/42",
+            state: "open",
+            baseRefName: "main",
+            headRefName: "feat/pages",
+            updatedAt: "2026-12-14T00:00:00Z",
+            checks: { state: "passing", passedCount: 2, failedCount: 0, pendingCount: 0, totalCount: 2 },
+            review: { state: "approved" },
+            mergeability: { state: "mergeable" },
+            attention: "ready_to_merge",
+          },
+        },
+      }),
+    );
+    const fakeBb = {
+      sdk: {
+        threads: { get: async () => ({ environment: { id: "env-1" } }) },
+        plugins: { callRpc },
+      },
+    } as never;
+    const out = await runTool(fakeBb, { threadId: "t1", tool: "pull_request", args: {} });
+    expect(callRpc).toHaveBeenCalledWith(expect.objectContaining({
+      pluginId: "bb--github-pr-status",
+      method: "pullRequests",
+      input: { keys: ["env-1"] },
+    }));
+    expect(out).toEqual({
+      pullRequest: {
+        number: 42,
+        title: "Migrate pages",
+        url: "https://github.com/org/repo/pull/42",
+        state: "open",
+        base: "main",
+        head: "feat/pages",
+        updatedAt: "2026-12-14T00:00:00Z",
+        checks: { state: "passing", passed: 2, failed: 0, pending: 0, total: 2 },
+        review: "approved",
+        mergeable: "mergeable",
+        attention: "ready_to_merge",
+      },
+      message: "",
+    });
+
+    callRpc.mockResolvedValueOnce({ "env-1": { outcome: "absent" } });
+    expect(await runTool(fakeBb, { threadId: "t1", tool: "pull_request", args: {} })).toEqual({
+      pullRequest: null,
+      message: "This branch has no pull request.",
+    });
+
+    callRpc.mockResolvedValueOnce({ "env-1": { outcome: "unavailable", message: "gh not authenticated" } });
+    await expect(runTool(fakeBb, { threadId: "t1", tool: "pull_request", args: {} })).rejects.toThrow("gh not authenticated");
   });
 });

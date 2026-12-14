@@ -29,9 +29,9 @@ it("separates guest requests from finished work and approves only the owner's ed
   await harness.behavior.callAgentTool("pinpoint_resolve", { id: question.captureId, outcome: "question", question: "Which button?" });
   const rows = async () => rpcContract.list.output.parse(await harness.behavior.callRpc("list", { threadId })).rows;
   const app = await loadPluginApp(() => import("./app"));
-  const panel = app.threadPanelActions.find((entry) => entry.id === "browser")!;
+  const panel = app.tabs.find((tab) => tab.id === "browser")!;
   const rpc = Object.fromEntries(["config", "list", "setLiveTarget", "clearLiveTarget", "update", "remove", "approveGuestFeedback"].map((method) => [method, (input: unknown) => harness.behavior.callRpc(method, input)]));
-  const slot = renderSlot(panel, { threadId, projectId: "project-test", params: { url } } as never, { rpc });
+  const slot = renderSlot(panel, { threadId, environment: null, params: { url } }, { rpc });
   try {
     fireEvent.keyDown(await screen.findByRole("button", { name: "Pinpoint feedback" }), { key: "Enter" });
     expect(screen.getByRole("button", { name: "Agent feedback" }).textContent).toBe("1");

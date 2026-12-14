@@ -436,17 +436,20 @@ export default async function plugin(bb: BbPluginApi) {
   bb.agents.configure((context) => {
     const projectScope = projectScopeRef(context.project);
     rememberScope(db, projectScope, context.project.name, null);
-    rememberScope(
-      db,
-      { type: "environment", id: context.environment.id },
-      context.environment.name ?? context.environment.branchName ?? context.environment.id,
-      projectScope.id,
-    );
     const scopes: ScopeRef[] = [
       { type: "global", id: "global" },
       projectScope,
-      { type: "environment", id: context.environment.id },
     ];
+    if (context.environment) {
+      const environmentScope: ScopeRef = { type: "environment", id: context.environment.id };
+      rememberScope(
+        db,
+        environmentScope,
+        context.environment.name ?? context.environment.branchName ?? context.environment.id,
+        projectScope.id,
+      );
+      scopes.push(environmentScope);
+    }
     return {
       tools: [
         "clasi_search",

@@ -8,7 +8,7 @@
 import { lazy, Suspense, useState } from "react";
 import {
   definePluginApp,
-  type PluginThreadPanelProps,
+  type ExperimentalThreadActionTabProps,
 } from "@get-bb/plugin-sdk/app";
 import * as sessions from "./lib/session-registry";
 import { IntegrationSettings, MoreSettings, SetupGuide } from "./settings";
@@ -17,7 +17,7 @@ const LazyPinpointPanel = lazy(() =>
   import("./panel").then((module) => ({ default: module.PinpointPanel })),
 );
 
-function PinpointPanelEntry(props: PluginThreadPanelProps) {
+function PinpointPanelEntry(props: ExperimentalThreadActionTabProps) {
   const [setupOpen, setSetupOpen] = useState(false);
   return (
     <>
@@ -38,14 +38,19 @@ export default definePluginApp((app) => {
       return () => sessions.disposeAll();
     },
   });
-  app.slots.threadPanelAction({
+  app.slots.experimental_tab({
+    context: { kind: "thread" },
+    availability: "action",
     id: "browser",
     title: "Open Pinpoint",
     icon: "pinpoint/target",
     layout: "flush",
     component: PinpointPanelEntry,
-    run(context) {
-      context.openPanel({ title: "Pinpoint" });
+    run({ panel }) {
+      panel.openTab({
+        tab: { id: "browser", context: { kind: "thread" }, availability: "action" },
+        title: "Pinpoint",
+      });
     },
   });
 });

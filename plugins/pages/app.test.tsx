@@ -44,7 +44,10 @@ function detail(versionId = v2, overrides: Record<string, unknown> = {}) {
 }
 const getPage = ({ versionId }: { versionId?: string }) => detail(versionId ?? v2);
 const pageSlot = app.messageDirectives.find(({ id }) => id === "page")!;
-const panel = app.threadPanelActions.find(({ id }) => id === "page")!;
+const panel = app.tabs.find(
+  (tab): tab is Extract<typeof tab, { context: { kind: "thread" }; availability: "action" }> =>
+    tab.id === "page" && tab.context.kind === "thread" && tab.availability === "action",
+)!;
 
 afterEach(() => { cleanup(); window.localStorage.clear(); resetPagesCache(); vi.unstubAllGlobals(); });
 
@@ -88,7 +91,7 @@ describe("inline card", () => {
     expect((frame.parentElement as HTMLElement).style.height).toBe("300px");
     expect(slot.inspection.rpcCalls[0]).toMatchObject({ method: "getPage", input: { pageId, versionId: v1 } });
     fireEvent.click(slot.getByRole("button", { name: "Open Landing intent in panel" }));
-    expect(slot.inspection.navigateCalls.at(-1)).toMatchObject({ method: "openThreadPanel", options: { actionId: "page", params: { pageId, versionId: v1 } } });
+    expect(slot.inspection.experimental_panelCalls.at(-1)).toMatchObject({ method: "openTab", options: { tab: { id: "page", context: { kind: "thread" }, availability: "action" }, title: "Landing intent", params: { pageId, versionId: v1 } } });
     slot.lifecycle.unmount();
   });
 
@@ -176,7 +179,7 @@ describe("borderless inline page", () => {
     expect(slot.queryByRole("button", { name: "Collapse Landing intent" })).toBeNull();
     expect(slot.queryByTitle("Preview: Landing intent")).toBeNull();
     fireEvent.click(slot.getByRole("button", { name: "Open Landing intent in panel" }));
-    expect(slot.inspection.navigateCalls.at(-1)).toMatchObject({ method: "openThreadPanel", options: { actionId: "page", params: { pageId } } });
+    expect(slot.inspection.experimental_panelCalls.at(-1)).toMatchObject({ method: "openTab", options: { tab: { id: "page", context: { kind: "thread" }, availability: "action" }, title: "Landing intent", params: { pageId } } });
     slot.lifecycle.unmount();
   });
 
@@ -346,6 +349,10 @@ describe("window cache", () => {
 });
 
 describe("side panel", () => {
+  it("registers the Pages thread action tab via experimental_tab", () => {
+    expect(panel).toMatchObject({ id: "page", title: "Pages", layout: "flush", context: { kind: "thread" }, availability: "action" });
+  });
+
   async function openMenu(slot: RenderedSlot) {
     const trigger = await slot.findByRole("button", { name: "Version 2. Page menu" });
     fireEvent.keyDown(trigger, { key: "Enter" });
@@ -353,7 +360,7 @@ describe("side panel", () => {
   }
 
   it("previews an older version from the version menu and returns to latest", async () => {
-    const slot = renderSlot(panel, { threadId: "thread-a", params: { pageId } }, { rpc: { getPage } as never, codeTheme: { mode: "dark" } });
+    const slot = renderSlot(panel, { threadId: "thread-a", environment: null, params: { pageId } }, { rpc: { getPage } as never, codeTheme: { mode: "dark" } });
     expect((await slot.findByTitle("Landing intent, version 2")).getAttribute("src")).toContain(`id=${v2}&theme=dark`);
     await openMenu(slot);
     fireEvent.click(slot.getByRole("menuitemradio", { name: /v1.*draft/u }));
@@ -366,7 +373,7 @@ describe("side panel", () => {
   });
 
   it("loads folder page links into its own frame, keeping the theme, and ignores other routes", async () => {
-    const slot = renderSlot(panel, { threadId: "thread-a", params: { pageId } }, { rpc: { getPage } as never, codeTheme: { mode: "dark" } });
+    const slot = renderSlot(panel, { threadId: "thread-a", environment: null, params: { pageId } }, { rpc: { getPage } as never, codeTheme: { mode: "dark" } });
     const frame = await slot.findByTitle("Landing intent, version 2") as HTMLIFrameElement;
     const post = (url: string) => act(() => { window.dispatchEvent(new MessageEvent("message", { data: { type: "bb-pages:page", url }, source: frame.contentWindow })); });
     const base = `${window.location.origin}/api/v1/plugins/pages/http`;
@@ -382,7 +389,7 @@ describe("side panel", () => {
 
   it("renames the page inline", async () => {
     const renamePage = vi.fn(({ title }: { title: string }) => detail(v2, { page: { ...detail().page, title } }));
-    const slot = renderSlot(panel, { threadId: "thread-a", params: { pageId } }, { rpc: { getPage, renamePage } as never });
+    const slot = renderSlot(panel, { threadId: "thread-a", environment: null, params: { pageId } }, { rpc: { getPage, renamePage } as never });
     await openMenu(slot);
     fireEvent.click(slot.getByRole("menuitem", { name: "Rename" }));
     const input = await slot.findByRole("textbox", { name: "Page title" });
@@ -395,7 +402,7 @@ describe("side panel", () => {
 
   it("keeps focus in Rename and returns it to the page menu on Escape without saving", async () => {
     const renamePage = vi.fn();
-    const slot = renderSlot(panel, { threadId: "thread-a", params: { pageId } }, { rpc: { getPage, renamePage } as never });
+    const slot = renderSlot(panel, { threadId: "thread-a", environment: null, params: { pageId } }, { rpc: { getPage, renamePage } as never });
     await openMenu(slot);
     fireEvent.click(slot.getByRole("menuitem", { name: "Rename" }));
     const input = await slot.findByRole("textbox", { name: "Page title" });
@@ -413,7 +420,7 @@ describe("side panel", () => {
     const sendFeedback = vi.fn()
       .mockResolvedValueOnce({ ok: false, reason: "thread-archived", message: "That thread is archived." })
       .mockResolvedValueOnce({ ok: true });
-    const slot = renderSlot(panel, { threadId: "thread-b", params: { pageId } }, { rpc: { getPage, sendFeedback } as never });
+    const slot = renderSlot(panel, { threadId: "thread-b", environment: null, params: { pageId } }, { rpc: { getPage, sendFeedback } as never });
     fireEvent.click(await slot.findByRole("button", { name: "Send feedback" }));
     const box = await slot.findByRole("textbox", { name: "Feedback" });
     expect((slot.getByRole("button", { name: "Send" }) as HTMLButtonElement).disabled).toBe(true);
@@ -429,7 +436,7 @@ describe("side panel", () => {
 
   it("offers no feedback box on producer pages", async () => {
     const producerPage = () => detail(v2, { page: { ...detail().page, producer: "pr-review", producerKey: "k" } });
-    const slot = renderSlot(panel, { threadId: "thread-a", params: { pageId } }, { rpc: { getPage: producerPage } as never });
+    const slot = renderSlot(panel, { threadId: "thread-a", environment: null, params: { pageId } }, { rpc: { getPage: producerPage } as never });
     await slot.findByRole("button", { name: "Review actions" });
     expect(slot.queryByRole("button", { name: "Send feedback" })).toBeNull();
     slot.lifecycle.unmount();
@@ -437,7 +444,7 @@ describe("side panel", () => {
 
   it("deletes only after confirmation", async () => {
     const deletePage = vi.fn(() => ({ ok: true }));
-    const slot = renderSlot(panel, { threadId: "thread-a", params: { pageId } }, { rpc: { getPage, deletePage } as never });
+    const slot = renderSlot(panel, { threadId: "thread-a", environment: null, params: { pageId } }, { rpc: { getPage, deletePage } as never });
     await openMenu(slot);
     fireEvent.click(slot.getByRole("menuitem", { name: "Delete…" }));
     const dialog = await slot.findByRole("alertdialog");

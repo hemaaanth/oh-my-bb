@@ -25,6 +25,7 @@ function thread(overrides: Partial<PluginSidebarThread> = {}): PluginSidebarThre
     titleFallback: null,
     displayTitle: "A thread",
     parentThreadId: null,
+    parentNotifications: "auto",
     lifecycleOwnerThreadId: null,
     sourceThreadId: null,
     sectionId: null,
@@ -40,7 +41,6 @@ function thread(overrides: Partial<PluginSidebarThread> = {}): PluginSidebarThre
       backgroundAgents: 0,
       backgroundCommands: 0,
       planMode: 0,
-      goals: 0,
     },
     indicator: "none",
     indicatorLabel: null,
@@ -53,11 +53,13 @@ function thread(overrides: Partial<PluginSidebarThread> = {}): PluginSidebarThre
     href: "/threads/thr_1",
     isHidden: false,
     environment: null,
+    experimental_workEnvironmentIds: [],
     host: null,
     createdAt: 100,
     updatedAt: 100,
     lastReadAt: 100,
     latestAttentionAt: 100,
+    experimental_statusChangedAt: 100,
     ...overrides,
   };
 }
@@ -243,7 +245,7 @@ describe("focus buckets", () => {
   });
 
   it("does not treat an idle background command as active agent work", () => {
-    const command = thread({ indicator: "background-command", activity: { workflows: 0, backgroundAgents: 0, backgroundCommands: 1, planMode: 0, goals: 0 } });
+    const command = thread({ indicator: "background-command", activity: { workflows: 0, backgroundAgents: 0, backgroundCommands: 1, planMode: 0 } });
     expect(isThreadActive(command)).toBe(false);
     expect(isThreadActive({ ...command, status: "active" })).toBe(true);
     expect(isThreadActive({ ...command, activity: { ...command.activity, backgroundAgents: 1 } })).toBe(true);

@@ -78,7 +78,7 @@ export async function scopedTool(ctx: ServerContext, profile: PodcastProfile, na
     }
     case "project_journal": return journalThread(ctx, profile.projectId, threadId, typeof args.offset === "number" ? args.offset : 0, options.signal);
     case "thread_history": {
-      const page = await ctx.bb.sdk.threads.timeline({ threadId, includeNestedRows: "false", segmentLimit: "30", summaryOnly: "false", ...(args.before_id && args.before_seq ? { beforeAnchorId: String(args.before_id), beforeAnchorSeq: String(args.before_seq) } : {}), signal: options.signal });
+      const page = await ctx.bb.sdk.threads.timeline({ threadId, includeNestedRows: "false", segmentLimit: "30", ...(args.before_id && args.before_seq ? { beforeAnchorId: String(args.before_id), beforeAnchorSeq: String(args.before_seq) } : {}), signal: options.signal });
       await ownThread(ctx, profile.projectId, threadId);
       // Only direct conversation rows; never traverse nested thread previews or tool payloads.
       const messages = page.rows.flatMap(row => {

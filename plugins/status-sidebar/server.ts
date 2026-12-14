@@ -1,6 +1,4 @@
-import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { resolveHostThreadStatuses } from "./lib/host-status";
@@ -301,7 +299,8 @@ export const rpcContract = defineRpcContract({
     input: z.object({
       threads: z.array(z.object({
         threadId: z.string().min(1),
-        environmentPath: z.string().nullable(),
+        environmentId: z.string().nullable().optional(),
+        environmentPath: z.string().nullable().optional(),
         isWorktree: z.boolean(),
       }).strict()).max(150),
     }).strict(),
@@ -583,55 +582,106 @@ export default async function plugin(bb: BbPluginApi) {
     return { runs };
   }
 
-  function inspectSettledSafety(threads: Array<{ threadId: string; environmentPath: string | null; isWorktree: boolean }>) {
-    const results = threads.map(({ threadId, environmentPath, isWorktree }) => {
-      if (!isWorktree || !environmentPath || !existsSync(environmentPath)) {
+  const gitStatusOutputSchema = z.record(
+    z.string(),
+    z.object({
+      outcome: z.string(),
+      workspace: z
+        .object({
+          workingTree: z.object({
+            files: z.array(
+              z.object({
+                path: z.string(),
+                status: z.string(),
+              }),
+            ),
+            fileCount: z.number(),
+            hasUncommittedChanges: z.boolean(),
+          }),
+          mergeBase: z
+            .object({
+              aheadCount: z.number(),
+              hasCommittedUnmergedChanges: z.boolean(),
+            })
+            .nullable()
+            .optional(),
+        })
+        .optional(),
+    }),
+  );
+
+  async function inspectSettledSafety(
+    threads: Array<{
+      threadId: string;
+      environmentId?: string | null;
+      environmentPath?: string | null;
+      isWorktree: boolean;
+    }>,
+  ) {
+    const envIds = Array.from(
+      new Set(
+        threads.flatMap((t) =>
+          t.isWorktree && t.environmentId ? [t.environmentId] : [],
+        ),
+      ),
+    );
+    let gitByEnvId: z.infer<typeof gitStatusOutputSchema> | null = null;
+    if (envIds.length > 0) {
+      try {
+        gitByEnvId = await bb.sdk.plugins.callRpc({
+          pluginId: "bb--git",
+          method: "status",
+          input: { keys: envIds },
+          outputSchema: gitStatusOutputSchema,
+        });
+      } catch {
+        // bb--git unavailable or disabled: fail safe for worktree threads below.
+        gitByEnvId = null;
+      }
+    }
+    const results = threads.map(({ threadId, environmentId, isWorktree }) => {
+      if (!isWorktree) {
         return { threadId, safe: true, dirtyCount: 0, aheadCount: 0 };
       }
-      let dirtyCount = 0;
-      let aheadCount = 0;
-      try {
-        const statusOut = execFileSync("git", ["status", "--porcelain"], {
-          cwd: environmentPath,
-          encoding: "utf8",
-          timeout: 1500,
-          stdio: ["ignore", "pipe", "ignore"],
-        }).trim();
-        if (statusOut) {
-          // Ignore ephemeral BB metadata / tmp dirs so clean worktrees aren't falsely flagged.
-          for (const line of statusOut.split("\n")) {
-            const pathPart = line.slice(3).trim();
-            if (!pathPart) continue;
-            if (pathPart === ".bb" || pathPart.startsWith(".bb/") || pathPart === "tmp" || pathPart.startsWith("tmp/")) continue;
-            dirtyCount++;
-          }
-        }
-      } catch {
-        // Non-git or inaccessible path: fail safe so we don't delete unknown state.
+      if (!environmentId || !gitByEnvId) {
+        // Cannot verify worktree state: fail safe so we don't delete unknown state.
         return { threadId, safe: false, dirtyCount: 1, aheadCount: 0 };
       }
-      try {
-        const aheadOut = execFileSync("git", ["rev-list", "--count", "@{u}..HEAD"], {
-          cwd: environmentPath,
-          encoding: "utf8",
-          timeout: 1500,
-          stdio: ["ignore", "pipe", "ignore"],
-        }).trim();
-        aheadCount = parseInt(aheadOut, 10) || 0;
-      } catch {
-        try {
-          const fallbackOut = execFileSync("git", ["rev-list", "--count", "origin/HEAD..HEAD"], {
-            cwd: environmentPath,
-            encoding: "utf8",
-            timeout: 1500,
-            stdio: ["ignore", "pipe", "ignore"],
-          }).trim();
-          aheadCount = parseInt(fallbackOut, 10) || 0;
-        } catch {
-          aheadCount = 0;
-        }
+      const row = gitByEnvId[environmentId];
+      if (!row) {
+        return { threadId, safe: false, dirtyCount: 1, aheadCount: 0 };
       }
-      return { threadId, safe: dirtyCount === 0 && aheadCount === 0, dirtyCount, aheadCount };
+      if (row.outcome === "not_applicable") {
+        return { threadId, safe: true, dirtyCount: 0, aheadCount: 0 };
+      }
+      if (row.outcome !== "available" || !row.workspace) {
+        return { threadId, safe: false, dirtyCount: 1, aheadCount: 0 };
+      }
+      let dirtyCount = 0;
+      // Ignore ephemeral BB metadata / tmp dirs so clean worktrees aren't falsely flagged.
+      for (const file of row.workspace.workingTree.files) {
+        const pathPart = file.path.trim();
+        if (!pathPart) continue;
+        if (
+          pathPart === ".bb" ||
+          pathPart.startsWith(".bb/") ||
+          pathPart === "tmp" ||
+          pathPart.startsWith("tmp/")
+        ) {
+          continue;
+        }
+        dirtyCount++;
+      }
+      const aheadCount = Math.max(
+        0,
+        Math.trunc(row.workspace.mergeBase?.aheadCount ?? 0),
+      );
+      return {
+        threadId,
+        safe: dirtyCount === 0 && aheadCount === 0,
+        dirtyCount,
+        aheadCount,
+      };
     });
     return { results };
   }
@@ -1065,6 +1115,17 @@ export default async function plugin(bb: BbPluginApi) {
       }
       return { ok: true } as const;
     },
+  });
+
+  bb.onInstall(async () => {
+    const { preferences } = await bb.sdk.system.uiPreferences.list();
+    const current = preferences["sidebar.threadListProvider"];
+    if (current === undefined || current.value !== "__automatic__") return;
+    await bb.sdk.system.uiPreferences.set({
+      key: "sidebar.threadListProvider",
+      value: "status-sidebar/status-sidebar",
+      expectedRevision: current.revision,
+    });
   });
 
   bb.events.on("thread.active", ({ thread }) => {

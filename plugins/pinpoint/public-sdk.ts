@@ -3,9 +3,10 @@ import publicIcons from "./public-icons.json";
 import { GUEST_PREVIEW_ISOLATION_VERSION } from "./lib/protocol";
 import { guestRowSchema, type GuestPermissions } from "./lib/guest-review";
 
-export interface PluginThreadPanelProps {
+export interface ExperimentalThreadActionTabProps {
   threadId: string;
-  params?: unknown;
+  environment: { id: string } | null;
+  params: unknown;
 }
 
 export interface PublicConfig {
@@ -258,6 +259,10 @@ export function useRealtime(
 
 export function definePluginApp<T>(registration: T): T {
   return registration;
+}
+
+export function experimental_useTabVisible(): boolean {
+  return true;
 }
 
 // Guest shares run outside BB and have no host icon registry. Keep their artwork local.

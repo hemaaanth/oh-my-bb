@@ -23,13 +23,13 @@ const app = await loadPluginApp(() => import("./index.js"));
 const { ViewsDrawer } = await import("./drawer/views-drawer.js");
 
 describe("app registration on a phone", () => {
-  it("adds the Views tab to the console and the Views thread panel action", () => {
-    expect(app.navPanels.map((panel) => [panel.id, panel.fixedTabs?.map((tab) => [tab.id, tab.title, tab.layout])])).toEqual([
-      ["console", [["views", "Views", "flush"]]],
-    ]);
-    expect(app.navPanels[0]!.fixedTabs?.[0]?.component).toBe(ViewsDrawer);
-    expect(app.threadPanelActions.map((action) => [action.id, action.title, action.layout, action.component])).toEqual([
-      ["views", "Views", "flush", ViewsDrawer],
+  it("registers the Views fixed console tab and thread action tab via experimental_tab", () => {
+    expect(app.navPanels.map((panel) => [panel.id, panel.title])).toEqual([["console", "Dispatch"]]);
+    expect(
+      app.tabs.map((tab) => [tab.context, tab.availability, tab.id, tab.title, tab.layout, tab.component]),
+    ).toEqual([
+      [{ kind: "nav-panel", panelId: "console" }, "fixed", "views", "Views", "flush", ViewsDrawer],
+      [{ kind: "thread" }, "action", "views", "Views", "flush", ViewsDrawer],
     ]);
   });
 });

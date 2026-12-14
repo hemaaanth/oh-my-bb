@@ -56,7 +56,7 @@ export function ThreadContextMenu({ children, ...props }: ThreadMenuProps & { ch
     action: { label: "Attach to task", icon: "Paperclip", run: props.onAttachTask },
   });
   return <ThreadActionsContextMenu
-    thread={{ ...props.thread, environment: props.thread.environment?.id ? { id: props.thread.environment.id, path: props.thread.environment.path } : null }}
+    thread={props.thread}
     disabled={props.editing}
     dragging={props.dragging}
     inline={inline}

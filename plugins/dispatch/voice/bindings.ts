@@ -92,8 +92,8 @@ export function useNavBindings(): NavBindings {
     openDrawer() {
       const { navigate: go, panel: app } = latest.current;
       // In a thread the panel action opens beside the chat. Elsewhere the console's Views tab.
-      if (go.openThreadPanel({ actionId: VIEWS_PANEL_ACTION.id })) return true;
-      if (app.openFixedTab({ surface: { kind: "current" }, tab: { panelId: VIEWS_TAB.panelId, id: VIEWS_TAB.id } })) return true;
+      if (app.openTab({ tab: { context: { kind: "thread" }, availability: "action", id: VIEWS_PANEL_ACTION.id } })) return true;
+      if (app.openTab({ tab: { context: { kind: "nav-panel", panelId: VIEWS_TAB.panelId }, availability: "fixed", id: VIEWS_TAB.id } })) return true;
       go.toPluginPanel(NAV_PANEL.path);
       return true;
     },

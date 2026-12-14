@@ -639,7 +639,7 @@ export class SandboxManager {
     const serverVersion = await this.serverVersion();
     const seenImages = new Set<string>();
     const defaultImages: SandboxImageRecord[] = [];
-    for (const provider of sandboxProviderValues) {
+    for (const provider of sandboxImageProviders) {
       const images = providerSizesByImage(provider)
         ? this.store.listDefaultImages(provider)
         : [this.store.getDefaultImage(provider)];
@@ -656,7 +656,7 @@ export class SandboxManager {
     }
     // A provider with no managed images runs on a snapshot named in settings;
     // sizes are not its concern until an image is registered through bb.
-    const sizeTiers = sandboxProviderValues
+    const sizeTiers = sandboxImageProviders
       .filter(providerSizesByImage)
       .filter((provider) => this.store.listDefaultImages(provider).length > 0)
       .flatMap((provider) =>

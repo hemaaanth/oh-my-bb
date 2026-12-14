@@ -1,8 +1,34 @@
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { describe, expect, it } from "vitest";
+import type { SandboxRuntimeConfig } from "../src/config.js";
+import { SandboxManager } from "../src/manager.js";
 import { sandboxMigrations, SandboxStore } from "../src/store.js";
 import type { SandboxImageRecord, SandboxRecord } from "../src/store.js";
 import { auditVersions, versionState } from "../src/version-audit.js";
+
+function runtimeConfig(): SandboxRuntimeConfig {
+  return {
+    daytona: {
+      apiKey: "daytona-secret",
+      snapshot: "bb-sandbox-test",
+      sandboxClass: "container",
+    },
+    modal: null,
+    e2b: null,
+    box: null,
+    freestyle: null,
+    idleSleepMs: null,
+    defaultSizeTier: "M",
+    copyGitHubCliAuth: false,
+    sandboxEnv: {},
+    image: {
+      repository: "ghcr.io/acme/bb-sandbox",
+      username: null,
+      token: null,
+      platform: "linux/amd64",
+    },
+  };
+}
 
 function image(overrides: Partial<SandboxImageRecord>): SandboxImageRecord {
   return {
@@ -191,9 +217,72 @@ describe("version audit", () => {
     });
     expect(audit.findings).toHaveLength(8);
   });
+
+  it("ignores stale default images for non-image-backed providers like freestyle", () => {
+    const audit = auditVersions({
+      serverVersion: "0.48.0",
+      previousServerVersion: null,
+      defaultImages: [
+        image({ id: "img_daytona", provider: "daytona", bbAppVersion: "0.48.0" }),
+        image({
+          id: "img_freestyle_behind",
+          provider: "freestyle",
+          name: "sh-2aa2d28b18984e8c84023327e5b5d9e5",
+          bbAppVersion: "0.47.1",
+        }),
+        image({
+          id: "img_freestyle_unknown",
+          provider: "freestyle",
+          name: "sh-legacy",
+          bbAppVersion: null,
+        }),
+      ],
+      pins: [],
+      sandboxes: [],
+    });
+    expect(audit.images.map((entry) => entry.provider)).toEqual(["daytona"]);
+    expect(audit.findings).toEqual([]);
+  });
 });
 
 describe("version storage", () => {
+  it("excludes stale freestyle default image rows from manager.versionAudit", async () => {
+    const fake = createFakePluginHost({ pluginId: "sandboxes" });
+    const db = fake.bb.storage.database();
+    fake.bb.storage.migrate(db, [...sandboxMigrations]);
+    const store = new SandboxStore(db);
+
+    const daytona = store.beginImageBuild({
+      id: "img_daytona_current",
+      provider: "daytona",
+      name: "bb-sandbox-current",
+      extraPackages: [],
+      bbAppVersion: "0.48.0",
+      sizeTier: "M",
+    });
+    store.finishImageBuild(daytona.id);
+
+    const staleFreestyle = store.beginImageBuild({
+      id: "img_freestyle_stale",
+      provider: "freestyle",
+      name: "sh-2aa2d28b18984e8c84023327e5b5d9e5",
+      extraPackages: [],
+      bbAppVersion: "0.47.1",
+    });
+    store.finishImageBuild(staleFreestyle.id);
+    expect(store.getDefaultImage("freestyle")?.id).toBe(staleFreestyle.id);
+
+    const manager = new SandboxManager(fake.bb, store, {
+      config: runtimeConfig(),
+      bbAppVersion: async () => "0.48.0",
+    });
+
+    const audit = await manager.versionAudit({ probe: false });
+    expect(audit.images.map((entry) => entry.provider)).toEqual(["daytona"]);
+    expect(audit.findings).toEqual([]);
+    await fake.harness.dispose();
+  });
+
   it("records bb-app versions on images", async () => {
     const fake = createFakePluginHost({ pluginId: "sandboxes" });
     const db = fake.bb.storage.database();

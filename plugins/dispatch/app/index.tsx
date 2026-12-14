@@ -10,7 +10,7 @@ import { matchesKeydown } from "@/voice/hotkeys.js";
 import { prefsStore } from "@/voice/preferences.js";
 import "./app.css";
 import { ComposerHook } from "./composer-hook.js";
-import { ConsolePanel, ConsoleSidebarAccessory } from "./console/index.js";
+import { ConsolePanel, useConsoleNavBadge } from "./console/index.js";
 import { ConsoleStatusOverlay } from "./console/presence.js";
 import { ViewsDrawer } from "./drawer/views-drawer.js";
 import { COMMANDS, COMPOSER, CONTENT_SCRIPTS, ICON, NAV_PANEL, OVERLAYS, SIDEBAR_FOOTER_PET, VIEWS_PANEL_ACTION, VIEWS_TAB } from "./ids.js";
@@ -60,10 +60,28 @@ export default definePluginApp((app) => {
     ...NAV_PANEL,
     icon: ICON,
     component: Console,
-    ...(mobile ? { fixedTabs: [{ ...VIEWS_TAB, icon: ICON, layout: "flush" as const, component: ViewsDrawer }] } : {}),
-    experimental_sidebarAccessory: ConsoleSidebarAccessory,
+    experimental_useBadge: useConsoleNavBadge,
   });
-  if (mobile) app.slots.threadPanelAction({ ...VIEWS_PANEL_ACTION, icon: ICON, layout: "flush", component: ViewsDrawer });
+  if (mobile) {
+    app.slots.experimental_tab({
+      context: { kind: "nav-panel", panelId: VIEWS_TAB.panelId },
+      availability: "fixed",
+      id: VIEWS_TAB.id,
+      title: VIEWS_TAB.title,
+      icon: ICON,
+      layout: "flush",
+      component: ViewsDrawer,
+    });
+    app.slots.experimental_tab({
+      context: { kind: "thread" },
+      availability: "action",
+      id: VIEWS_PANEL_ACTION.id,
+      title: VIEWS_PANEL_ACTION.title,
+      icon: ICON,
+      layout: "flush",
+      component: ViewsDrawer,
+    });
+  }
 
   // Palette commands (SPEC §6.5).
   app.commands.register({ id: COMMANDS.toggleCall, title: "Dispatch: start or stop voice", run: () => toggleCall() });

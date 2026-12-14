@@ -8,7 +8,7 @@ import { ComposerHook } from "./composer-hook.js";
 
 describe("composer hook", () => {
   it("draws nothing but registers the composer bindings", () => {
-    const strip = renderSlot({ component: ComposerHook }, {}, { composer: { text: "hello", scope: { kind: "thread", threadId: "t1" } } });
+    const strip = renderSlot({ component: ComposerHook }, {}, { composer: { text: "hello", scope: { kind: "thread", threadId: "t1", projectId: "p1", environmentId: null } } });
     try {
       expect(strip.container.querySelector(`[${COMPOSER_MARKER}]`)?.textContent).toBe("");
       const bindings = currentBindings();

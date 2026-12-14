@@ -1,6 +1,6 @@
 // The console and sidebar share app presence, server phone status, and the
 // browser's pending phone attempt. A Twilio dial result is not a live session.
-import { useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
+import { useRealtime, useRpc, type ExperimentalBadge } from "@get-bb/plugin-sdk/app";
 import { createElement, useCallback, useEffect, useRef, useState } from "react";
 import { CHANNELS } from "../../shared/constants.js";
 import type { LiveStatus, Presence, RpcContract, TraceTailPayload } from "../../shared/contract.js";
@@ -172,4 +172,15 @@ export function useConsoleBadge(): ConsoleBadge | null {
   const text = state.live && state.startedAt !== null ? formatElapsed((state.now - state.startedAt) / 1000)
     : ({ dialing: "Calling", ringing: "Calling", connecting: "Connecting", ended: "Ended", failed: "Failed", unconfirmed: "Not connected" } as Partial<Record<CallPhase, string>>)[state.phase] ?? "Live";
   return { text, phase: state.phase, ...(state.muted ? { tone: "warning" as const } : {}), label: `Dispatch · ${callStatusText(state)}${state.live ? ` · ${text}` : ""}` };
+}
+
+/** Navigation badge for BB's `experimental_useBadge` (text must be <= 8 chars). */
+export function useConsoleNavBadge(): ExperimentalBadge | null {
+  const badge = useConsoleBadge();
+  if (!badge) return null;
+  return {
+    ...(badge.text.length <= 8 ? { text: badge.text } : {}),
+    ...(badge.tone ? { tone: badge.tone } : {}),
+    label: badge.label,
+  };
 }

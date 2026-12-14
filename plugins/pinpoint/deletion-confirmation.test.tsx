@@ -24,9 +24,9 @@ it("mobile deletion starts on Cancel, preserves feedback on dismissal, and delet
   }));
   await harness.behavior.callAgentTool("pinpoint_resolve", { id: captured.row.annotation.id, outcome: "ready", summary: "Aligned" });
   const app = await loadPluginApp(() => import("./app"));
-  const panel = app.threadPanelActions.find((action) => action.id === "browser")!;
+  const panel = app.tabs.find((tab) => tab.id === "browser")!;
   const rpc = Object.fromEntries(["config", "list", "setLiveTarget", "clearLiveTarget", "update", "remove"].map((method) => [method, (input: unknown) => harness.behavior.callRpc(method, input)]));
-  const slot = renderSlot(panel, { threadId: "thread-test", projectId: "project-test", isCompactViewport: true, params: { url: "https://preview.example.test/" } } as never, { rpc });
+  const slot = renderSlot(panel, { threadId: "thread-test", environment: null, params: { url: "https://preview.example.test/" } }, { rpc });
   const stored = async () => rpcContract.list.output.parse(await harness.behavior.callRpc("list", { threadId: "thread-test" })).rows;
   try {
     const launcher = await screen.findByRole("button", { name: "Pinpoint feedback" });

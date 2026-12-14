@@ -1,14 +1,7 @@
-import { useEffect, useState, type ComponentType } from "react";
-import { experimental_Icon as Icon, useSdk } from "@get-bb/plugin-sdk/app";
+import { useEffect, useState } from "react";
+import { experimental_Icon as Icon, useSdk, type ExperimentalMessageMetadataProps } from "@get-bb/plugin-sdk/app";
 import { focusRing } from "./ui.js";
 import { replyFor, type Reply, type ReplyThreads } from "./reply.js";
-
-/** What BB passes a message metadata component. Typed here because SDK 0.6.49 predates the slot. */
-export type MessageMetadataProps = {
-  message: { id: string; threadId: string; createdAt: number; turnId: string | null } & ({ role: "user"; initiator: string } | { role: "assistant" });
-};
-
-export type MessageMetadataSlot = (registration: { id: string; placement?: "above" | "actionRow"; component: ComponentType<MessageMetadataProps> }) => void;
 
 /** The rendered card a reply came from, or null when it is not on screen. */
 export const sourceCard = (source: string): HTMLElement | null =>
@@ -22,7 +15,7 @@ function show(source: string): void {
 }
 
 /** A quote over a user message that a Pages card sent: what it answers, like a chat app's reply. A click scrolls to that card. */
-export function ReplyHeader({ message }: MessageMetadataProps) {
+export function ReplyHeader({ message }: ExperimentalMessageMetadataProps) {
   const sdk = useSdk();
   const [reply, setReply] = useState<Reply | null>(null);
   const { id, threadId, createdAt, role } = message;

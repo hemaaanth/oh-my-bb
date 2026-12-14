@@ -1578,10 +1578,7 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   async function threadMeta(threadId: string) {
-    const thread = (await bb.sdk.threads.get({ threadId })) as unknown as {
-      projectId: string;
-      environmentId: string | null;
-    };
+    const thread = await bb.sdk.threads.get({ threadId });
     return { projectId: thread.projectId, environmentId: thread.environmentId };
   }
 
@@ -1627,9 +1624,9 @@ export default async function plugin(bb: BbPluginApi) {
     environmentId: string,
   ): Promise<string | null> {
     try {
-      const environment = (await bb.sdk.environments.get({
+      const environment = await bb.sdk.environments.get({
         environmentId,
-      })) as unknown as { hostId?: string | null };
+      });
       return environment.hostId ?? null;
     } catch (cause) {
       bb.log.warn(`host lookup for ${environmentId} failed: ${String(cause)}`);
@@ -1664,9 +1661,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (!environmentId) return null;
       const hostId = await hostForEnvironment(environmentId);
       if (!hostId) return null;
-      const host = (await bb.sdk.hosts.get({ hostId })) as unknown as {
-        machineProviderId?: string | null;
-      };
+      const host = await bb.sdk.hosts.get({ hostId });
       // null = the bb server's own machine. "manual" (legacy sandboxes, other
       // computers) and "sandbox-*" (native sandboxes) are remote.
       return host.machineProviderId ? hostId : null;

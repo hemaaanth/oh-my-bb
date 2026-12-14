@@ -15,7 +15,7 @@ import { Transcript } from "./transcript.js";
 import { UsageSummary } from "./usage.js";
 
 export { registerStartCall } from "./actions.js";
-export { useConsoleBadge } from "./presence.js";
+export { useConsoleBadge, useConsoleNavBadge } from "./presence.js";
 
 /** Quiet status beside the native Dispatch button. No duplicate bordered pill. */
 export function ConsoleSidebarAccessory() {

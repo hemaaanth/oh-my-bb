@@ -33,6 +33,7 @@ function mount(config: PublicMountConfig): void {
     reactRoot.render(
       <PinpointPanel
         threadId={config.threadId}
+        environment={null}
         showBrowserChrome={false}
         reviewPermissions={config.permissions}
         params={{ url: config.target }}

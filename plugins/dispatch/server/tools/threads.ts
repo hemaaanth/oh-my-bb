@@ -1,5 +1,6 @@
 // Server executors for the thread tools (SPEC §11.6). Each one returns the
 // result string or throws an Error with a one-line reason. Owned by P1.
+import { z } from "zod";
 import { LIST_THREADS } from "../../shared/constants.js";
 import type { ToolContext } from "../../shared/contract.js";
 import type { ServerContext } from "../context.js";
@@ -231,6 +232,30 @@ export async function renameThread(ctx: ServerContext, args: ToolArgs): Promise<
   return compact({ threadId, title });
 }
 
+const GIT_FILES_OUTPUT = z.discriminatedUnion("outcome", [
+  z.object({
+    outcome: z.literal("available"),
+    files: z.array(
+      z.object({
+        path: z.string(),
+        changeKind: z.string(),
+        additions: z.number(),
+        deletions: z.number(),
+        binary: z.boolean(),
+      }),
+    ),
+    truncated: z.boolean(),
+  }),
+  z.object({
+    outcome: z.literal("not_applicable"),
+    message: z.string(),
+  }),
+  z.object({
+    outcome: z.literal("unavailable"),
+    failure: z.object({ message: z.string() }),
+  }),
+]);
+
 export async function showDiff(ctx: ServerContext, args: ToolArgs, context: ToolContext): Promise<string> {
   const threadId = requireString(args, "thread_id");
   const thread = await getThread(ctx, threadId);
@@ -240,7 +265,16 @@ export async function showDiff(ctx: ServerContext, args: ToolArgs, context: Tool
     ...(context.focus === false ? { note: "The thread was not brought on screen." } : {}),
   };
   if (!thread.environmentId) return compact({ ...base, files: [], summary: "The thread has no workspace yet, so there are no changes." });
-  const diff = await ctx.bb.sdk.environments.diffFiles({ environmentId: thread.environmentId, target: "uncommitted" });
+  const diff = await ctx.bb.sdk.plugins.callRpc({
+    pluginId: "bb--git",
+    method: "files",
+    input: {
+      environmentId: thread.environmentId,
+      target: { type: "uncommitted" as const },
+      ignoreWhitespace: false,
+    },
+    outputSchema: GIT_FILES_OUTPUT,
+  });
   await openOnDesktop(ctx, threadId, context);
   if (diff.outcome === "not_applicable") return compact({ ...base, files: [], summary: diff.message });
   if (diff.outcome === "unavailable") throw new Error(`The changes for "${base.title}" are not available: ${diff.failure.message}`);

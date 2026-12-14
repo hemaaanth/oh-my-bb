@@ -182,7 +182,7 @@ test("repository Napkins follow the Git remote across worktrees and every sessio
   const second = await harness.behavior.resolveAgentConfiguration({
     ...otherWorktree,
     thread: { ...otherWorktree.thread, id: "thread-2" },
-    environment: { ...otherWorktree.environment, id: "environment-2" },
+    environment: { ...otherWorktree.environment!, id: "environment-2" },
   });
   for (const session of [first, second]) {
     assert.match(session.instructions!, /Napkin: Validation/);
@@ -765,4 +765,34 @@ test("importance enum, 1-10 normalization, duplicate hints, route text, and self
   const crossHit = JSON.parse(crossHitRaw as string) as { status: string; record: { hitCount: number } };
   assert.equal(crossHit.status, "updated");
   assert.equal(crossHit.record.hitCount, 1);
+});
+
+test("hostless threads (environment: null) receive global and project scopes without throwing", async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: "clasi", agentSkillIds: ["clasi"] });
+  await plugin(bb);
+  await harness.behavior.callRpc("saveContext", {
+    scope: { type: "global", id: "global" },
+    logicalKey: "global-rule", kind: "fact", value: "Always write tests.", priority: 60,
+  });
+  await harness.behavior.callRpc("saveContext", {
+    scope: { type: "project", id: "project-1" },
+    logicalKey: "project-rule", kind: "preference", value: "Use strict TypeScript.", priority: 70,
+  });
+  await harness.behavior.callRpc("saveContext", {
+    scope: { type: "environment", id: "environment-1" },
+    logicalKey: "env-only-rule", kind: "fact", value: "Only on environment-1.", priority: 80,
+  });
+
+  const hostlessConfiguration = makePluginAgentConfigurationContext({
+    ...configuration,
+    environment: null,
+    host: null,
+  });
+
+  const resolved = await harness.behavior.resolveAgentConfiguration(hostlessConfiguration);
+  assert.match(resolved.instructions!, /global-rule: Always write tests\./);
+  assert.match(resolved.instructions!, /project-rule: Use strict TypeScript\./);
+  assert.doesNotMatch(resolved.instructions!, /env-only-rule/);
+  assert.deepEqual(resolved.skills, ["clasi"]);
+  assert.equal(resolved.tools.length, 6);
 });

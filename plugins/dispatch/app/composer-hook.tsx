@@ -15,7 +15,7 @@ function useComposerBindings(): { context: ScreenContext; composer: ComposerBind
   const { projectId: routeProject } = useBbContext();
   const scope = composer.scope;
   const context: ScreenContext = {
-    threadId: scope.kind === "new-thread" ? null : scope.threadId,
+    threadId: scope.kind === "thread" || scope.kind === "queued-message" ? scope.threadId : null,
     projectId: scope.kind === "new-thread" ? scope.projectId ?? routeProject : routeProject,
     onNewThreadScreen: scope.kind === "new-thread",
   };

@@ -103,3 +103,65 @@ describe("the other thread tools", () => {
     expect(kinds.map((row) => row.kind)).toEqual(["tool.call", "tool.result"]);
   });
 });
+
+describe("show_diff", () => {
+  it("reads uncommitted changed files via bb--git files RPC", async () => {
+    const stubs = {
+      ...threadStubs(),
+      plugins: {
+        callRpc: async () => ({
+          outcome: "available",
+          files: [
+            { path: "src/header.tsx", changeKind: "modified", additions: 10, deletions: 2, binary: false },
+            { path: "assets/logo.png", changeKind: "added", additions: 0, deletions: 0, binary: true },
+          ],
+          truncated: false,
+        }),
+      },
+    } as unknown as Stubs;
+    const { result, harness } = await call(stubs, "show_diff", { thread_id: "thr_a" });
+    expect(result.status).toBe("success");
+    expect(JSON.parse(result.output)).toEqual({
+      threadId: "thr_a",
+      title: "Fix the header",
+      totals: { files: 2, additions: 10, deletions: 2 },
+      files: [
+        { path: "src/header.tsx", change: "modified", additions: 10, deletions: 2 },
+        { path: "assets/logo.png", change: "added", additions: 0, deletions: 0, binary: true },
+      ],
+    });
+    expect(harness.inspection.sdk.callsTo("plugins.callRpc")).toEqual([
+      [
+        expect.objectContaining({
+          pluginId: "bb--git",
+          method: "files",
+          input: { environmentId: "env_a", target: { type: "uncommitted" }, ignoreWhitespace: false },
+        }),
+      ],
+    ]);
+  });
+
+  it("handles not_applicable and unavailable outcomes from bb--git", async () => {
+    const notApplicable = await call(
+      {
+        ...threadStubs(),
+        plugins: { callRpc: async () => ({ outcome: "not_applicable", message: "Not a git repo." }) },
+      } as unknown as Stubs,
+      "show_diff",
+      { thread_id: "thr_a" },
+    );
+    expect(notApplicable.result.status).toBe("success");
+    expect(JSON.parse(notApplicable.result.output)).toMatchObject({ files: [], summary: "Not a git repo." });
+
+    const unavailable = await call(
+      {
+        ...threadStubs(),
+        plugins: { callRpc: async () => ({ outcome: "unavailable", failure: { message: "Host offline" } }) },
+      } as unknown as Stubs,
+      "show_diff",
+      { thread_id: "thr_a" },
+    );
+    expect(unavailable.result.status).toBe("error");
+    expect(unavailable.result.output).toContain("Host offline");
+  });
+});

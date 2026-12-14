@@ -1,6 +1,7 @@
 // Query tools for spec fences: Query("file", {path}), Query("commits", {}), and so on.
 // The tool list agents see lives in app/spec/tools.ts; keep the two in step.
 import path from "node:path";
+import { z } from "zod";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { ExperimentalLiveFileTarget } from "@get-bb/plugin-sdk/app";
 import { FileSourceError, containedPath, relativePath, storageRoot, workspaceRoot } from "../files.js";
@@ -15,6 +16,83 @@ type Sdk = BbPluginApi["sdk"];
 export const FILE_MAX_BYTES = 2 * 1024 * 1024;
 const PATCH_MAX_CHARS = 200_000;
 
+const gitWorkspaceStatusSchema = z.discriminatedUnion("outcome", [
+  z.object({
+    outcome: z.literal("available"),
+    workspace: z.object({
+      branch: z.object({
+        currentBranch: z.string().nullable(),
+        defaultBranch: z.string(),
+      }),
+      mergeBase: z.object({
+        mergeBaseBranch: z.string(),
+        aheadCount: z.number(),
+        behindCount: z.number(),
+        commits: z.array(z.object({
+          sha: z.string(),
+          shortSha: z.string(),
+          subject: z.string(),
+          authorName: z.string(),
+          authoredAt: z.number(),
+        })),
+      }).nullable(),
+    }),
+  }),
+  z.object({ outcome: z.literal("not_applicable"), message: z.string() }),
+  z.object({ outcome: z.literal("unavailable"), failure: z.object({ message: z.string() }) }),
+]);
+
+const gitFilesSchema = z.discriminatedUnion("outcome", [
+  z.object({
+    outcome: z.literal("available"),
+    files: z.array(z.object({
+      path: z.string(),
+      previousPath: z.string().nullable(),
+      changeKind: z.string(),
+      additions: z.number(),
+      deletions: z.number(),
+      binary: z.boolean(),
+    })),
+    initialPatches: z.array(z.object({
+      path: z.string(),
+      patch: z.string(),
+    })),
+    truncated: z.boolean(),
+  }),
+  z.object({ outcome: z.literal("not_applicable"), message: z.string() }),
+  z.object({ outcome: z.literal("unavailable"), failure: z.object({ message: z.string() }) }),
+]);
+
+const githubPullRequestsSchema = z.record(
+  z.string(),
+  z.discriminatedUnion("outcome", [
+    z.object({
+      outcome: z.literal("available"),
+      pullRequest: z.object({
+        number: z.number(),
+        title: z.string(),
+        url: z.string(),
+        state: z.string(),
+        baseRefName: z.string(),
+        headRefName: z.string(),
+        updatedAt: z.string(),
+        checks: z.object({
+          state: z.string(),
+          passedCount: z.number(),
+          failedCount: z.number(),
+          pendingCount: z.number(),
+          totalCount: z.number(),
+        }).optional(),
+        review: z.object({ state: z.string() }).optional(),
+        mergeability: z.object({ state: z.string() }).optional(),
+        attention: z.string().optional(),
+      }),
+    }),
+    z.object({ outcome: z.literal("absent") }),
+    z.object({ outcome: z.literal("unavailable"), message: z.string() }),
+  ]),
+);
+
 const TOOLS: Record<string, (sdk: Sdk, threadId: string, args: Record<string, unknown>, roots?: readonly ReadRoot[]) => Promise<unknown>> = {
   file: (sdk, threadId, args, roots) => readFile(sdk, threadId, args.path, roots),
   asset: (sdk, threadId, args, roots) => readAsset(sdk, threadId, args.path, roots),
@@ -23,7 +101,12 @@ const TOOLS: Record<string, (sdk: Sdk, threadId: string, args: Record<string, un
   changes: changes,
   commits: async (sdk, threadId, args) => {
     const env = await environmentOf(sdk, threadId);
-    const status = await sdk.environments.status({ environmentId: env.id });
+    const status = await sdk.plugins.callRpc({
+      pluginId: "bb--git",
+      method: "workspaceStatus",
+      input: { environmentId: env.id },
+      outputSchema: gitWorkspaceStatusSchema,
+    });
     if (status.outcome !== "available") throw new SpecError(status.outcome === "not_applicable" ? status.message : status.failure.message);
     const { branch, mergeBase } = status.workspace;
     const commits = (mergeBase?.commits ?? []).slice(0, limitOf(args.limit, 20, 100)).map((commit) => ({ sha: commit.sha, shortSha: commit.shortSha, subject: commit.subject, author: commit.authorName, date: iso(commit.authoredAt) }));
@@ -31,8 +114,14 @@ const TOOLS: Record<string, (sdk: Sdk, threadId: string, args: Record<string, un
   },
   pull_request: async (sdk, threadId) => {
     const env = await environmentOf(sdk, threadId);
-    const result = await sdk.environments.pullRequest({ environmentId: env.id });
-    if (result.outcome === "absent") return { pullRequest: null, message: "This branch has no pull request." };
+    const rows = await sdk.plugins.callRpc({
+      pluginId: "bb--github-pr-status",
+      method: "pullRequests",
+      input: { keys: [env.id] },
+      outputSchema: githubPullRequestsSchema,
+    });
+    const result = rows[env.id];
+    if (!result || result.outcome === "absent") return { pullRequest: null, message: "This branch has no pull request." };
     if (result.outcome !== "available") throw new SpecError(result.message);
     const pr = result.pullRequest;
     return { pullRequest: {
@@ -81,7 +170,12 @@ async function environmentOf(sdk: Sdk, threadId: string) {
 
 async function changes(sdk: Sdk, threadId: string) {
   const env = await environmentOf(sdk, threadId);
-  const result = await sdk.environments.diffFiles({ environmentId: env.id, target: "uncommitted" });
+  const result = await sdk.plugins.callRpc({
+    pluginId: "bb--git",
+    method: "files",
+    input: { environmentId: env.id, target: { type: "uncommitted" }, ignoreWhitespace: false },
+    outputSchema: gitFilesSchema,
+  });
   if (result.outcome !== "available") throw new SpecError(result.outcome === "not_applicable" ? result.message : result.failure.message);
   const patches = new Map(result.initialPatches.map((patch) => [patch.path, patch.patch]));
   let budget = PATCH_MAX_CHARS;

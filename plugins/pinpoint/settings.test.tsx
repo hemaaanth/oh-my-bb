@@ -8,7 +8,7 @@ afterEach(cleanup);
 it("keeps Pinpoint in the thread panel and opens its guide without a rail page", async () => {
   const app = await loadPluginApp(() => import("./app"));
   expect(app.navPanels).toEqual([]);
-  expect(app.threadPanelActions.map((action) => action.id)).toContain("browser");
+  expect(app.tabs.map((tab) => tab.id)).toContain("browser");
   const more = app.settingsSections.find((section) => section.id === "more")!;
   const slot = renderSlot(more, {} as never);
   expect(slot.queryByRole("dialog")).toBeNull();

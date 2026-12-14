@@ -767,3 +767,165 @@ it("accepts freeform hex group colours from Projects without replacing saved gro
   expect(await host.harness.behavior.callRpc("listWorkspaces",null)).toMatchObject({workspaces:[{id:personalGroupId,color:"#123abc",name:"Custom"}]});
   await host.harness.lifecycle.dispose();
 });
+
+describe("inspectSettledSafety", () => {
+  it("inspects worktree safety via bb--git status RPC and ignores ephemeral .bb/tmp files", async () => {
+    const rpcCalls: Array<{ pluginId: string; method: string; input: unknown }> = [];
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "status-sidebar",
+      sdk: {
+        plugins: {
+          callRpc: async (args: { pluginId: string; method: string; input: unknown }) => {
+            rpcCalls.push({ pluginId: args.pluginId, method: args.method, input: args.input });
+            return {
+              env_clean: {
+                outcome: "available",
+                workspace: {
+                  workingTree: {
+                    files: [
+                      { path: ".bb/state.json", status: "??" },
+                      { path: "tmp/scratch.txt", status: "??" },
+                    ],
+                    fileCount: 2,
+                    hasUncommittedChanges: true,
+                  },
+                  mergeBase: { aheadCount: 0, hasCommittedUnmergedChanges: false },
+                },
+              },
+              env_dirty: {
+                outcome: "available",
+                workspace: {
+                  workingTree: {
+                    files: [{ path: "src/app.ts", status: "M" }],
+                    fileCount: 1,
+                    hasUncommittedChanges: true,
+                  },
+                  mergeBase: { aheadCount: 2, hasCommittedUnmergedChanges: true },
+                },
+              },
+              env_nongit: {
+                outcome: "not_applicable",
+                reason: "non_git_environment",
+                message: "not a git repo",
+              },
+            };
+          },
+        },
+      },
+    });
+    await plugin(bb);
+
+    const res = await harness.behavior.callRpc("inspectSettledSafety", {
+      threads: [
+        { threadId: "t_plain", environmentId: "env_plain", environmentPath: null, isWorktree: false },
+        { threadId: "t_clean", environmentId: "env_clean", environmentPath: null, isWorktree: true },
+        { threadId: "t_dirty", environmentId: "env_dirty", environmentPath: null, isWorktree: true },
+        { threadId: "t_nongit", environmentId: "env_nongit", environmentPath: null, isWorktree: true },
+      ],
+    });
+
+    expect(rpcCalls).toEqual([
+      {
+        pluginId: "bb--git",
+        method: "status",
+        input: { keys: ["env_clean", "env_dirty", "env_nongit"] },
+      },
+    ]);
+    expect(res.results).toEqual([
+      { threadId: "t_plain", safe: true, dirtyCount: 0, aheadCount: 0 },
+      { threadId: "t_clean", safe: true, dirtyCount: 0, aheadCount: 0 },
+      { threadId: "t_dirty", safe: false, dirtyCount: 1, aheadCount: 2 },
+      { threadId: "t_nongit", safe: true, dirtyCount: 0, aheadCount: 0 },
+    ]);
+    await harness.lifecycle.dispose();
+  });
+
+  it("fails safe for worktrees when bb--git is unavailable", async () => {
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "status-sidebar",
+      sdk: {
+        plugins: {
+          callRpc: async () => {
+            throw new Error("Plugin bb--git is disabled");
+          },
+        },
+      },
+    });
+    await plugin(bb);
+
+    const res = await harness.behavior.callRpc("inspectSettledSafety", {
+      threads: [
+        { threadId: "t_plain", environmentId: null, environmentPath: null, isWorktree: false },
+        { threadId: "t_wt", environmentId: "env_1", environmentPath: null, isWorktree: true },
+      ],
+    });
+
+    expect(res.results).toEqual([
+      { threadId: "t_plain", safe: true, dirtyCount: 0, aheadCount: 0 },
+      { threadId: "t_wt", safe: false, dirtyCount: 1, aheadCount: 0 },
+    ]);
+    await harness.lifecycle.dispose();
+  });
+});
+
+describe("onInstall", () => {
+  it("picks status-sidebar as threadListProvider when preference is __automatic__", async () => {
+    const setCalls: Array<{ key: string; value: unknown; expectedRevision?: number }> = [];
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "status-sidebar",
+      sdk: {
+        system: {
+          uiPreferences: {
+            list: async () => ({
+              preferences: {
+                "sidebar.threadListProvider": { value: "__automatic__", revision: 4 },
+              },
+            }),
+            set: async (args: { key: string; value: unknown; expectedRevision?: number }) => {
+              setCalls.push(args);
+              return { key: args.key, value: args.value, revision: 5 };
+            },
+          },
+        },
+      },
+    });
+    await plugin(bb);
+    await harness.lifecycle.install();
+
+    expect(setCalls).toEqual([
+      {
+        key: "sidebar.threadListProvider",
+        value: "status-sidebar/status-sidebar",
+        expectedRevision: 4,
+      },
+    ]);
+    await harness.lifecycle.dispose();
+  });
+
+  it("leaves an explicit user threadListProvider pick untouched", async () => {
+    const setCalls: unknown[] = [];
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "status-sidebar",
+      sdk: {
+        system: {
+          uiPreferences: {
+            list: async () => ({
+              preferences: {
+                "sidebar.threadListProvider": { value: "thread-list/thread-list", revision: 7 },
+              },
+            }),
+            set: async (args: unknown) => {
+              setCalls.push(args);
+              return { key: "sidebar.threadListProvider", value: args, revision: 8 };
+            },
+          },
+        },
+      },
+    });
+    await plugin(bb);
+    await harness.lifecycle.install();
+
+    expect(setCalls).toEqual([]);
+    await harness.lifecycle.dispose();
+  });
+});

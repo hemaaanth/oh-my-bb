@@ -20,9 +20,10 @@ import {
 import * as z from "zod/mini";
 import { en as zodEnglish } from "zod/locales";
 import {
+  experimental_useTabVisible,
   useRealtime,
   useRpc,
-  type PluginThreadPanelProps,
+  type ExperimentalThreadActionTabProps,
 } from "@get-bb/plugin-sdk/app";
 import type { PinpointAnnotation, rpcContract } from "./server";
 import { Icon, type IconName } from "./components/ui/icon";
@@ -382,7 +383,7 @@ export function PinpointPanel({
   showBrowserChrome = true,
   onOpenSetup,
   reviewPermissions,
-}: PluginThreadPanelProps & {
+}: ExperimentalThreadActionTabProps & {
   showBrowserChrome?: boolean;
   onOpenSetup?: () => void;
   reviewPermissions?: GuestPermissions;
@@ -627,6 +628,10 @@ export function PinpointPanel({
     };
   }, [rpc, refresh, requestedUrl, threadId]);
 
+  const tabVisible = experimental_useTabVisible();
+  const liveTargetPublishRef = useRef<(() => void) | null>(null);
+  const needsImmediateRenewRef = useRef(false);
+
   useEffect(() => {
     if (!currentUrl) return;
     const registrationId = crypto.randomUUID();
@@ -647,13 +652,35 @@ export function PinpointPanel({
             observed.revision >= 0 ? observed.revision : null,
         }),
       );
+    liveTargetPublishRef.current = publish;
+    needsImmediateRenewRef.current = false;
     publish();
-    const heartbeat = window.setInterval(publish, LIVE_TARGET_HEARTBEAT_MS);
     return () => {
-      window.clearInterval(heartbeat);
+      if (liveTargetPublishRef.current === publish) {
+        liveTargetPublishRef.current = null;
+      }
       enqueue(() => rpc.call("clearLiveTarget", { threadId, registrationId }));
     };
   }, [currentUrl, rpc, threadId]);
+
+  useEffect(() => {
+    if (!currentUrl) return;
+    if (!tabVisible) {
+      needsImmediateRenewRef.current = true;
+      return;
+    }
+    if (needsImmediateRenewRef.current) {
+      needsImmediateRenewRef.current = false;
+      liveTargetPublishRef.current?.();
+    }
+    const heartbeat = window.setInterval(
+      () => liveTargetPublishRef.current?.(),
+      LIVE_TARGET_HEARTBEAT_MS,
+    );
+    return () => {
+      window.clearInterval(heartbeat);
+    };
+  }, [currentUrl, tabVisible]);
 
   useRealtime("pinpoint", (payload) => {
     // Integration updates never carry preview-origin authority.

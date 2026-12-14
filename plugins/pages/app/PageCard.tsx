@@ -1,5 +1,5 @@
 import { useCallback, useState, type ReactNode } from "react";
-import { useBbNavigate, useRpc, type PluginMessageDirectiveProps } from "@get-bb/plugin-sdk/app";
+import { experimental_useAppPanel, useRpc, type PluginMessageDirectiveProps } from "@get-bb/plugin-sdk/app";
 import type { PageDetail, PageDisplay, PagesRpc } from "../contract.js";
 import { useFrameBridge, type FormTarget } from "./bridge.js";
 import { ShareButton } from "./share/SharePopover.js";
@@ -8,6 +8,7 @@ import { parseDirective, type DirectiveName, type FileSource } from "./directive
 import { IconButton, QuietLine, focusRing, messageOf } from "./ui.js";
 
 export const PANEL_ACTION_ID = "page";
+export const PAGE_THREAD_TAB = { id: PANEL_ACTION_ID, context: { kind: "thread" as const }, availability: "action" as const };
 const COLLAPSED_KEY = "bb.pages.collapsed";
 
 function readCollapsed() {
@@ -64,7 +65,7 @@ function InlineFrame({ title, height, previewUrl, forms, onOpen }: Omit<FramePro
 
 /** `threadId` is the thread the directive is in: the page's forms send there. */
 function PageCard({ pageId, versionId, threadId, height, display, source }: { pageId: string; versionId: string | null; threadId: string; height: number; display: PageDisplay; source: string }) {
-  const navigate = useBbNavigate();
+  const panel = experimental_useAppPanel();
   const { state } = usePageDetail(pageId, versionId);
   if (state.status === "loading" || state.status === "idle") return <QuietLine>Loading page…</QuietLine>;
   if (state.status === "missing") return <QuietLine source={source}>{versionId ? "This page version no longer exists." : "This page no longer exists."}</QuietLine>;
@@ -80,7 +81,7 @@ function PageCard({ pageId, versionId, threadId, height, display, source }: { pa
     previewUrl={previewUrl}
     display={display}
     forms={page.producer ? null : { pageId: page.id, versionId: version.id, threadId }}
-    onOpen={() => navigate.openThreadPanel({ actionId: PANEL_ACTION_ID, title: page.title, params: pinnedOlder ? { pageId: page.id, versionId: version.id } : { pageId: page.id } })}
+    onOpen={() => panel.openTab({ tab: PAGE_THREAD_TAB, title: page.title, params: pinnedOlder ? { pageId: page.id, versionId: version.id } : { pageId: page.id } })}
   />;
 }
 
@@ -108,7 +109,7 @@ export function useResolvedFile(threadId: string, file: string, source: FileSour
 }
 
 function FileCard({ threadId, file, source, height, display, directiveSource }: { threadId: string; file: string; source: FileSource; height: number; display: PageDisplay; directiveSource: string }) {
-  const navigate = useBbNavigate();
+  const panel = experimental_useAppPanel();
   const { state, publish } = useResolvedFile(threadId, file, source);
   if (state.status === "loading" || state.status === "idle") return <QuietLine>Loading {file}…</QuietLine>;
   if (state.status !== "ready") return <QuietLine tone="error" source={directiveSource}>{state.status === "error" ? state.message : "The file could not load."}</QuietLine>;
@@ -122,7 +123,7 @@ function FileCard({ threadId, file, source, height, display, directiveSource }: 
     previewUrl={previewUrl}
     display={display}
     forms={{ threadId, source, file }}
-    onOpen={() => navigate.openThreadPanel({ actionId: PANEL_ACTION_ID, title, params: { threadId, source, file } })}
+    onOpen={() => panel.openTab({ tab: PAGE_THREAD_TAB, title, params: { threadId, source, file } })}
   />;
 }
 

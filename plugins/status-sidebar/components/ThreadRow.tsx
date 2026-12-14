@@ -6,6 +6,7 @@ import {
   type ComponentProps,
 } from "react";
 import {
+  experimental_ThreadRowMetadata as ThreadRowMetadata,
   experimental_useSidebarThreadSplit as useSidebarThreadSplit,
   type PluginSidebarThread,
 } from "@get-bb/plugin-sdk/app";
@@ -303,36 +304,43 @@ export const ThreadRow = memo(function ThreadRow({
           >
 
           {nested ? (
-            <span className="pointer-events-none relative flex min-w-0 flex-1 items-center gap-1.5">
-              {editing ? (
-                <input
-                  ref={inputRef}
-                  defaultValue={title}
-                  aria-label="Thread name"
-                  onClick={(event) => event.stopPropagation()}
-                  onBlur={() => void finishRename()}
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter") void finishRename();
-                    if (event.key === "Escape") setEditing(false);
-                  }}
-                  className="pointer-events-auto h-6 min-w-0 flex-1 rounded-md border border-input bg-background px-1.5 text-xs text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                />
-              ) : (
-                <span
-                  className={cn(
-                    "min-w-0 flex-1 truncate text-xs text-sidebar-foreground",
-                    thread.isUnread && "font-semibold",
-                  )}
-                  title={title}
-                >
-                  {title}
+            <span className="pointer-events-none relative flex min-w-0 flex-1 flex-col">
+              <span className="flex min-w-0 items-center gap-1.5">
+                {editing ? (
+                  <input
+                    ref={inputRef}
+                    defaultValue={title}
+                    aria-label="Thread name"
+                    onClick={(event) => event.stopPropagation()}
+                    onBlur={() => void finishRename()}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") void finishRename();
+                      if (event.key === "Escape") setEditing(false);
+                    }}
+                    className="pointer-events-auto h-6 min-w-0 flex-1 rounded-md border border-input bg-background px-1.5 text-xs text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                  />
+                ) : (
+                  <span
+                    className={cn(
+                      "min-w-0 flex-1 truncate text-xs text-sidebar-foreground",
+                      thread.isUnread && "font-semibold",
+                    )}
+                    title={title}
+                  >
+                    {title}
+                  </span>
+                )}
+                {projectMetadata}
+                {subagentBadge}
+                {machineMetadata}
+                {thread.indicatorLabel ? (
+                  <span className="sr-only">{thread.indicatorLabel}</span>
+                ) : null}
+              </span>
+              {!editing ? (
+                <span className="flex min-w-0 empty:hidden">
+                  <ThreadRowMetadata thread={thread} />
                 </span>
-              )}
-              {projectMetadata}
-              {subagentBadge}
-              {machineMetadata}
-              {thread.indicatorLabel ? (
-                <span className="sr-only">{thread.indicatorLabel}</span>
               ) : null}
             </span>
           ) : focusHasMetaLine ? (
@@ -416,44 +424,56 @@ export const ThreadRow = memo(function ThreadRow({
                   ) : null}
                 </span>
               </span>
-            </span>
-          ) : (
-          <span className="pointer-events-none relative flex min-w-0 flex-1 items-center gap-1.5">
-            {leadingGlyph}
-            {editing ? (
-              <input
-                ref={inputRef}
-                defaultValue={title}
-                aria-label="Thread name"
-                onClick={(event) => event.stopPropagation()}
-                onBlur={() => void finishRename()}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter") void finishRename();
-                  if (event.key === "Escape") setEditing(false);
-                }}
-                className="pointer-events-auto h-6 min-w-0 flex-1 rounded-md border border-input bg-background px-1.5 text-xs text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring"
-              />
-            ) : (
-              <span
-                className={cn(
-                  "min-w-0 flex-1 truncate text-xs text-sidebar-foreground",
-                  thread.isUnread && "font-semibold",
-                )}
-                title={title}
-              >
-                {title}
-              </span>
-            )}
-            {settledBadge}
-            {focusView ? null : focusMarker}
-            {projectMetadata}
-            {subagentBadge}
-            <span className="flex shrink-0 items-center gap-1 text-muted-foreground">
-              {machineMetadata}
-              {thread.indicatorLabel ? (
-                <span className="sr-only">{thread.indicatorLabel}</span>
+              {!editing ? (
+                <span className="flex min-w-0 ps-5 empty:hidden">
+                  <ThreadRowMetadata thread={thread} />
+                </span>
               ) : null}
             </span>
+          ) : (
+          <span className="pointer-events-none relative flex min-w-0 flex-1 flex-col">
+            <span className="flex min-w-0 items-center gap-1.5">
+              {leadingGlyph}
+              {editing ? (
+                <input
+                  ref={inputRef}
+                  defaultValue={title}
+                  aria-label="Thread name"
+                  onClick={(event) => event.stopPropagation()}
+                  onBlur={() => void finishRename()}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") void finishRename();
+                    if (event.key === "Escape") setEditing(false);
+                  }}
+                  className="pointer-events-auto h-6 min-w-0 flex-1 rounded-md border border-input bg-background px-1.5 text-xs text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                />
+              ) : (
+                <span
+                  className={cn(
+                    "min-w-0 flex-1 truncate text-xs text-sidebar-foreground",
+                    thread.isUnread && "font-semibold",
+                  )}
+                  title={title}
+                >
+                  {title}
+                </span>
+              )}
+              {settledBadge}
+              {focusView ? null : focusMarker}
+              {projectMetadata}
+              {subagentBadge}
+              <span className="flex shrink-0 items-center gap-1 text-muted-foreground">
+                {machineMetadata}
+                {thread.indicatorLabel ? (
+                  <span className="sr-only">{thread.indicatorLabel}</span>
+                ) : null}
+              </span>
+            </span>
+            {!editing ? (
+              <span className={cn("flex min-w-0 empty:hidden", leadingGlyph && "ps-5")}>
+                <ThreadRowMetadata thread={thread} />
+              </span>
+            ) : null}
           </span>
           )}
 

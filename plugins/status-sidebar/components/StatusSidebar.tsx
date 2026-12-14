@@ -61,7 +61,6 @@ import {
   attentionWakeIds,
   bucketForThread,
   dropPlacementForEvent,
-  matchesSearch,
   mostNeedyStatus,
   moveThreadIds,
   statusForThread,
@@ -442,7 +441,6 @@ function ThreadStatusSummary({
 export function StatusSidebar({
   activeThreadId,
   onNavigate,
-  searchQuery,
 }: PluginThreadListProps) {
   const { status, threads: sidebarThreads, projects, experimental_archived: archive } = useSidebarThreads({ experimental_lifecycles: ["active", "archived"] });
   const { data: integrationPreferences } = useIntegrations();
@@ -733,7 +731,7 @@ export function StatusSidebar({
           ] as const;
         }),
       ),
-    [activeThreadId, draftThreadIds, snoozedUntilById, searchQuery, threads, view.recentHours, view.group, now],
+    [activeThreadId, draftThreadIds, snoozedUntilById, threads, view.recentHours, view.group, now],
   );
   const effectiveStatusByThreadId = useMemo(() => {
     const gather = (
@@ -760,21 +758,6 @@ export function StatusSidebar({
     return result;
   }, [childrenByParent, statusByThreadId, threads, view.group]);
 
-  const threadMatches = (
-    thread: PluginSidebarThread,
-    projectName: string,
-  ) => {
-    if (!searchQuery.trim()) return true;
-    if (matchesSearch(thread, searchQuery, projectName)) return true;
-    const pending = [...(childrenByParent.get(thread.id) ?? [])];
-    while (pending.length > 0) {
-      const child = pending.shift()!;
-      if (matchesSearch(child, searchQuery, projectName)) return true;
-      pending.push(...(childrenByParent.get(child.id) ?? []));
-    }
-    return false;
-  };
-  const searching = Boolean(searchQuery.trim());
   // One manual order covers every thread, so a drag keeps its place when the
   // grouping changes. Orders saved per workspace by older versions seed it.
   const manualIndex = useMemo(() => {
@@ -896,19 +879,14 @@ export function StatusSidebar({
 
   const tree = buildSidebarTree({
     threads: topThreads.filter((thread) =>
-      !thread.isArchived && (searching || !snoozedUntilById.has(thread.id)) && threadMatches(
-        thread,
-        standaloneThreadIds.has(thread.id)
-          ? ""
-          : (projectNameById.get(thread.projectId) ?? ""),
-      ),
+      !thread.isArchived && !snoozedUntilById.has(thread.id),
     ),
     options: view,
     describe,
     sort: sortForView,
     // Empty workspaces stay visible as drop targets for projects and threads.
     keepEmpty:
-      view.group === "workspace" && !searching
+      view.group === "workspace"
         ? workspaceState.workspaces.map((workspace, index) => ({
             key: workspace.id,
             label: workspace.name,
@@ -928,8 +906,7 @@ export function StatusSidebar({
       (snoozedUntilById.get(left.id) ?? 0) - (snoozedUntilById.get(right.id) ?? 0)),
   });
   const matchingArchivedThreads = topThreads.filter((thread) =>
-    thread.isArchived && (thread.archivedAt ?? 0) >= now - view.archivedDays * 86_400_000 &&
-    threadMatches(thread, standaloneThreadIds.has(thread.id) ? "" : (projectNameById.get(thread.projectId) ?? ""))
+    thread.isArchived && (thread.archivedAt ?? 0) >= now - view.archivedDays * 86_400_000,
   ).sort((left, right) => (right.archivedAt ?? 0) - (left.archivedAt ?? 0));
   const archivedThreads = matchingArchivedThreads.slice(0, 50);
   const archivedTree = buildSidebarTree({
@@ -939,7 +916,7 @@ export function StatusSidebar({
     keepEmpty: [{ key: "archived", label: "Archived", rank: statusSections.length - 1 }],
   });
   const isCollapsed = (key: string) =>
-    !searching && (collapseState.collapsed[key] ?? defaultCollapsed(key));
+    collapseState.collapsed[key] ?? defaultCollapsed(key);
   const visibleThreads: PluginSidebarThread[] = [];
   const collectVisible = (nodes: readonly SidebarTreeNode[]) => {
     for (const node of nodes) {
@@ -971,6 +948,7 @@ export function StatusSidebar({
     void rpc.call("inspectSettledSafety", {
       threads: settledNode.threads.map((t) => ({
         threadId: t.id,
+        environmentId: t.environment?.id ?? null,
         environmentPath: t.environment?.path ?? null,
         isWorktree: Boolean(t.environment?.isWorktree),
       })),
@@ -1009,7 +987,7 @@ export function StatusSidebar({
     onAutoCollapseThreadChildren: (threadId: string) =>
       collapseState.setKey(threadChildrenCollapseKey(threadId), true),
   };
-  const reorderEnabled = view.sort === "manual" && !searching;
+  const reorderEnabled = view.sort === "manual";
   const persistManualOrder = (groupIds: readonly string[]) => {
     const allIds = sortThreadsBy(
       "manual",
@@ -1025,7 +1003,7 @@ export function StatusSidebar({
 
   const workspaceOrder = workspaceState.workspaces.map((workspace) => workspace.id);
   const headerDrag: HeaderDragApi = {
-    enabled: !searching && integrationPreferences?.values.projectsIntegration === true,
+    enabled: integrationPreferences?.values.projectsIntegration === true,
     dragged: draggedHeader,
     start: setDraggedHeader,
     end: () => setDraggedHeader(null),
@@ -1170,7 +1148,7 @@ export function StatusSidebar({
               settledSafetyByThreadId={isSettled ? settledSafetyByThreadId : undefined}
               showProjectName={showProjectName}
               reorderEnabled={reorderEnabled}
-              workspaceMoveEnabled={!searching && integrationPreferences?.values.projectsIntegration === true}
+              workspaceMoveEnabled={integrationPreferences?.values.projectsIntegration === true}
               onReorder={persistManualOrder}
             />
           </>
@@ -1192,7 +1170,7 @@ export function StatusSidebar({
         {archive?.status === "error" ? <p role="status" className="px-3 py-2 text-xs text-muted-foreground">Could not load archived threads.</p> : null}
         {countTreeThreads(tree) === 0 && snoozedThreads.length === 0 && archivedThreads.length === 0 ? (
           <p role="status" className="px-3 py-8 text-center text-xs text-muted-foreground">
-            {searching ? "No threads found" : "No threads yet"}
+            No threads yet
           </p>
         ) : null}
       </div>

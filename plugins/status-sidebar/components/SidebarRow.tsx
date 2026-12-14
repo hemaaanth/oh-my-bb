@@ -35,7 +35,7 @@ export function SidebarRow({
   return (
     <div
       className={cn(
-        "@container/thread-row group/row relative flex h-8 items-center gap-1.5 rounded-md pe-1.5",
+        "@container/thread-row group/row relative flex min-h-8 items-center gap-1.5 rounded-md py-1 pe-1.5",
         prominent && "h-auto min-h-10 py-1.5",
         nested
           ? "cursor-pointer ps-7 active:cursor-pointer"

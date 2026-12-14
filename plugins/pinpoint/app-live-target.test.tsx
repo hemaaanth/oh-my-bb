@@ -29,17 +29,16 @@ describe("Pinpoint live target heartbeat", () => {
     // Resolve the lazily imported panel module before faking timers.
     await import("./panel");
     vi.useFakeTimers();
-    const panel = app.threadPanelActions.find(
-      (action) => action.id === "browser",
+    const panel = app.tabs.find(
+      (tab) => tab.id === "browser" && tab.context.kind === "thread" && tab.availability === "action",
     )!;
     const slot = renderSlot(
       panel,
       {
         threadId: "thread-1",
-        projectId: "project-1",
+        environment: null,
         params: { url: "https://app.example.test/" },
-        isCompactViewport: false,
-      } as never,
+      },
       {
         rpc: {
           config: () => ({
@@ -78,5 +77,52 @@ describe("Pinpoint live target heartbeat", () => {
     ).toHaveLength(1);
     await advance(60_000);
     expect(renewals()).toBe(2 + Math.floor(60_000 / LIVE_TARGET_HEARTBEAT_MS));
+  });
+
+  it("pauses the heartbeat interval while the panel tab is hidden", async () => {
+    const app = await loadPluginApp(() => import("./app"));
+    await import("./panel");
+    vi.useFakeTimers();
+    const panel = app.tabs.find(
+      (tab) => tab.id === "browser" && tab.context.kind === "thread" && tab.availability === "action",
+    )!;
+    const slot = renderSlot(
+      panel,
+      {
+        threadId: "thread-1",
+        environment: null,
+        params: { url: "https://app.example.test/" },
+      },
+      {
+        tabVisible: false,
+        rpc: {
+          config: () => ({
+            defaultUrl: "",
+            relayMode: "thread",
+            autoDispatch: false,
+            proxyBase: "/proxy/",
+          }),
+          list: () => ({ rows: [] }),
+          setLiveTarget: () => ({ ok: true }),
+          clearLiveTarget: () => ({ ok: true }),
+        },
+      },
+    );
+    const renewals = () =>
+      slot.inspection.rpcCalls.filter(
+        (call) => call.method === "setLiveTarget",
+      ).length;
+
+    await vi.waitFor(() => expect(renewals()).toBe(1));
+    await advance(LIVE_TARGET_HEARTBEAT_MS * 3);
+    expect(renewals()).toBe(1);
+
+    slot.unmount();
+    await advance(1);
+    expect(
+      slot.inspection.rpcCalls.filter(
+        (call) => call.method === "clearLiveTarget",
+      ),
+    ).toHaveLength(1);
   });
 });

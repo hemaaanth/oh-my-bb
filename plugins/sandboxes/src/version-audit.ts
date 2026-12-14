@@ -1,4 +1,5 @@
 import type { SandboxProvider } from "./backend.js";
+import { isSandboxImageProvider } from "./config.js";
 import { formatSizeTier, type SandboxSizeTier } from "./size-tiers.js";
 import type {
   SandboxImageRecord,
@@ -133,14 +134,16 @@ export function auditVersions(input: {
 }): VersionAudit {
   const { serverVersion } = input;
   const findings: VersionAuditFinding[] = [];
-  const images = input.defaultImages.map((image): VersionAuditImage => ({
-    provider: image.provider,
-    imageId: image.id,
-    name: image.name,
-    bbAppVersion: image.bbAppVersion,
-    state: versionState(image.bbAppVersion, serverVersion),
-    sizeTier: image.sizeTier,
-  }));
+  const images = input.defaultImages
+    .filter((image) => isSandboxImageProvider(image.provider))
+    .map((image): VersionAuditImage => ({
+      provider: image.provider,
+      imageId: image.id,
+      name: image.name,
+      bbAppVersion: image.bbAppVersion,
+      state: versionState(image.bbAppVersion, serverVersion),
+      sizeTier: image.sizeTier,
+    }));
   for (const image of images) {
     const sized = image.sizeTier === null ? "" : ` (size ${image.sizeTier})`;
     if (image.state === "behind") {
@@ -161,7 +164,9 @@ export function auditVersions(input: {
       });
     }
   }
-  const sizeTiers = (input.sizeTiers ?? []).map((entry): VersionAuditSizeTier => ({
+  const sizeTiers = (input.sizeTiers ?? [])
+    .filter((entry) => isSandboxImageProvider(entry.provider))
+    .map((entry): VersionAuditSizeTier => ({
     provider: entry.provider,
     tier: entry.tier,
     required: entry.required,
