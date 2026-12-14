@@ -61,6 +61,14 @@ async function stageCommit(host: FakePluginHost, identity: TransferIdentity) {
   await host.harness.behavior.callRpc("assignmentHandoffV1", { ...identity, phase: "stage" });
   await host.harness.behavior.callRpc("assignmentHandoffV1", { ...identity, phase: "commit" });
 }
+function restoreSnapshot(db: Database.Database): Database.Database {
+  db.pragma("wal_checkpoint(TRUNCATE)");
+  const snapshot = Buffer.from(db.serialize());
+  // SDK 0.6.255 opens test DBs in WAL mode; reset header format versions (bytes 18–19) so in-memory deserialize succeeds.
+  if (snapshot.length >= 20) { snapshot[18] = 1; snapshot[19] = 1; }
+  return new Database(snapshot);
+}
+
 describe("assignment authority", () => {
   it("aborts an exact frozen identity, restores writes and retains its audit across later generations and restore", async () => {
     const host = await fixture();
@@ -75,7 +83,7 @@ describe("assignment authority", () => {
     const next = await freeze(host);
     expect(next.generation).not.toBe(identity.generation);
     expect(await host.harness.behavior.callRpc("assignmentHandoffV1", { ...identity, phase: "abort" })).toMatchObject({ state: "frozen/exported", transfer: next });
-    const restored = new Database(host.bb.storage.database().serialize());
+    const restored = restoreSnapshot(host.bb.storage.database());
     const restoredAuthority = new AssignmentStore(restored);
     expect(restoredAuthority.abort(identity).status).toMatchObject({ state: "frozen/exported", transfer: next });
     expect(() => restoredAuthority.requireWritable("bundles")).toThrow("assignment-frozen");
@@ -278,7 +286,7 @@ describe("assignment authority", () => {
     if (state === "destination-owned" || state === "reverse-frozen") await host.harness.behavior.callRpc("assignmentHandoffV1", { ...identity, phase: "commit" });
     if (state === "reverse-frozen") await host.harness.behavior.callRpc("assignmentHandoffV1", { ...identity, phase: "reverse-freeze" });
     const db = host.bb.storage.database();
-    const restored = new Database(db.serialize());
+    const restored = restoreSnapshot(db);
     expect(restored.pragma("integrity_check", { simple: true })).toBe("ok");
     const restoredAuthority = new AssignmentStore(restored);
     expect(restoredAuthority.status("bundles")).toEqual(new AssignmentStore(db).status("bundles"));

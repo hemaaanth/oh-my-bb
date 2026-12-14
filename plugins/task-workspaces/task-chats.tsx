@@ -22,7 +22,7 @@ type ChatTask = Pick<Task, "id" | "identifier" | "title" | "threadIds" | "refs" 
 const maxColumns = 3;
 
 const busyStatuses = new Set(["starting", "active", "stopping"]);
-const workingIndicators = new Set(["runtime", "workflow", "background-agent", "background-command", "working-draft", "plan-mode", "goal"]);
+const workingIndicators = new Set(["runtime", "workflow", "background-agent", "background-command", "working-draft", "plan-mode"]);
 // The sidebar's chat states and colors.
 const chatStates: Record<ChatState, { label: string; color: string | null }> = {
   input: { label: "Needs input", color: "var(--warning-text)" },
@@ -36,9 +36,9 @@ const chatStates: Record<ChatState, { label: string; color: string | null }> = {
 function chatState(thread: SidebarThread | undefined, draft: boolean): ChatState {
   if (!thread) return "idle";
   if (thread.hasPendingInteraction || thread.indicator === "waiting-for-input" || thread.indicator === "unread-error") return "input";
-  const { workflows, backgroundAgents, backgroundCommands, planMode, goals } = thread.activity;
+  const { workflows, backgroundAgents, backgroundCommands, planMode } = thread.activity;
   if (busyStatuses.has(thread.status) || workingIndicators.has(thread.indicator)
-    || workflows + backgroundAgents + backgroundCommands + planMode + goals > 0) return "working";
+    || workflows + backgroundAgents + backgroundCommands + planMode > 0) return "working";
   if (draft) return "draft";
   return thread.isUnread ? "unread" : "idle";
 }
@@ -89,12 +89,7 @@ export function ChatHeaderMenu({ threadId, thread, onOpen, onUnattach, children 
     action: { label: "Detach from task", icon: "Unlink", run: onUnattach },
   });
   return <ThreadActionsContextMenu
-    thread={{
-      ...thread,
-      environment: thread.environment?.id
-        ? { id: thread.environment.id, path: thread.environment.path }
-        : null,
-    }}
+    thread={thread}
     inline={inline}
   >{children}</ThreadActionsContextMenu>;
 }

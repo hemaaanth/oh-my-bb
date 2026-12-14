@@ -12,7 +12,7 @@ import {
 } from "@get-bb/plugin-sdk/app";
 import { toast } from "sonner";
 import type { rpcContract } from "./server";
-import { ThreadTaskChip } from "./thread-task";
+import { threadTaskHeaderActions } from "./thread-task";
 import { ChatMenu, chatTint, useChatPopup, type ChatPopupController, type SidebarThread } from "./task-chats.js";
 import { COARSE_POINTER_TEXT_BASE_CLASS } from "@/components/ui/coarse-pointer-sizing";
 import { Button } from "@/components/ui/button";
@@ -2251,13 +2251,6 @@ function NowHomeCard({ projectId }: { projectId: string | null }) {
   </section>;
 }
 
-function OpenTaskCount() {
-  const { tasks } = useTasks();
-  const count = tasks.filter((task) => isOpenPersonalTask(task) && taskPriority(task) === "urgent").length;
-  if (!count) return null;
-  return <span data-task-sidebar-count="" aria-label={`${count} tasks in Now`} className="text-xs tabular-nums text-muted-foreground">{count}</span>;
-}
-
 function useNeedsAttentionBadge() {
   const { tasks } = useTasks();
   const attention = tasks.filter((task) => !isDraft(task) && isOpenPersonalTask(task) && needsAttention(task));
@@ -2271,7 +2264,7 @@ function useNeedsAttentionBadge() {
 }
 
 export default definePluginApp((app) => {
-  for (const action of taskCommandPaletteActions()) app.slots.commandPaletteAction(action);
+  for (const action of taskCommandPaletteActions()) app.commands.register(action);
   app.slots.homepageSection({ id: "now", title: "Now", component: NowHomeCard });
   app.slots.navPanel({
     id: "tasks",
@@ -2279,12 +2272,11 @@ export default definePluginApp((app) => {
     icon: tasksIcon,
     path: "tasks",
     component: () => <div data-bb-demo-ready className="contents"><TasksScreen /></div>,
-    experimental_sidebarAccessory: OpenTaskCount,
-    ...(typeof process !== "undefined" && process.env?.VITEST ? {} : { experimental_useBadge: useNeedsAttentionBadge } as Record<string, unknown>),
+    experimental_useBadge: useNeedsAttentionBadge,
   });
   app.slots.settingsSection({ id: "preferences", component: SettingsPanel });
   app.slots.settingsSection({ id: "more", component: MoreSettings });
-  app.slots.experimental_threadHeaderAction({ id: "task", title: "Attached task", component: ThreadTaskChip });
+  for (const action of threadTaskHeaderActions()) app.slots.experimental_threadAction(action);
   app.slots.pendingInteraction({ id: "finish-task", component: FinishTaskInteraction });
   app.slots.experimental_appOverlay({ id: "archived-task", component: ArchivedTaskPrompt });
 });

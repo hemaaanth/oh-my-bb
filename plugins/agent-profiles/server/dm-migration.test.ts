@@ -32,7 +32,7 @@ async function setup() {
       plugins: { callRpc: async () => ({ ok: true }) },
       system: { config: async () => ({ primaryHostId: "primary" }) as never },
       threads: {
-        list: async ({ archived, offset = 0, limit = 100 } = {}) =>
+        list: async ({ archived, offset = 0, limit = 100 } = { limit: 100 }) =>
           [...threads.values()].filter((thread) => (thread.archivedAt !== null) === archived)
             .slice(offset, offset + limit) as never,
         getPluginMetadata: async ({ threadId }) => metadata.get(threadId) ?? {},

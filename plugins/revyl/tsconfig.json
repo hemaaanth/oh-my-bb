@@ -23,6 +23,8 @@
   "include": [
     "server.ts",
     "contract.ts",
+    "polling.ts",
+    "device-panel.tsx",
     "app.tsx",
     "test"
   ]

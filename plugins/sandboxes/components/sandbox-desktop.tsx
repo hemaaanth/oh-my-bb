@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { experimental_Icon as Icon, useRealtime, useRpc, type PluginMessageDirectiveProps } from "@get-bb/plugin-sdk/app";
+import { experimental_Icon as Icon, experimental_showErrorToast, useRealtime, useRpc, type PluginMessageDirectiveProps } from "@get-bb/plugin-sdk/app";
 import type { sandboxDesktopRpcContract, SandboxDesktopView } from "../src/desktop-contract.js";
 
 function browserUrl(url: string): string | null {
@@ -39,6 +39,7 @@ export function SandboxDesktopDirective({ message }: PluginMessageDirectiveProps
       }
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Couldn’t update the desktop.");
+      experimental_showErrorToast({ error: cause, fallbackMessage: "Could not update the desktop" });
     } finally {
       setBusy(false);
     }

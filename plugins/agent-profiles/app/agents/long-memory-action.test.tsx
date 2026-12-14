@@ -1,7 +1,14 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it } from "vitest";
 import { cleanup, fireEvent, waitFor } from "@testing-library/react";
-import { useBbNavigate, useSdk, type PluginThreadActionTarget } from "@get-bb/plugin-sdk/app";
+import {
+  experimental_useActiveComposer,
+  experimental_useAppPanel,
+  experimental_useThreadRequests,
+  useBbNavigate,
+  useSdk,
+  type PluginThreadActionTarget,
+} from "@get-bb/plugin-sdk/app";
 import { makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { rpcContract } from "../../server/contract";
@@ -9,16 +16,22 @@ import { longMemoryAction } from "./long-memory-action";
 
 const threadIds = ["plain", "agent", "codex"];
 const target: PluginThreadActionTarget = {
-  id: "plain", projectId: "p1", parentThreadId: null, archivedAt: null,
-  pinnedAt: null, sectionId: null, isUnread: false, status: "idle", environment: null,
+  id: "plain", projectId: "p1", parentThreadId: null, parentNotifications: "auto", archivedAt: null,
+  pinnedAt: null, sectionId: null, isUnread: false, isHidden: false, status: "idle", environment: null,
 };
 
 function Actions() {
-  const data = longMemoryAction.useData!({ threadIds });
+  const data = longMemoryAction.useData!({
+    threadIds,
+    experimental_threads: threadIds.map((id) => ({ ...target, id })),
+  });
   const sdk = useSdk();
   const navigate = useBbNavigate();
+  const panel = experimental_useAppPanel();
+  const composer = experimental_useActiveComposer();
+  const threadRequests = experimental_useThreadRequests();
   return <>{threadIds.map((id) => {
-    const action = longMemoryAction.item({ thread: { ...target, id }, data, sdk, navigate });
+    const action = longMemoryAction.item({ thread: { ...target, id }, data, sdk, navigate, panel, composer, threadRequests });
     return action ? <button key={id} data-testid={id} disabled={action.disabled}
       onClick={() => void action.run({ requestRename: () => {} })}>{action.label}</button> : null;
   })}</>;

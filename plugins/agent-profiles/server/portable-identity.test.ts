@@ -86,7 +86,7 @@ describe("portable profile identity", () => {
     const f = await fixture();
     const profile = await f.harness.behavior.callRpc("saveProfile", { ...input, isDefault: true }) as Profile;
     const mention = f.harness.inspection.registrations.mentionProviders.find(({ id }) => id === "agent-profile")!;
-    expect(await mention.search({ trigger: "@", query: "portable", projectId: "project-a", threadId: "parent" })).toContainEqual(expect.objectContaining({ id: profile.id }));
+    expect(await mention.search({ trigger: "@", query: "portable", projectId: "project-a", threadId: "parent", experimental_signal: new AbortController().signal })).toContainEqual(expect.objectContaining({ id: profile.id }));
     const configuration = await f.harness.behavior.resolveAgentConfiguration(makePluginAgentConfigurationContext({ host: { id: "sandbox-a", name: "Synthetic sandbox" } }));
     expect(configuration.instructions).toContain(profile.instructions);
     expect(f.sourceCalls).toEqual([]);

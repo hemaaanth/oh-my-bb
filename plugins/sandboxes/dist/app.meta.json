@@ -1,7 +1,7 @@
 {
   "sdkMajor": 0,
   "sdkVersion": "0.6.255",
-  "artifactFormatVersion": 1,
+  "artifactFormatVersion": 2,
   "pluginId": "sandboxes",
   "pluginVersion": "0.3.2",
   "builtWith": {
@@ -13,10 +13,24 @@
     "clsx",
     "jsxRuntime",
     "pluginSdkApp",
-    "radixDialog",
     "radixSelect",
     "react",
-    "reactDom",
     "tailwindMerge"
+  ],
+  "chunks": [
+    "chunks/chunk-C44EEO6F.js",
+    "chunks/chunk-IX3X7NQI.js",
+    "chunks/chunk-SDAUMVQG.js",
+    "chunks/chunk-SL6UNAZX.js",
+    "chunks/chunk-XSJBRBOC.js"
+  ],
+  "entryChunks": [
+    "chunks/chunk-IX3X7NQI.js",
+    "chunks/chunk-SL6UNAZX.js",
+    "chunks/chunk-XSJBRBOC.js"
+  ],
+  "chunkRuntimeSlots": [
+    "radixDialog",
+    "reactDom"
   ]
 }

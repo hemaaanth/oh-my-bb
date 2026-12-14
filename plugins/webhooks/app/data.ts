@@ -1,12 +1,16 @@
 // Panel data hooks. The server publishes `webhooks-changed` after every write
-// and every delivery, so views refetch instead of polling.
-import { useCallback, useEffect, useState } from "react";
-import { useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
-import type { DeliveryView, EndpointView, IntegrationView, RpcContract } from "../contract.js";
+// and every delivery, so views refresh instead of polling.
+import { useCallback } from "react";
+import {
+  experimental_useRpcQuery,
+  experimental_useRpcRefresh,
+  useRealtime,
+  useRpc,
+} from "@get-bb/plugin-sdk/app";
+import { CHANGED_CHANNEL, rpcContract, type EndpointView, type RpcContract } from "../contract.js";
 import { messageOf } from "./ui.js";
 
-/** Must match CHANGED_CHANNEL in contract.ts. The app does not bundle the contract module. */
-export const CHANGED_CHANNEL = "webhooks-changed";
+export { CHANGED_CHANNEL };
 export const PANEL_PATH = "webhooks";
 
 export type Overview = { endpoints: EndpointView[]; deliverPath: string; publicBaseUrl: string | null };
@@ -19,44 +23,40 @@ export type Targets = {
   receivers: { pluginId: string; name: string; description: string | null }[];
 };
 
-function useLoaded<T>(load: () => Promise<T>) {
-  const [data, setData] = useState<T | null>(null);
-  const [error, setError] = useState<string | null>(null);
+type QueryMethod = "webhooks_overview" | "webhooks_get" | "webhooks_integrations" | "webhooks_targets";
+
+function useWebhooksQuery<Method extends QueryMethod>(
+  method: Method,
+  input: Parameters<typeof experimental_useRpcQuery<RpcContract, Method>>[0]["input"],
+) {
+  const query = experimental_useRpcQuery({ contract: rpcContract, method, input });
+  const { refresh } = experimental_useRpcRefresh();
+  useRealtime(CHANGED_CHANNEL, refresh);
   const refetch = useCallback(() => {
-    load().then(
-      (value) => {
-        setData(value);
-        setError(null);
-      },
-      (cause) => setError(messageOf(cause)),
-    );
-  }, [load]);
-  useEffect(refetch, [refetch]);
-  useRealtime(CHANGED_CHANNEL, refetch);
-  return { data, error, refetch };
+    void query.refetch();
+  }, [query.refetch]);
+  return {
+    data: query.data ?? null,
+    error: query.error ? messageOf(query.error) : null,
+    refetch,
+  };
 }
 
 export function useOverview() {
-  const rpc = useWebhooksRpc();
-  return useLoaded<Overview>(useCallback(() => rpc.call("webhooks_overview", null), [rpc]));
+  return useWebhooksQuery("webhooks_overview", null);
 }
 
 export function useEndpoint(endpointId: string) {
-  const rpc = useWebhooksRpc();
-  return useLoaded<{ endpoint: EndpointView; deliveries: DeliveryView[] }>(
-    useCallback(() => rpc.call("webhooks_get", { endpointId }), [rpc, endpointId]),
-  );
+  return useWebhooksQuery("webhooks_get", { endpointId });
 }
 
 export function useIntegrations() {
-  const rpc = useWebhooksRpc();
-  return useLoaded<IntegrationView[]>(useCallback(() => rpc.call("webhooks_integrations", null), [rpc]));
+  return useWebhooksQuery("webhooks_integrations", null);
 }
 
 export function useTargets(projectId: string) {
-  const rpc = useWebhooksRpc();
   const id = projectId.trim();
-  return useLoaded<Targets>(useCallback(() => rpc.call("webhooks_targets", id ? { projectId: id } : {}), [rpc, id])).data;
+  return useWebhooksQuery("webhooks_targets", id ? { projectId: id } : {}).data;
 }
 
 export const deliveryUrl = (publicBaseUrl: string | null, endpoint: EndpointView) =>

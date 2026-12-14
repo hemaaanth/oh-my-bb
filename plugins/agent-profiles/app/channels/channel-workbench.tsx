@@ -22,8 +22,8 @@ type Usage = PluginRpcResult<(typeof rpcContract)["usage"]>;
 
 function ActivityPanel({ id }: { id: string }) {
   const rpc = useRpc<typeof rpcContract>();
-  const { data, error, load } = useChannel(id);
-  const { agents, error: rosterError } = useRoster(true);
+  const { data, error, load } = useChannel(id, "tab");
+  const { agents, error: rosterError } = useRoster("tab");
   const [pendingJobId, setPendingJobId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 

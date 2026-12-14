@@ -1,14 +1,31 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import * as Select from "@radix-ui/react-select";
-import { experimental_Icon as Icon, definePluginApp, useBbNavigate, useRealtime, useRealtimeConnectionState, useRpc } from "@get-bb/plugin-sdk/app";
+import {
+  experimental_Icon as Icon,
+  experimental_lazy,
+  experimental_useTabVisible,
+  definePluginApp,
+  useBbNavigate,
+  useRealtime,
+  useRealtimeConnectionState,
+  useRpc,
+} from "@get-bb/plugin-sdk/app";
 import type { rpcContract } from "./server";
 import type { TraceResult, TraceSpan } from "./spans";
 import { clampWindow, fitWindow, panWindow, projectSpan, zoomWindow, type TimeWindow } from "./investigate";
-import { CallGroups, TurnComparison } from "./turn-analysis";
-import { ContextInspector } from "./context-view";
-import { ExplorerView, MetricsView } from "./fleet-view";
 import { TracesSidebar } from "./sidebar";
 import "./app.css";
+
+const CallGroups = experimental_lazy(() => import("./turn-analysis").then((m) => ({ default: m.CallGroups })));
+const TurnComparison = experimental_lazy(() => import("./turn-analysis").then((m) => ({ default: m.TurnComparison })));
+const ContextInspector = experimental_lazy(() => import("./context-view").then((m) => ({ default: m.ContextInspector })));
+const ContextTab = experimental_lazy(() =>
+  import("./context-view").then((m) => ({
+    default: ({ threadId }: { threadId: string }) => <m.ContextInspector key={threadId} threadId={threadId} compact />,
+  })),
+);
+const ExplorerView = experimental_lazy(() => import("./fleet-view").then((m) => ({ default: m.ExplorerView })));
+const MetricsView = experimental_lazy(() => import("./fleet-view").then((m) => ({ default: m.MetricsView })));
 
 function duration(ms: number | null) {
   if (ms === null) return "open";
@@ -184,11 +201,14 @@ function Waterfall({ threadId, compact = false, initialTurnId = null, onTurnChan
   useEffect(() => { if (listRef.current) listRef.current.scrollTop = 0; setScrollTop(0); setZoom(null); }, [display?.id]);
   const origin = display?.start ?? 0;
   const running = display?.end === null && display?.kind === "turn";
+  const tabVisible = experimental_useTabVisible();
+  const liveTickActive = running && (!compact || tabVisible);
   useEffect(() => {
-    if (!running) return;
+    if (!liveTickActive) return;
+    setNow(Date.now());
     const timer = window.setInterval(() => setNow(Date.now()), 1_000);
     return () => window.clearInterval(timer);
-  }, [running]);
+  }, [liveTickActive]);
   const observedEnd = Math.max(origin, root?.end ?? origin, running ? now : 0);
   const fullDuration = Math.max(20, (display?.end ?? observedEnd) - origin);
   const view = clampWindow(zoom ?? { from: 0, to: fullDuration }, fullDuration);
@@ -254,9 +274,11 @@ function Waterfall({ threadId, compact = false, initialTurnId = null, onTurnChan
           <output>{zoomed ? `${duration(view.from)}–${duration(view.to)} of ${duration(fullDuration)}` : `Full ${duration(fullDuration)}`}</output>
         </div>}
       </div>
-      {analysis === "calls" && display?.kind === "turn" && <CallGroups key={display.id} turn={display} onOpen={openRun} />}
-      {analysis === "compare" && display?.kind === "turn" && turnIndex > 0 &&
-        <TurnComparison previous={turns[turnIndex - 1]!} current={display} previousNumber={turnIndex} currentNumber={turnIndex + 1} />}
+      <Suspense fallback={null}>
+        {analysis === "calls" && display?.kind === "turn" && <CallGroups key={display.id} turn={display} onOpen={openRun} />}
+        {analysis === "compare" && display?.kind === "turn" && turnIndex > 0 &&
+          <TurnComparison previous={turns[turnIndex - 1]!} current={display} previousNumber={turnIndex} currentNumber={turnIndex + 1} />}
+      </Suspense>
       <div className="traces-axis"><span>Span · {trace!.eventCount.toLocaleString()} events</span><span className="traces-ticks"><span>{clock(origin + view.from)}</span><span>+{duration(view.from + (view.to - view.from) / 2)}</span><span>+{duration(view.to)}</span></span><span>Dur.</span></div>
       {fullDuration >= 5_000 && summaryRows.length > 8 && <div className="traces-minimap" aria-label="Timeline overview">
         {markers.map((span) => <span key={span.id} aria-hidden="true" style={{ left: `${100 * (span.start - origin) / fullDuration}%`, width: `${Math.max(0.3, 100 * span.durationMs! / fullDuration)}%` }} />)}
@@ -319,7 +341,7 @@ function NavPanel({ subPath }: { subPath: string }) {
   const open = (path: string) => navigate.toPluginPanel("waterfall", { subPath: path });
   const openThreadView = (target: "waterfall" | "context", id: string) => open(target === "context" ? id ? `context/${id}` : "context" : id || "waterfall");
   const openFleetView = (target: "explorer" | "metrics", query = "", since = "24h") => open(`${target}/${encodeFleetFilter(query)}/${since}`);
-  return <div data-bb-demo-ready className="traces-page"><div className="traces-container">
+  return <div data-bb-demo-ready className="traces-page"><div className="traces-container"><Suspense fallback={null}>
     {view === "explorer" ? <ExplorerView key={subPath} initialQuery={fleetQuery} initialSince={fleetSince} onDrilldown={openThreadView}
         onFilter={(query, since) => openFleetView("explorer", query, since)} />
       : view === "metrics" ? <MetricsView key={subPath} initialQuery={fleetQuery} initialSince={fleetSince} onExplorer={(query, since) => openFleetView("explorer", query, since)}
@@ -328,7 +350,7 @@ function NavPanel({ subPath }: { subPath: string }) {
         : <Waterfall key={threadId} threadId={threadId} initialTurnId={focusedTurn}
           onTurnChange={(id) => open(id === "all" ? `${threadId}/all` : id ? `${threadId}/turn/${encodeURIComponent(id)}` : threadId)} />
         : <div className="traces-thread-empty"><p>Select a thread in the Traces sidebar, or choose “Trace this thread” in a thread menu.</p></div>}
-  </div></div>;
+  </Suspense></div></div>;
 }
 
 export default definePluginApp((app) => {
@@ -336,7 +358,7 @@ export default definePluginApp((app) => {
   app.slots.experimental_tab({ context: { kind: "thread" }, availability: "action", id: "trace", title: "Trace this thread",
     icon: "traces/traces", layout: "flush", component: ({ threadId }) => <Waterfall threadId={threadId} compact /> });
   app.slots.experimental_tab({ context: { kind: "thread" }, availability: "action", id: "context", title: "Context Inspector",
-    icon: "traces/traces", layout: "flush", component: ({ threadId }) => <ContextInspector key={threadId} threadId={threadId} compact /> });
+    icon: "traces/traces", layout: "flush", component: ContextTab });
   app.slots.experimental_threadAction({ id: "trace-thread", title: "Trace this thread", icon: "traces/traces", group: "machine",
     item: ({ thread, navigate }) => ({ label: "Trace this thread", icon: "traces/traces",
       run: () => navigate.toPluginPanel("waterfall", { subPath: encodeURIComponent(thread.id) }) }) });

@@ -26,6 +26,7 @@ import {
 import { CSS } from "@dnd-kit/utilities";
 import {
   definePluginApp,
+  experimental_copyToClipboard,
   useBbNavigate,
   useComposer,
   useRealtime,
@@ -3059,7 +3060,7 @@ function LoginDrawer({
             />
             <Button
               variant="outline"
-              onClick={() => void navigator.clipboard.writeText(url)}
+              onClick={() => void experimental_copyToClipboard({ text: url })}
             >
               Copy
             </Button>

@@ -17,7 +17,7 @@ describe("SDK trace RPC and CLI", () => {
     const { bb, harness } = createFakePluginHost({ pluginId: "traces", sdk: {
       threads: {
         get: async () => thread,
-        events: { list: async ({ afterSeq }: { afterSeq?: string }) => {
+        events: { list: async ({ afterSeq }: { afterSeq?: string | number }) => {
           reads++;
           return events.filter((event) => event.seq > Number(afterSeq ?? 0)).slice(0, 100);
         } },
@@ -87,7 +87,7 @@ describe("SDK trace RPC and CLI", () => {
     let notify: ((event: { id?: string; changes: readonly string[] }) => void) | null = null;
     const { bb, harness } = createFakePluginHost({ pluginId: "traces", sdk: { threads: {
       get: async () => thread,
-      events: { list: async ({ afterSeq }: { afterSeq?: string }) => {
+      events: { list: async ({ afterSeq }: { afterSeq?: string | number }) => {
         reads.push(Number(afterSeq ?? 0));
         return events.filter((event) => event.seq > Number(afterSeq ?? 0));
       } },
@@ -166,7 +166,7 @@ describe("SDK trace RPC and CLI", () => {
     const { bb, harness } = createFakePluginHost({ pluginId: "traces", sdk: { threads: {
       get: async ({ threadId }: { threadId: string }) => threads.get(threadId)!,
       list: async ({ parentThreadId }: { parentThreadId?: string } = {}) => parentThreadId === rootId ? [child] : [],
-      events: { list: async ({ threadId, afterSeq }: { threadId: string; afterSeq?: string }) =>
+      events: { list: async ({ threadId, afterSeq }: { threadId: string; afterSeq?: string | number }) =>
         (eventSets.get(threadId) ?? []).filter((event) => event.seq > Number(afterSeq ?? 0)) },
     } } });
     harness.sdk.stub("subscribe", () => () => {});

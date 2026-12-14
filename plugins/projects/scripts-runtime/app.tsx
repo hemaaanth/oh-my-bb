@@ -46,19 +46,26 @@ type ScriptsData = {
   execute(threadId: string, value: string, navigate: BbNavigate): Promise<void>;
 };
 
-function useScripts({ threadIds }: PluginThreadActionDataInput): ScriptsData {
+function useScripts({ threadIds, experimental_threads }: PluginThreadActionDataInput): ScriptsData {
   const rpc = useRpc<typeof rpcContract>();
   const [snapshots, setSnapshots] = useState<Record<string, InspectResult>>({});
   const [busy, setBusy] = useState<ReadonlySet<string>>(new Set());
+  const [pageVisible, setPageVisible] = useState(
+    () => typeof document === "undefined" || document.visibilityState !== "hidden",
+  );
+  const hostlessIds = new Set(
+    (experimental_threads ?? []).filter(thread => thread.environment == null).map(thread => thread.id),
+  );
+  const activeThreadIds = threadIds.filter(id => !hostlessIds.has(id));
   const pending = useRef(new Set<string>());
-  const visible = useRef(threadIds);
+  const visible = useRef(activeThreadIds);
   const current = useRef(snapshots);
   const mounted = useRef(true);
   const sequence = useRef(0);
-  visible.current = threadIds;
+  visible.current = activeThreadIds;
   current.current = snapshots;
   const requests = useRef(new Map<string, number>());
-  const threadIdsKey = JSON.stringify(threadIds);
+  const threadIdsKey = JSON.stringify(activeThreadIds);
 
   const refresh = useCallback(async (ids: readonly string[]) => {
     const request = ++sequence.current;
@@ -87,7 +94,14 @@ function useScripts({ threadIds }: PluginThreadActionDataInput): ScriptsData {
   }, []);
 
   useEffect(() => {
-    if (!visible.current.length) return;
+    if (typeof document === "undefined") return;
+    const onVisibilityChange = () => setPageVisible(document.visibilityState !== "hidden");
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
+  }, []);
+
+  useEffect(() => {
+    if (!visible.current.length || !pageVisible) return;
     let disposed = false;
     let timer: number | undefined;
     const poll = async () => {
@@ -104,7 +118,7 @@ function useScripts({ threadIds }: PluginThreadActionDataInput): ScriptsData {
       if (!disposed) timer = window.setTimeout(poll, 3_000);
     });
     return () => { disposed = true; window.clearTimeout(timer); };
-  }, [threadIdsKey, refresh]);
+  }, [threadIdsKey, pageVisible, refresh]);
 
   useRealtime("workspace-scripts", useCallback(() => {
     if (visible.current.length) void refresh(visible.current);
@@ -154,6 +168,7 @@ const scriptsAction: PluginThreadActionRegistration<ScriptsData> = {
   group: "machine",
   useData: useScripts,
   item: ({ thread, data, navigate }) => {
+    if (thread.environment == null) return null;
     const snapshot = data.snapshots[thread.id];
     const choices: PluginThreadActionChoice[] = [];
     let hint = "Add commands to bb.json.";

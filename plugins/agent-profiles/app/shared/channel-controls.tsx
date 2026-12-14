@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { Suspense, useState, type ReactNode } from "react";
 import * as Popover from "@radix-ui/react-popover";
 import * as Tooltip from "@radix-ui/react-tooltip";
 import { experimental_Icon as Icon } from "@get-bb/plugin-sdk/app";
@@ -228,12 +228,14 @@ export function ReactionPicker({
         </button>
       }
     >
-      <EmojiReactionPicker
-        onPick={(emoji) => {
-          onReact(emoji);
-          setOpen(false);
-        }}
-      />
+      <Suspense fallback={null}>
+        <EmojiReactionPicker
+          onPick={(emoji) => {
+            onReact(emoji);
+            setOpen(false);
+          }}
+        />
+      </Suspense>
     </Menu>
   );
 }

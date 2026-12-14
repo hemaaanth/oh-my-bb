@@ -1,93 +1,180 @@
-import { Fragment, useCallback, useEffect, useState } from "react";
-import { experimental_Icon as PluginIcon, useBbNavigate, useRealtime, useRpc, type PluginThreadHeaderActionProps, type PluginRpcResult } from "@get-bb/plugin-sdk/app";
-import { Button } from "@/components/ui/button";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
-import { Icon } from "@/components/ui/icon";
+import { useCallback, useEffect, useState } from "react";
+import {
+  experimental_THREAD_ACTION_GROUPS as THREAD_ACTION_GROUPS,
+  useBbNavigate,
+  useRealtime,
+  useRpc,
+  type PluginRpcResult,
+  type PluginThreadActionDataInput,
+  type PluginThreadActionRegistration,
+} from "@get-bb/plugin-sdk/app";
 import type { rpcContract } from "./server";
 import { statusLabels } from "./task-layout.js";
 
 type ThreadTaskState = PluginRpcResult<(typeof rpcContract)["threadTask"]>;
-type ThreadTask = ThreadTaskState["attachedTasks"][number];
+type RpcClient = ReturnType<typeof useRpc<typeof rpcContract>>;
+type BbNavigate = ReturnType<typeof useBbNavigate>;
+
+type ThreadTaskActionData = {
+  byThreadId: ReadonlyMap<string, ThreadTaskState>;
+  rpc: RpcClient;
+  navigate: BbNavigate;
+};
 
 const providerNames: Record<string, string> = { akiflow: "Akiflow", linear: "Linear", github: "GitHub" };
-const HEADER_BUTTON_CLASS = "size-7 text-muted-foreground hover:text-foreground";
 
-function TaskSummary({ task }: { task: ThreadTask }) {
-  return <DropdownMenuLabel className="max-w-72 space-y-0.5">
-    <div data-bb-demo-label className="truncate text-sm font-medium text-foreground" title={task.title}><span data-bb-demo-sensitive>{task.title}</span></div>
-    <div className="truncate font-normal"><span data-bb-demo-sensitive>{task.identifier}</span> · {statusLabels[task.status]}</div>
-  </DropdownMenuLabel>;
-}
-
-// One icon in every viewport. The identifiers and titles live in the menu.
-export function ThreadTaskChip({ threadId }: PluginThreadHeaderActionProps) {
+function useThreadTaskData({ threadIds }: PluginThreadActionDataInput): ThreadTaskActionData {
   const rpc = useRpc<typeof rpcContract>();
   const navigate = useBbNavigate();
-  const [state, setState] = useState<ThreadTaskState | null>(null);
-  const load = useCallback(async () => {
-    try { setState(await rpc.call("threadTask", { threadId })); }
-    catch { setState(null); }
-  }, [rpc, threadId]);
-  useEffect(() => { void load(); }, [load]);
-  useRealtime("tasks-changed", load);
-  const attached = state?.attachedTasks ?? [];
-  if (attached.length) {
-    const identifiers = attached.map((task) => task.identifier).join(", ");
-    const hasProposal = attached.some((task) => Boolean(task.run?.proposedStatus));
-    return <DropdownMenu>
-      <span data-bb-demo-label title={hasProposal ? `${identifiers} · Suggested stage update` : identifiers}><DropdownMenuTrigger asChild>
-        <Button data-bb-demo-label aria-label={`Attached tasks: ${identifiers}`} className={`${HEADER_BUTTON_CLASS} ${hasProposal ? "relative text-blue-500 ring-1 ring-blue-500/50 bg-blue-500/10 hover:text-blue-400" : ""}`} size="icon" variant="ghost">
-          <PluginIcon className="size-3.5" name="task-workspaces/tasks" aria-hidden />
-          {hasProposal ? <span aria-hidden className="absolute right-1 top-1 size-1.5 rounded-full bg-blue-500" /> : null}
-        </Button>
-      </DropdownMenuTrigger></span>
-      <DropdownMenuContent align="end" mobileTitle={attached.length === 1 ? "Attached task" : "Attached tasks"} className="min-w-56">
-        {attached.map((task, index) => {
-          const link = task.refs.find((ref) => ref.url);
-          const proposed = task.run?.proposedStatus ?? null;
-          return <Fragment key={task.id}>
-            {index ? <DropdownMenuSeparator /> : null}
-            <TaskSummary task={task} />
-            {proposed ? <>
-              <DropdownMenuItem className="text-blue-600 dark:text-blue-400" onSelect={() => void rpc.call("resolveRunProposal", { taskId: task.id, accept: true })}>
-                <Icon className="size-3.5" name="Check" aria-hidden />Mark {statusLabels[proposed]}
-              </DropdownMenuItem>
-              <DropdownMenuItem onSelect={() => void rpc.call("resolveRunProposal", { taskId: task.id, accept: false })}>
-                <Icon className="size-3.5" name="X" aria-hidden />Keep {statusLabels[task.status]}
-              </DropdownMenuItem>
-              <DropdownMenuSeparator />
-            </> : null}
-            {link?.url ? <DropdownMenuItem onSelect={() => navigate.openUrl(link.url!)}>
-              <Icon className="size-3.5" name="ExternalLink" aria-hidden />Open in {providerNames[link.provider] ?? link.provider}
-            </DropdownMenuItem> : null}
-            <DropdownMenuItem onSelect={() => void rpc.call("detachTaskThread", { threadId, taskId: task.id })}>
-              <Icon className="size-3.5" name="Unlink" aria-hidden />Detach from chat
-            </DropdownMenuItem>
-          </Fragment>;
-        })}
-        <DropdownMenuSeparator />
-        <DropdownMenuItem onSelect={() => navigate.toPluginPanel("tasks")}>
-          <PluginIcon className="size-3.5" name="task-workspaces/tasks" aria-hidden />Open Tasks
-        </DropdownMenuItem>
-      </DropdownMenuContent>
-    </DropdownMenu>;
-  }
-  const suggestion = state?.suggested;
-  if (!suggestion) return null;
-  return <DropdownMenu>
-    <span data-bb-demo-label title={`Suggested: ${suggestion.title}`}><DropdownMenuTrigger asChild>
-      <Button data-bb-demo-label aria-label={`Suggested task: ${suggestion.identifier}`} className={HEADER_BUTTON_CLASS} size="icon" variant="ghost">
-        <Icon className="size-3.5" name="TaskAdd" aria-hidden />
-      </Button>
-    </DropdownMenuTrigger></span>
-    <DropdownMenuContent align="end" mobileTitle="Suggested task" className="min-w-56">
-      <TaskSummary task={suggestion} />
-      <DropdownMenuItem onSelect={() => void rpc.call("attachExistingChat", { taskId: suggestion.id, threadId })}>
-        <Icon className="size-3.5" name="Paperclip" aria-hidden />Attach to this chat
-      </DropdownMenuItem>
-      <DropdownMenuItem onSelect={() => void rpc.call("declineThreadTask", { threadId, taskId: suggestion.id })}>
-        <Icon className="size-3.5" name="X" aria-hidden />Not this task
-      </DropdownMenuItem>
-    </DropdownMenuContent>
-  </DropdownMenu>;
+  const [byThreadId, setByThreadId] = useState<ReadonlyMap<string, ThreadTaskState>>(() => new Map());
+  const [revision, setRevision] = useState(0);
+  const bump = useCallback(() => setRevision((value) => value + 1), []);
+  useRealtime("tasks-changed", bump);
+  const key = threadIds.join("\0");
+
+  useEffect(() => {
+    const ids = key ? key.split("\0") : [];
+    if (!ids.length) {
+      setByThreadId(new Map());
+      return;
+    }
+    let cancelled = false;
+    void Promise.all(ids.map(async (threadId) => {
+      try {
+        return [threadId, await rpc.call("threadTask", { threadId })] as const;
+      } catch {
+        return null;
+      }
+    })).then((entries) => {
+      if (cancelled) return;
+      const next = new Map<string, ThreadTaskState>();
+      for (const entry of entries) {
+        if (entry) next.set(entry[0], entry[1]);
+      }
+      setByThreadId(next);
+    });
+    return () => { cancelled = true; };
+  }, [rpc, key, revision]);
+
+  return { byThreadId, rpc, navigate };
+}
+
+export function threadTaskHeaderActions(): PluginThreadActionRegistration<ThreadTaskActionData>[] {
+  return [
+    {
+      id: "task",
+      title: "Attached task",
+      icon: "task-workspaces/tasks",
+      group: THREAD_ACTION_GROUPS.organize,
+      order: 1,
+      placement: "header",
+      useData: useThreadTaskData,
+      item({ thread, data }) {
+        const state = data.byThreadId.get(thread.id);
+        const attached = state?.attachedTasks ?? [];
+        if (attached.length) {
+          const identifiers = attached.map((task) => task.identifier).join(", ");
+          const details = attached.map((task) => `${task.identifier}: ${task.title} · ${statusLabels[task.status]}`).join(" | ");
+          return {
+            label: identifiers,
+            detail: details,
+            icon: "task-workspaces/tasks",
+            run() {
+              data.navigate.toPluginPanel("tasks");
+            },
+          };
+        }
+        const suggestion = state?.suggested;
+        if (!suggestion) return null;
+        return {
+          label: `Attach ${suggestion.identifier}`,
+          detail: `Suggested: ${suggestion.title}`,
+          icon: "task-workspaces/task-add",
+          async run() {
+            await data.rpc.call("attachExistingChat", { taskId: suggestion.id, threadId: thread.id });
+          },
+        };
+      },
+    },
+    {
+      id: "task-proposal",
+      title: "Accept stage suggestion",
+      icon: "Check",
+      group: THREAD_ACTION_GROUPS.organize,
+      order: 2,
+      placement: "header",
+      useData: useThreadTaskData,
+      item({ thread, data }) {
+        const state = data.byThreadId.get(thread.id);
+        const task = state?.attachedTasks.find((item) => Boolean(item.run?.proposedStatus));
+        const proposed = task?.run?.proposedStatus;
+        if (!task || !proposed) return null;
+        return {
+          label: `Mark ${statusLabels[proposed]}`,
+          detail: `${task.identifier}: ${task.title}`,
+          icon: "Check",
+          async run() {
+            await data.rpc.call("resolveRunProposal", { taskId: task.id, accept: true });
+          },
+        };
+      },
+    },
+    {
+      id: "task-open-external",
+      title: "Open task in provider",
+      icon: "ExternalLink",
+      group: THREAD_ACTION_GROUPS.organize,
+      order: 3,
+      placement: "header",
+      useData: useThreadTaskData,
+      item({ thread, data }) {
+        const state = data.byThreadId.get(thread.id);
+        const task = state?.attachedTasks[0];
+        const link = task?.refs.find((ref) => ref.url);
+        if (!task || !link?.url) return null;
+        const url = link.url;
+        return {
+          label: `Open in ${providerNames[link.provider] ?? link.provider}`,
+          detail: `${task.identifier}: ${task.title}`,
+          icon: "ExternalLink",
+          run() {
+            data.navigate.openUrl(url);
+          },
+        };
+      },
+    },
+    {
+      id: "task-detach",
+      title: "Detach task from chat",
+      icon: "task-workspaces/unlink",
+      group: THREAD_ACTION_GROUPS.organize,
+      order: 4,
+      placement: "header",
+      useData: useThreadTaskData,
+      item({ thread, data }) {
+        const state = data.byThreadId.get(thread.id);
+        const task = state?.attachedTasks[0];
+        if (task) {
+          return {
+            label: `Detach ${task.identifier}`,
+            detail: "Detach from this chat",
+            icon: "task-workspaces/unlink",
+            async run() {
+              await data.rpc.call("detachTaskThread", { threadId: thread.id, taskId: task.id });
+            },
+          };
+        }
+        const suggestion = state?.suggested;
+        if (!suggestion) return null;
+        return {
+          label: `Not ${suggestion.identifier}`,
+          detail: "Dismiss suggested task",
+          icon: "X",
+          async run() {
+            await data.rpc.call("declineThreadTask", { threadId: thread.id, taskId: suggestion.id });
+          },
+        };
+      },
+    },
+  ];
 }

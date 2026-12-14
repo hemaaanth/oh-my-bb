@@ -1,4 +1,4 @@
-import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
+import { createFakePluginHost, makePluginAgentConfigurationContext, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import plugin from "./server.js";
 import { fakeExecutor, signIn } from "./test-support/executor-fake.js";
@@ -147,6 +147,23 @@ describe("Catalog skills from Executor", () => {
     // Only the chosen skill reaches the sandbox's skill roots.
     expect(written.filter((path) => path.endsWith("/SKILL.md"))).toEqual(["/home/tester/.agents/skills/catalog-docs-review/SKILL.md", "/home/tester/.claude/skills/catalog-docs-review/SKILL.md"]);
     expect(await harness.behavior.callRpc("materializationStatus", { jobId: "00000000-0000-4000-8000-000000000000" })).toEqual({ state: "failed", error: "Materialization job is no longer available" });
+    await harness.lifecycle.dispose();
+  });
+
+  it("configures hostless threads without throwing when context.host is null", async () => {
+    const executor = executorWithSkills();
+    vi.stubGlobal("fetch", executor.fetcher);
+    const { bb, harness } = catalogHost();
+    await plugin(bb);
+    await signIn(harness, executor, "gtm", "shared");
+    await harness.behavior.runCli(["executor", "use", "gtm", "shared", "--global"]);
+    await harness.behavior.callRpc("setSandboxSkills", { hostId: "host_remote", skillIds: ["docs/review"] });
+
+    const configure = harness.inspection.registrations.agentConfigurationProvider!;
+    const result = configure(makePluginAgentConfigurationContext({ project: { id: "proj_one" }, host: null }));
+    expect(result.tools).toEqual(["catalog_search", "catalog_read", "executor_execute", "executor_docs", "executor_resume"]);
+    expect(result.skills).toEqual(["catalog"]);
+    expect(result.instructions).toContain("Executor has 2 skills and capabilities for this thread.");
     await harness.lifecycle.dispose();
   });
 });

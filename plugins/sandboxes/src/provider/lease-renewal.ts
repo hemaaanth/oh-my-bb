@@ -39,7 +39,7 @@ export function registerNativeLeaseRenewal(
           try {
             bb.log.warn(`Recovering disconnected active sandbox ${host.id} (${host.machineProviderId})`);
             await bb.sdk.hosts.experimental_suspend({ hostId: host.id });
-            const listed = await bb.sdk.threads.list({ hostId: host.id }) as unknown;
+            const listed = await bb.sdk.threads.list({ hostId: host.id, limit: 100 }) as unknown;
             const threads: Array<{ status?: string; archivedAt?: number | null; queuedMessageCount?: number }> = Array.isArray(listed)
               ? listed
               : listed && typeof listed === "object"

@@ -1327,7 +1327,7 @@ export default async function plugin(bb: BbPluginApi) {
     const agent = threadAgents.get(context.thread.id);
     if (preferences.agentsIntegration && !agent?.bound) void threadAgent(context.thread.id);
     const toolkits = executor ? threadToolkits(context.project.id, agent?.profileId ?? null) : [];
-    const selected = sandboxSkills.get(context.host.id);
+    const selected = context.host?.id ? sandboxSkills.get(context.host.id) : undefined;
     const count = native.length + (selected ? selected.length : cachedSkillIds(toolkits).size);
     // Until Agents answers, an agent's own connections are unknown; the tools still check at call time.
     const agentMayHaveToolkits = preferences.agentsIntegration && Boolean(executor) && !agent?.bound && Object.keys(toolkitMap).some((key) => key.startsWith(AGENT_TOOLKITS));

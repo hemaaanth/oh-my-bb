@@ -1,6 +1,6 @@
 import { SandboxSizeOptions } from "./sandbox-size-options.js";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
-import { useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
+import { experimental_showErrorToast, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import type { sandboxRpcContract } from "../src/contract.js";
 import type { SandboxPreferences, SandboxPreferencesView } from "../src/settings-preferences.js";
 import { sandboxIdleSleepOptions } from "../src/config.js";
@@ -36,7 +36,7 @@ export function SandboxPreferencesSettings() {
     const patch = { ...draft, ...values };
     dirty.current = true; setDraft(patch); savingRef.current = true; setSaving(true); setError(""); request.current++;
     try { const next = await rpc.call("updatePreferences", { expectedRevision: data.revision, values: patch }); setData(next); setDraft({}); dirty.current = false; }
-    catch (failure) { setError(failureText(failure)); }
+    catch (failure) { setError(failureText(failure)); experimental_showErrorToast({ error: failure, fallbackMessage: "Could not save preferences" }); }
     finally { savingRef.current = false; setSaving(false); }
   };
   const values = data ? { ...data.values, ...draft } : null;
@@ -95,7 +95,7 @@ export function SandboxIntegrationSettings() {
         <span className="min-w-0"><span className="block text-sm">{integrationLabels[name]}</span><span className="mt-1 block text-xs text-muted-foreground">{integrationHelp[name]}</span></span>
         <Switch checked={values[name]} disabled={saving} aria-label={`Enable ${integrationLabels[name]} integration`} onCheckedChange={checked => {
           setSaving(true); setError("");
-          void rpc.call("updateIntegrations", { name, enabled: checked }).then(setValues, failure => setError(failureText(failure))).finally(() => setSaving(false));
+          void rpc.call("updateIntegrations", { name, enabled: checked }).then(setValues, failure => { setError(failureText(failure)); experimental_showErrorToast({ error: failure, fallbackMessage: "Could not update integration" }); }).finally(() => setSaving(false));
         }} />
       </label>)}</div>}
       {error && <p role="alert" className="break-words py-2 text-xs text-destructive">{error}</p>}
@@ -103,31 +103,4 @@ export function SandboxIntegrationSettings() {
   </section>;
 }
 
-interface PreparationView { state: "not-required" | "pending" | "running" | "ready" | "not-ready" | "failed" | "unknown"; jobId: string | null; reason: string | null; retryable: boolean; sourceVersion?: 1 }
-export function SandboxPreparationStatus({ threadId }: { threadId: string }) {
-  const rpc = useRpc<typeof sandboxRpcContract>();
-  const [view, setView] = useState<PreparationView | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  useEffect(() => {
-    let active = true;
-    void rpc.call("projectPreparationStatus", { threadId }).then(next => { if (active) setView(next); }, failure => { if (active) setError(failureText(failure)); });
-    return () => { active = false; };
-  }, [rpc, threadId]);
-  if (!error && (!view || view.state === "ready" || view.state === "not-required")) return null;
-  const act = async (retry: boolean) => {
-    setBusy(true); setError("");
-    try { setView(await rpc.call(retry ? "retryProjectPreparation" : "reconcileProjectPreparation", { threadId })); }
-    catch (failure) { setError(failureText(failure)); }
-    finally { setBusy(false); }
-  };
-  return <section className="min-w-0 space-y-2 border-t border-border pt-3">
-    <h3 className="text-xs font-medium">Project preparation · {view?.state ?? "unknown"}</h3>
-    <p role={error ? "alert" : "status"} className="break-words text-xs text-muted-foreground">{error || view?.reason}</p>
-    {view?.state === "unknown" && <p className="text-xs text-muted-foreground">Catalog preparation remains unconfirmed; safe retry is unavailable when it participates. Refresh only observes the same job.</p>}
-    <div className="flex flex-wrap gap-2">
-      {view?.jobId && <Button size="sm" variant="outline" disabled={busy} onClick={() => void act(false)}>Refresh job status</Button>}
-      {view?.sourceVersion === 1 && view.retryable && <Button size="sm" variant="outline" disabled={busy} onClick={() => void act(true)}>Retry preparation</Button>}
-    </div>
-  </section>;
-}
+export { SandboxPreparationStatus } from "./sandbox-preparation-status.js";

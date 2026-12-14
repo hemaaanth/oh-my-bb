@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  experimental_useTabVisible,
   useRealtime,
   useRealtimeConnectionState,
   useRpc,
@@ -40,11 +41,14 @@ export function useChannelRefresh(id: string, refresh: () => void) {
   }, [realtimeConnectionState, refreshIfPresent]);
 }
 
-export function useChannel(id: string | null, poll = true) {
+export function useChannel(id: string | null, poll: boolean | "tab" = true) {
   const rpc = useRpc<typeof rpcContract>();
   const request = useRef(0);
   const realtimeConnectionState = useRealtimeConnectionState();
   const previousRealtimeConnectionState = useRef(realtimeConnectionState);
+  const tabVisible = experimental_useTabVisible();
+  const previousTabVisible = useRef(tabVisible);
+  const shouldPoll = poll === "tab" ? tabVisible : poll;
   const [loadingPage, setLoadingPage] = useState(false);
   const pageRequest = useRef<symbol | null>(null);
   const followingLatest = useRef(true);
@@ -125,13 +129,19 @@ export function useChannel(id: string | null, poll = true) {
     if (realtimeConnectionState === "connected" && previous !== "connected") void load();
   }, [load, realtimeConnectionState]);
 
+  useEffect(() => {
+    const previous = previousTabVisible.current;
+    previousTabVisible.current = tabVisible;
+    if (poll === "tab" && tabVisible && !previous) void load();
+  }, [load, poll, tabVisible]);
+
   const hasActiveWork = !!data && (
     data.jobs.some((job) => ["queued", "dispatching", "running"].includes(job.status)) ||
     data.runs.some((run) => ["queued", "running"].includes(run.status))
   );
   const missing = !data && error === MISSING_CHANNEL_ERROR;
   useEffect(() => {
-    if (!poll || !id || missing) return;
+    if (!shouldPoll || !id || missing) return;
     let disposed = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const refresh = () => {
@@ -150,7 +160,7 @@ export function useChannel(id: string | null, poll = true) {
       disposed = true;
       clearTimeout(timer);
     };
-  }, [hasActiveWork, id, load, missing, poll]);
+  }, [hasActiveWork, id, load, missing, shouldPoll]);
 
   const loadPage = useCallback(async (direction: "older" | "newer" | "around", target?: string) => {
     const previous = currentData.current;

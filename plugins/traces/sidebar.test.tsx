@@ -16,6 +16,7 @@ const base: PluginSidebarThread = {
   indicator: "none", indicatorLabel: null, isUnread: false, isPinned: false, pinnedAt: null, pinSortKey: null,
   isArchived: false, archivedAt: null, href: "/projects/proj_alpha/threads/thr_one", isHidden: false,
   environment: null, host: null, createdAt: 100, updatedAt: 200, lastReadAt: null, latestAttentionAt: 200,
+  experimental_workEnvironmentIds: [], experimental_statusChangedAt: 200,
 };
 const rows: PluginSidebarThread[] = [
   base,

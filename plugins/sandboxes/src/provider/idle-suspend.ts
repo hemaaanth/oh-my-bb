@@ -38,7 +38,7 @@ type ThreadRow = Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["list"]>>[numb
 
 /** Background work that runs after a turn ends. Plan mode is not work. */
 function backgroundWorkCount(thread: ThreadRow): number {
-  const activity = thread.activity as Partial<ThreadRow["activity"]> | undefined;
+  const activity = thread.activity as (Partial<ThreadRow["activity"]> & { activeGoalCount?: number }) | undefined;
   if (activity === undefined) return 0;
   return (
     (activity.activeWorkflowCount ?? 0) +

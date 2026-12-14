@@ -269,4 +269,30 @@ describe("Traces thread UI", () => {
       rendered.lifecycle.unmount();
     }
   });
+
+  it("pauses the live-turn 1s interval when the trace panel tab is hidden", async () => {
+    const traceTab = app.tabs.find(({ id }) => id === "trace");
+    if (!traceTab || traceTab.context.kind !== "thread" || traceTab.availability !== "action") {
+      throw new Error("missing thread action trace tab");
+    }
+    const slot = { component: traceTab.component as React.ComponentType<{ threadId: string }> };
+    const runningTrace = (input: unknown) => {
+      const { threadId, reveal } = rpcContract.traces_thread.input.parse(input);
+      const base = trace(threadId, reveal);
+      const runningTurn: TraceSpan = { ...base.tree.children[0]!, end: null, durationMs: null, status: "running" };
+      return { ...base, tree: { ...base.tree, end: null, durationMs: null, children: [runningTurn] } };
+    };
+    const intervalSpy = vi.spyOn(window, "setInterval");
+    try {
+      const hidden = renderSlot(slot, { threadId: "thr_abc" }, { tabVisible: false, rpc: { traces_thread: runningTrace } });
+      await screen.findByRole("region", { name: "Turn summary" });
+      expect(intervalSpy).not.toHaveBeenCalledWith(expect.any(Function), 1_000);
+      hidden.lifecycle.unmount();
+
+      const visible = renderSlot(slot, { threadId: "thr_abc" }, { tabVisible: true, rpc: { traces_thread: runningTrace } });
+      await screen.findByRole("region", { name: "Turn summary" });
+      expect(intervalSpy).toHaveBeenCalledWith(expect.any(Function), 1_000);
+      visible.lifecycle.unmount();
+    } finally { intervalSpy.mockRestore(); }
+  });
 });

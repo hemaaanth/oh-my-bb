@@ -493,6 +493,27 @@ export const readContract = defineRpcContract({
 type Status = typeof statuses[number];
 type Provider = typeof providers[number];
 type Priority = "urgent" | "high" | "medium" | "low";
+
+const environmentPullRequestSchema = z.discriminatedUnion("outcome", [
+  z.object({
+    outcome: z.literal("available"),
+    pullRequest: z.object({
+      url: z.string(),
+      number: z.number(),
+      title: z.string(),
+      state: z.enum(["draft", "open", "merged", "closed"]),
+      updatedAt: z.string(),
+      headRefName: z.string(),
+      baseRefName: z.string(),
+      checks: z.object({ state: z.enum(["passing", "failing", "pending", "no_checks", "unknown"]) }),
+      review: z.object({ state: z.enum(["approved", "changes_requested", "review_required", "review_requested", "none"]) }),
+      mergeability: z.object({ state: z.enum(["mergeable", "conflicts", "blocked", "draft", "unknown"]) }),
+    }),
+  }),
+  z.object({ outcome: z.literal("absent") }),
+  z.object({ outcome: z.literal("unavailable"), message: z.string() }),
+]);
+const environmentPullRequestsSchema = z.record(z.string(), environmentPullRequestSchema);
 // Finer stages (and priority) are represented in tools without workflow columns via
 // labels/tags. GitHub gets `stage:<x>` / `priority:<x>` labels; Akiflow gets `stage:<x>`
 // tags. done/cancelled always use each tool's native mechanism (close-reason, done flag,
@@ -1439,8 +1460,8 @@ export default async function plugin(bb: BbPluginApi) {
     return projects.find((project) => githubRepoFromRemote(project.gitRemoteUrl) === ownerRepo)?.id ?? null;
   }
 
-  async function availableProjects() {
-    return await bb.sdk.projects.list({ includePersonal: true }) as ProjectInfo[];
+  async function availableProjects(signal?: AbortSignal) {
+    return await bb.sdk.projects.list({ includePersonal: true, ...(signal ? { signal } : {}) }) as ProjectInfo[];
   }
 
   async function projectMappings() {
@@ -1704,8 +1725,10 @@ export default async function plugin(bb: BbPluginApi) {
     return resolveProjectFrom(task, await availableProjects());
   }
 
-  async function tasksForProject(projectId: string) {
-    const projects = await availableProjects();
+  async function tasksForProject(projectId: string, signal?: AbortSignal) {
+    if (signal?.aborted) return [];
+    const projects = await availableProjects(signal);
+    if (signal?.aborted) return [];
     return taskRows().flatMap((task) => {
       try {
         return resolveProjectFrom(task, projects).id === projectId ? [taskDto(task)] : [];
@@ -3809,12 +3832,24 @@ export default async function plugin(bb: BbPluginApi) {
     return taskDto(getDbTask(taskId));
   }
 
+  async function fetchEnvironmentPullRequest(environmentId: string) {
+    const results = await bb.sdk.plugins.callRpc({
+      pluginId: "bb--github-pr-status",
+      method: "pullRequests",
+      input: { keys: [environmentId] },
+      outputSchema: environmentPullRequestsSchema,
+    });
+    return results[environmentId] ?? { outcome: "absent" as const };
+  }
+
   async function answerMerged(taskId: string, decision: "done" | "keep") {
     if (decision === "done") return completeTask(taskId);
     getDbTask(taskId);
     let prUrl: string | null = null;
     for (const environmentId of new Set(taskThreads(taskId).map((link) => link.environment_id).filter((id) => id !== null))) {
-      const result = await bb.sdk.environments.pullRequest({ environmentId });
+      let result;
+      try { result = await fetchEnvironmentPullRequest(environmentId); }
+      catch { continue; }
       if (result.outcome !== "available") continue;
       prUrl ??= result.pullRequest.url;
       if (result.pullRequest.state === "merged") { prUrl = result.pullRequest.url; break; }
@@ -3909,7 +3944,7 @@ export default async function plugin(bb: BbPluginApi) {
       const task = getDbTask(link.task_id);
       if (task.status !== "doing" && task.status !== "review") continue;
       try {
-        const result = await bb.sdk.environments.pullRequest({ environmentId: link.environment_id });
+        const result = await fetchEnvironmentPullRequest(link.environment_id);
         if (result.outcome !== "available") continue;
         const pr = result.pullRequest;
         if ((pr.state === "open" || pr.state === "draft") && task.status !== "review") {
@@ -4013,7 +4048,7 @@ export default async function plugin(bb: BbPluginApi) {
     const environmentIds = [...new Set(threads.map((thread) => thread.environmentId).filter((id): id is string => id !== null))];
     const results = await mapWithConcurrency(environmentIds, 4, async (environmentId) => {
       try {
-        const result = await bb.sdk.environments.pullRequest({ environmentId });
+        const result = await fetchEnvironmentPullRequest(environmentId);
         if (result.outcome === "absent") return { pullRequest: null, error: null };
         if (result.outcome === "unavailable") return { pullRequest: null, error: { environmentId, message: result.message } };
         const pr = result.pullRequest;
@@ -4099,10 +4134,12 @@ export default async function plugin(bb: BbPluginApi) {
     id: "task",
     label: "Tasks",
     triggers: ["@", "#"],
-    async search({ query, projectId }) {
-      if (!projectId) return [];
+    async search({ query, projectId, experimental_signal }) {
+      if (!projectId || experimental_signal.aborted) return [];
       const needle = query.toLowerCase();
-      return (await tasksForProject(projectId)).filter((task) => task.status !== "done"
+      const projectTasks = await tasksForProject(projectId, experimental_signal);
+      if (experimental_signal.aborted) return [];
+      return projectTasks.filter((task) => task.status !== "done"
         && taskSearchValues(task).some((value) => value.toLowerCase().includes(needle)))
         .slice(0, 20).map((task) => ({ id: task.id, title: `${task.identifier}: ${task.title}`, subtitle: task.status }));
     },

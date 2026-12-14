@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   experimental_Icon as Icon,
+  experimental_useTabVisible,
   useBbNavigate,
   useRpc,
 } from "@get-bb/plugin-sdk/app";
@@ -20,6 +21,7 @@ import { useChannelRefresh } from "./use-channel";
 export function OutputPanel({ id }: { id: string }) {
   const rpc = useRpc<typeof rpcContract>();
   const navigate = useBbNavigate();
+  const tabVisible = experimental_useTabVisible();
   const request = useRef(0);
   const [rows, setRows] = useState<ChannelOutputRow[] | null>(null);
   const [nextBefore, setNextBefore] = useState<string | null>(null);
@@ -75,9 +77,11 @@ export function OutputPanel({ id }: { id: string }) {
   }, [load]);
   useChannelRefresh(id, () => void load());
   useEffect(() => {
+    if (!tabVisible) return;
+    setNow(Date.now());
     const timer = window.setInterval(() => setNow(Date.now()), 60_000);
     return () => window.clearInterval(timer);
-  }, []);
+  }, [tabVisible]);
 
   const jump = (messageId: string | null) => {
     if (!messageId) return;

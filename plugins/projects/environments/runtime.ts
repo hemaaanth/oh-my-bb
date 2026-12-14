@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { experimental_joinHostPath, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { capabilityById } from "./capabilities.js";
 import { hostClient, MAX_HOST_CALL_MS, runCommand } from "./host-contract.js";
 import type { Preparation, Profile } from "./store.js";
@@ -77,9 +77,11 @@ function firstAssignment(content: string): string {
   return "";
 }
 
-async function optionalWorkspaceFile(bb: BbPluginApi, hostId: string, workspacePath: string, relativePath: string): Promise<string> {
+export async function optionalWorkspaceFile(bb: BbPluginApi, hostId: string, workspacePath: string, relativePath: string): Promise<string> {
+  const path = experimental_joinHostPath({ rootPath: workspacePath, relativePath });
+  if (!path) return "";
   try {
-    const result = await bb.sdk.files.read({ hostId, rootPath: workspacePath, path: `${workspacePath}/${relativePath}` });
+    const result = await bb.sdk.files.read({ hostId, rootPath: workspacePath, path });
     return result.contentEncoding === "base64" ? Buffer.from(result.content, "base64").toString("utf8") : result.content;
   } catch {
     return "";

@@ -73,6 +73,7 @@ export function registerAgentSetup(bb: BbPluginApi, readPreview: (environmentId:
     return environment;
   }
   bb.providers.experimental_contributeEnv("agents", async ({ threadId, hostId }) => {
+    if (!threadId) return [];
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       return await Promise.race([(async () => {

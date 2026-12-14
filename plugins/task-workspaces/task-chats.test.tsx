@@ -6,13 +6,14 @@ import { ChatHeaderMenu, type SidebarThread } from "./task-chats";
 
 const thread: SidebarThread = {
   id: "t1", projectId: "p1", title: "Chat", titleFallback: null, displayTitle: "Chat",
-  parentThreadId: null, lifecycleOwnerThreadId: null, sourceThreadId: null,
+  parentThreadId: null, lifecycleOwnerThreadId: null, parentNotifications: "auto", sourceThreadId: null,
   sectionId: null, originKind: null, originPluginId: null, providerId: "codex",
   status: "idle", runtimeStatus: "idle", queuedWork: "none", hasPendingInteraction: false,
-  activity: { workflows: 0, backgroundAgents: 0, backgroundCommands: 0, planMode: 0, goals: 0 },
+  activity: { workflows: 0, backgroundAgents: 0, backgroundCommands: 0, planMode: 0 },
   indicator: "none", indicatorLabel: null, isUnread: true, isPinned: false, pinnedAt: null,
   pinSortKey: null, isArchived: false, archivedAt: null, href: "/threads/t1", isHidden: false,
-  environment: null, host: null, createdAt: 1, updatedAt: 1, lastReadAt: null, latestAttentionAt: 0,
+  environment: null, host: null, experimental_workEnvironmentIds: [], createdAt: 1, updatedAt: 1,
+  lastReadAt: null, latestAttentionAt: 0, experimental_statusChangedAt: 0,
 };
 
 afterEach(cleanup);

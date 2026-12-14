@@ -9,6 +9,7 @@ function app() {
     http: {
       route: (method, path, handler) => hono.on(method, path, handler),
       experimental_websocket: () => {},
+      experimental_caller: () => ({ kind: "anonymous" }) as never,
     },
   });
   return hono;

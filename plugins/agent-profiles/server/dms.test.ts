@@ -79,7 +79,7 @@ async function setup() {
     ] as never },
     threads: {
       spawn,
-      list: async ({ archived, limit = 100, offset = 0 } = {}) =>
+      list: async ({ archived, limit = 100, offset = 0 } = { limit: 100 }) =>
         [...threads.values()].filter((thread) => (thread.archivedAt !== null) === archived && thread.deletedAt === null)
           .slice(offset, offset + limit) as never,
       get: async ({ threadId }) => {

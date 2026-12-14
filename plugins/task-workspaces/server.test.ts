@@ -137,16 +137,26 @@ describe("task workflow", () => {
           id: "personal-1", kind: "personal" as const, name: "Personal",
           gitRemoteUrl: null, createdAt: 0, updatedAt: 0, sources: [],
         }] },
-        environments: {
-          pullRequest: async ({ environmentId }: { environmentId: string }) => environmentId === "env-1"
-            ? { outcome: "available" as const, pullRequest: {
-              url: "https://github.com/acme/widgets/pull/7", number: 7, title: "Fix parser",
-              state: "open" as const, updatedAt: "2026-10-13T10:00:00Z",
-              headRefName: "fix-parser", baseRefName: "main",
-              checks: { state: "passing" as const }, review: { state: "approved" as const },
-              mergeability: { state: "mergeable" as const },
-            } }
-            : { outcome: "absent" as const },
+        plugins: {
+          callRpc: async ({ pluginId, method, input, outputSchema }) => {
+            if (pluginId === "bb--github-pr-status" && method === "pullRequests") {
+              const keys = ((input as { keys?: string[] } | undefined)?.keys) ?? [];
+              const entries = Object.fromEntries(keys.map((environmentId) => [
+                environmentId,
+                environmentId === "env-1"
+                  ? { outcome: "available" as const, pullRequest: {
+                    url: "https://github.com/acme/widgets/pull/7", number: 7, title: "Fix parser",
+                    state: "open" as const, updatedAt: "2026-10-13T10:00:00Z",
+                    headRefName: "fix-parser", baseRefName: "main",
+                    checks: { state: "passing" as const }, review: { state: "approved" as const },
+                    mergeability: { state: "mergeable" as const },
+                  } }
+                  : { outcome: "absent" as const },
+              ]));
+              return outputSchema.parse(entries);
+            }
+            throw new Error(`Unexpected plugin RPC ${pluginId}.${method}`);
+          },
         },
       },
     });
@@ -185,7 +195,7 @@ describe("task workflow", () => {
       pullRequests: [{ environmentId: "env-1", number: 7, state: "open", checkState: "passing" }],
       pullRequestErrors: [],
     });
-    expect(harness.inspection.sdk.callsTo("environments.pullRequest")).toHaveLength(2);
+    expect(harness.inspection.sdk.callsTo("plugins.callRpc")).toHaveLength(2);
     await expect(harness.behavior.callRpc("read.show", {
       identifier: first.tasks[0]!.identifier, projectId: "other-project",
     })).rejects.toThrow("Unknown task");
@@ -2151,5 +2161,53 @@ describe("task workflow", () => {
     await harness.lifecycle.dispose();
   });
 
+  it("stops task mention search early when experimental_signal aborts", async () => {
+    mockGithubIssues(["Alpha task"]);
+    let receivedSignal: AbortSignal | undefined;
+    let releaseProjects!: () => void;
+    const projectsGate = new Promise<void>((resolve) => { releaseProjects = resolve; });
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "task-workspaces",
+      settings: { githubToken: "token" },
+      sdk: {
+        projects: {
+          list: async (args) => {
+            receivedSignal = args?.signal;
+            await projectsGate;
+            return [{
+              id: "personal-1", kind: "personal" as const, name: "Personal",
+              gitRemoteUrl: null, createdAt: 0, updatedAt: 0, sources: [],
+            }];
+          },
+        },
+      },
+    });
+    await plugin(bb);
+    const mention = harness.inspection.registrations.mentionProviders.find(({ id }) => id === "task")!;
 
+    const preAborted = new AbortController();
+    preAborted.abort();
+    expect(await mention.search({
+      trigger: "@",
+      query: "alpha",
+      projectId: "personal-1",
+      threadId: null,
+      experimental_signal: preAborted.signal,
+    })).toEqual([]);
+    expect(harness.inspection.sdk.callsTo("projects.list")).toHaveLength(0);
+
+    const inFlight = new AbortController();
+    const pending = mention.search({
+      trigger: "@",
+      query: "alpha",
+      projectId: "personal-1",
+      threadId: null,
+      experimental_signal: inFlight.signal,
+    });
+    inFlight.abort();
+    releaseProjects();
+    expect(await pending).toEqual([]);
+    expect(receivedSignal).toBe(inFlight.signal);
+    await harness.lifecycle.dispose();
+  });
 });

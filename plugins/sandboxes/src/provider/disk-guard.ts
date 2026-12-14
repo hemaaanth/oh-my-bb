@@ -144,7 +144,7 @@ export function createSandboxDiskGuard(
       if (current.usedPct < DISK_WARN_THRESHOLD_PCT) return;
 
       try {
-        const threads = extractThreads(await bb.sdk.threads.list({ hostId }));
+        const threads = extractThreads(await bb.sdk.threads.list({ hostId, limit: 100 }));
         const message = buildDiskWarningMessage(current, pruned);
         for (const thread of threads) {
           if ((thread.archivedAt ?? null) !== null || thread.status !== "active") continue;

@@ -1,5 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useRealtime, useRealtimeConnectionState, useRpc } from "@get-bb/plugin-sdk/app";
+import {
+  experimental_useTabVisible,
+  useRealtime,
+  useRealtimeConnectionState,
+  useRpc,
+} from "@get-bb/plugin-sdk/app";
 import type { ChannelAgent, Room } from "../../server/channels/contract";
 import type { rpcContract } from "../../server/contract";
 import { sharedReads } from "../shared/shared-read";
@@ -13,9 +18,11 @@ export type ChannelRoster = {
 
 const emptyRoster: ChannelRoster = { agents: [], rooms: [], activeRoomIds: [] };
 
-export function useRoster(reconcile = false) {
+export function useRoster(reconcile: boolean | "tab" = false) {
   const rpc = useRpc<typeof rpcContract>();
   const connectionState = useRealtimeConnectionState();
+  const tabVisible = experimental_useTabVisible();
+  const shouldReconcile = reconcile === "tab" ? tabVisible : reconcile;
   const [data, setData] = useState<ChannelRoster>(emptyRoster);
   const [error, setError] = useState<string | null>(null);
   const request = useRef(0);
@@ -45,12 +52,12 @@ export function useRoster(reconcile = false) {
   });
 
   useEffect(() => {
-    if (reconcile && connectionState === "connected") void load();
-  }, [reconcile, connectionState, load]);
+    if (shouldReconcile && connectionState === "connected") void load();
+  }, [shouldReconcile, connectionState, load]);
 
   const hasActiveWork = data.activeRoomIds.length > 0;
   useEffect(() => {
-    if (!reconcile) return;
+    if (!shouldReconcile) return;
     const refresh = () => {
       if (document.visibilityState !== "hidden") void load();
     };
@@ -66,7 +73,7 @@ export function useRoster(reconcile = false) {
       window.removeEventListener("online", refresh);
       document.removeEventListener("visibilitychange", refresh);
     };
-  }, [reconcile, hasActiveWork, load]);
+  }, [shouldReconcile, hasActiveWork, load]);
 
   return { ...data, error, load };
 }

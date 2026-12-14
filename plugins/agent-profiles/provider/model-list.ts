@@ -60,6 +60,7 @@ function buildPiAvailableModel(model: PiCatalogModel): AvailableModel {
     description: describePiModel(model),
     supportedReasoningEfforts,
     defaultReasoningEffort,
+    reasoningDiscovery: "known",
     isDefault: false,
   };
 }

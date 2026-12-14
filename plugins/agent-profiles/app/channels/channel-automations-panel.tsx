@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useBbNavigate, useRpc } from "@get-bb/plugin-sdk/app";
+import { experimental_useTabVisible, useBbNavigate, useRpc } from "@get-bb/plugin-sdk/app";
 import type { rpcContract } from "../../server/contract";
 import type {
   ChannelAutomation,
@@ -16,8 +16,9 @@ import { useRoster } from "./use-roster";
 export function ChannelAutomationsPanel({ id }: { id: string }) {
   const rpc = useRpc<typeof rpcContract>();
   const navigate = useBbNavigate();
-  const { data, error: channelError } = useChannel(id);
-  const { agents, error: rosterError } = useRoster(true);
+  const tabVisible = experimental_useTabVisible();
+  const { data, error: channelError } = useChannel(id, "tab");
+  const { agents, error: rosterError } = useRoster("tab");
   const [editing, setEditing] = useState<
     ChannelAutomation | "new" | null
   >(null);
@@ -117,6 +118,7 @@ export function ChannelAutomationsPanel({ id }: { id: string }) {
 
   useEffect(() => {
     if (
+      !tabVisible ||
       !history ||
       !history.runs.some(
         (run) =>
@@ -136,7 +138,7 @@ export function ChannelAutomationsPanel({ id }: { id: string }) {
         void showHistory(selected);
     }, 5_000);
     return () => clearInterval(timer);
-  }, [history, items, pending, showHistory]);
+  }, [history, items, pending, showHistory, tabVisible]);
 
   const act = async (
     automation: ChannelAutomation,

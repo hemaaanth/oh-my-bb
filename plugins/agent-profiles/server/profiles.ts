@@ -329,6 +329,7 @@ export async function createProfiles(
         hostId: host.id,
         environmentProviderId: "project-checkout",
         status: "ready",
+        limit: 100,
       });
       const checkout = environments.find((environment) =>
         environment.projectId === project.id && environment.hostId === host.id
@@ -354,6 +355,7 @@ export async function createProfiles(
         projectId: project.id,
         environmentProviderId: "project-checkout",
         status: "ready",
+        limit: 100,
       }),
       bb.sdk.hosts.list(),
     ]);
