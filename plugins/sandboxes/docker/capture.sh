@@ -120,7 +120,21 @@ case "$what" in
   cmd)
     [ -n "$command_argv" ] || { echo "bb-sandbox-capture: a command is required" >&2; exit 2; }
     target="$(resolve_out png)"
-    freeze --execute "$command_argv" --output "$target" >/dev/null
+    # Avoid freeze v0.2.2's --execute PTY read race on fast commands (which exits
+    # with "no command output" under VM scheduling such as Boat). Capture the
+    # command's ANSI output first, then render via stdin.
+    tmp_out="$(mktemp)"
+    if command -v script >/dev/null 2>&1; then
+      script -qec "$command_argv" /dev/null >"$tmp_out" 2>&1 || true
+    fi
+    if [ ! -s "$tmp_out" ]; then
+      sh -c "$command_argv" >"$tmp_out" 2>&1 || true
+    fi
+    if ! freeze --language ansi --output "$target" <"$tmp_out" >/dev/null; then
+      rm -f "$tmp_out"
+      exit 1
+    fi
+    rm -f "$tmp_out"
     printf '%s\n' "$target"
     ;;
   tape)

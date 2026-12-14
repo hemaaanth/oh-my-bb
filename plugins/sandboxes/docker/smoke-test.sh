@@ -130,20 +130,25 @@ capture_dir="$(mktemp -d)"
 captured() {
   label=$1
   artifact=$2
+  err_file="${3:-}"
   if [ -n "$artifact" ] && [ -s "$artifact" ]; then
     printf 'ok    %-22s %s\n' "$label" "$(basename "$artifact") $(wc -c < "$artifact") bytes"
   else
-    printf 'FAIL  %-22s %s\n' "$label" "produced no artifact"
+    reason="produced no artifact"
+    if [ -n "$err_file" ] && [ -s "$err_file" ]; then
+      reason="$(tr '\n' ' ' < "$err_file" | sed 's/  */ /g; s/^ //; s/ $//')"
+    fi
+    printf 'FAIL  %-22s %s\n' "$label" "$reason"
     failures=$((failures + 1))
   fi
 }
 
 printf '<html><body><h1>bb sandbox</h1></body></html>' > "$capture_dir/page.html"
-captured capture-url "$(BB_SANDBOX_CAPTURE_DIR="$capture_dir" bb-sandbox-capture url "file://$capture_dir/page.html" 2>/dev/null || true)"
-if bb_image_has freeze; then captured capture-cmd "$(BB_SANDBOX_CAPTURE_DIR="$capture_dir" bb-sandbox-capture cmd -- uname -a 2>/dev/null || true)"; fi
+captured capture-url "$(BB_SANDBOX_CAPTURE_DIR="$capture_dir" bb-sandbox-capture url "file://$capture_dir/page.html" 2>"$capture_dir/capture-url.err" || true)" "$capture_dir/capture-url.err"
+if bb_image_has freeze; then captured capture-cmd "$(BB_SANDBOX_CAPTURE_DIR="$capture_dir" bb-sandbox-capture cmd -- uname -a 2>"$capture_dir/capture-cmd.err" || true)" "$capture_dir/capture-cmd.err"; fi
 printf '%s\n' 'Output tape.gif' 'Set Width 800' 'Set Height 400' 'Type "echo bb"' 'Enter' 'Sleep 500ms' > "$capture_dir/t.tape"
-if bb_image_has vhs; then captured capture-tape "$( (cd "$capture_dir" && bb-sandbox-capture tape t.tape >/dev/null 2>&1 && printf '%s' "$capture_dir/tape.gif") || true)"; fi
-captured capture-screen "$(BB_SANDBOX_CAPTURE_DIR="$capture_dir" bb-sandbox-capture screen 2>/dev/null || true)"
+if bb_image_has vhs; then captured capture-tape "$( (cd "$capture_dir" && bb-sandbox-capture tape t.tape >/dev/null 2>"$capture_dir/capture-tape.err" && printf '%s' "$capture_dir/tape.gif") || true)" "$capture_dir/capture-tape.err"; fi
+captured capture-screen "$(BB_SANDBOX_CAPTURE_DIR="$capture_dir" bb-sandbox-capture screen 2>"$capture_dir/capture-screen.err" || true)" "$capture_dir/capture-screen.err"
 
 check window-manager pgrep -x openbox
 
