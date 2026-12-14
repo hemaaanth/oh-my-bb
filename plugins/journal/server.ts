@@ -946,7 +946,7 @@ export default async function plugin(bb: BbPluginApi) {
     let beforeAnchorId: string | undefined; let beforeAnchorSeq: string | undefined;
     for (let page = 0; page < (fullHistory ? 1_000 : 1); page += 1) {
       const timeline = await bb.sdk.threads.timeline({
-        threadId, includeNestedRows: "true", segmentLimit: "100", summaryOnly: "false",
+        threadId, includeNestedRows: "true", segmentLimit: "100",
         ...(beforeAnchorId ? { beforeAnchorId } : {}), ...(beforeAnchorSeq ? { beforeAnchorSeq } : {}),
       });
       collected.push(...extractConversationMessages(timeline.rows));
@@ -1074,7 +1074,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   /** One timeline page (newest first in bb): its conversation and whether older rows exist. */
   async function latestConversation(threadId: string) {
-    const timeline = await bb.sdk.threads.timeline({ threadId, includeNestedRows: "true", segmentLimit: "100", summaryOnly: "false" });
+    const timeline = await bb.sdk.threads.timeline({ threadId, includeNestedRows: "true", segmentLimit: "100" });
     return { messages: extractConversationMessages(timeline.rows), hasOlder: timeline.timelinePage.olderCursor !== null };
   }
 

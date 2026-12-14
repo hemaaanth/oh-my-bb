@@ -148,7 +148,7 @@ describe("background enrichment", () => {
       sdk: {
         projects: { list: async () => [{ id: "proj", name: "Project" }] as never },
         threads: {
-          list: async ({ archived = false, limit = 100, offset = 0 } = {}) =>
+          list: async ({ archived = false, limit = 100, offset = 0 }: { archived?: boolean; limit?: number; offset?: number } = {}) =>
             (listThreads ? threads.filter((thread) => Boolean(thread.archivedAt) === archived).slice(offset, offset + limit) : []) as never,
           get: async ({ threadId }: { threadId: string }) => byId.get(threadId) as never,
           timeline: async () => ({

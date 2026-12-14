@@ -39,7 +39,7 @@
     "zod": "^4.3.6"
   },
   "devDependencies": {
-    "@get-bb/plugin-sdk": "0.6.49",
+    "@get-bb/plugin-sdk": "0.6.255",
     "better-sqlite3": "12.10.0",
     "@testing-library/react": "^16.3.2",
     "@types/node": "^22.0.0",

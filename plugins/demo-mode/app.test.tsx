@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import type { ExperimentalSidebarFooterActionContext } from "@get-bb/plugin-sdk/app";
 import { loadPluginApp, mountPluginContentScripts } from "@get-bb/plugin-sdk/testing/app";
 import { CHANGE, enabled, HIGHLIGHT, MODE_KEY, setEnabled } from "./state";
 
@@ -30,10 +31,11 @@ test("footer action toggles masks and disposal restores the page", async () => {
   expect(app.experimentalSidebarFooterItems).toHaveLength(1);
   const action = app.experimentalSidebarFooterItems[0]!;
   if (action.kind !== "action") throw new Error("Expected footer action");
-  action.onActivate({ openPluginDetails() {} });
+  const actionContext = { openPluginDetails() {} } as ExperimentalSidebarFooterActionContext;
+  action.onActivate(actionContext);
   expect(localStorage.getItem(MODE_KEY)).toBe("true");
   expect(document.body.hasAttribute("data-bb-demo-mode")).toBe(true);
-  action.onActivate({ openPluginDetails() {} });
+  action.onActivate(actionContext);
   expect(document.body.hasAttribute("data-bb-demo-mode")).toBe(false);
   setEnabled(MODE_KEY, true);
   await scripts.lifecycle.dispose();

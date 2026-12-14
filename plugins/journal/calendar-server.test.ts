@@ -160,6 +160,8 @@ describe("Journal turn index", () => {
   });
 
   it("shows running turns as ongoing and caps abandoned ones", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(at(5, 12));
     const world = createWorld();
     world.threads.push(thread({ id: "thr_running", status: "active" }), thread({ id: "thr_crashed", status: "idle", updatedAt: at(5, 10, 40) }));
     world.events.set("thr_running", turnEvents("thr_running", [[Date.now() - 20 * 60_000, null]]));
