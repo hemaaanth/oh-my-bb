@@ -3760,16 +3760,31 @@ describe("Account Pool plugin", () => {
         outage = false;
         await send("warm");
         await send("fresh-after-recovery");
-        expect(attempts).toEqual([
-          "sk-first",
-          "sk-first",
-          "sk-second",
-          "sk-third",
-          "sk-third",
-          "sk-third",
-          "sk-third",
-          "sk-third",
-        ]);
+        expect(attempts).toEqual(
+          provider === "codex"
+            ? [
+                "sk-first",
+                "sk-first",
+                "sk-first",
+                "sk-second",
+                "sk-second",
+                "sk-third",
+                "sk-third",
+                "sk-third",
+                "sk-third",
+                "sk-third",
+              ]
+            : [
+                "sk-first",
+                "sk-first",
+                "sk-second",
+                "sk-third",
+                "sk-third",
+                "sk-third",
+                "sk-third",
+                "sk-third",
+              ],
+        );
       },
     );
 
@@ -3925,15 +3940,28 @@ describe("Account Pool plugin", () => {
         await send("original");
         await send("fallback");
         await send("another-fresh");
-        expect(attempts).toEqual([
-          "sk-first",
-          "sk-first",
-          "sk-second",
-          "sk-second",
-          "sk-first",
-          "sk-second",
-          "sk-second",
-        ]);
+        expect(attempts).toEqual(
+          provider === "codex"
+            ? [
+                "sk-first",
+                "sk-first",
+                "sk-first",
+                "sk-second",
+                "sk-second",
+                "sk-first",
+                "sk-second",
+                "sk-second",
+              ]
+            : [
+                "sk-first",
+                "sk-first",
+                "sk-second",
+                "sk-second",
+                "sk-first",
+                "sk-second",
+                "sk-second",
+              ],
+        );
       },
     );
 
@@ -4289,16 +4317,17 @@ describe("Account Pool plugin", () => {
           const route =
             provider === "claude" ? "/v1/messages" : "/v1/responses";
           const seen: Array<{ key: string | null; body: string }> = [];
-          let rejectNext = false;
+          let rejectFirst = false;
           const fixture = await affinityFixture(
             provider,
             async (_input, init) => {
               const headers = new Headers(init?.headers);
+              const key =
+                headers.get("x-api-key") ??
+                headers.get("authorization")?.slice(7) ??
+                null;
               seen.push({
-                key:
-                  headers.get("x-api-key") ??
-                  headers.get("authorization")?.slice(7) ??
-                  null,
+                key,
                 body: new TextDecoder().decode(
                   init?.body instanceof ArrayBuffer
                     ? init.body
@@ -4306,8 +4335,7 @@ describe("Account Pool plugin", () => {
                 ),
               });
               if (seen.length === 1) return openStream();
-              if (rejectNext) {
-                rejectNext = false;
+              if (rejectFirst && key === "sk-first") {
                 return Response.json({}, { status: 503 });
               }
               return Response.json({});
@@ -4329,22 +4357,35 @@ describe("Account Pool plugin", () => {
             expect(seen[1]?.body).toBe(
               forkRequest(wire, "child-session", "parent-session").body,
             );
-            rejectNext = true;
+            rejectFirst = true;
             const failover = await send("child-session", "parent-session");
+            rejectFirst = false;
             expect(failover.status).toBe(200);
             await failover.text();
             const parent = await send("parent-session", null);
             await parent.text();
             const repeatedChild = await send("child-session", "parent-session");
             await repeatedChild.text();
-            expect(seen.map(({ key }) => key)).toEqual([
-              "sk-first",
-              "sk-first",
-              "sk-first",
-              "sk-second",
-              "sk-first",
-              "sk-second",
-            ]);
+            expect(seen.map(({ key }) => key)).toEqual(
+              provider === "codex"
+                ? [
+                    "sk-first",
+                    "sk-first",
+                    "sk-first",
+                    "sk-first",
+                    "sk-second",
+                    "sk-first",
+                    "sk-second",
+                  ]
+                : [
+                    "sk-first",
+                    "sk-first",
+                    "sk-first",
+                    "sk-second",
+                    "sk-first",
+                    "sk-second",
+                  ],
+            );
           } finally {
             await held.body?.cancel();
           }

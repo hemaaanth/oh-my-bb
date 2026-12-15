@@ -98,6 +98,16 @@ describe("Responses -> Messages request", () => {
   it("uses adaptive thinking for Claude models that require it, and keeps sampling without thinking", () => {
     const adaptive = responsesToMessages({ ...codexTurn, reasoning: { effort: "high" } }, { model: "claude-opus-5-5", stream: false }).body;
     expect(adaptive).toMatchObject({ thinking: { type: "adaptive" }, output_config: { effort: "high" }, stream: false });
+    const persistent = responsesToMessages({ ...codexTurn, reasoning: { effort: "persistent" } }, { model: "claude-opus-5-5", stream: false }).body;
+    expect(persistent).toMatchObject({ thinking: { type: "adaptive" }, output_config: { effort: "max" }, max_tokens: 40_192, stream: false });
+    const ultra = responsesToMessages({ ...codexTurn, reasoning: { effort: "ultra" } }, { model: "claude-fable-5-1", stream: false }).body;
+    expect(ultra).toMatchObject({ thinking: { type: "adaptive" }, output_config: { effort: "max" }, max_tokens: 40_192, stream: false });
+    const minimal = responsesToMessages({ ...codexTurn, reasoning: { effort: "minimal" } }, { model: "claude-opus-5-5", stream: false }).body;
+    expect(minimal).toMatchObject({ thinking: { type: "adaptive" }, output_config: { effort: "low" }, stream: false });
+    const unknown = responsesToMessages({ ...codexTurn, reasoning: { effort: "extended" } }, { model: "claude-opus-5-5", stream: false }).body;
+    expect(unknown).toMatchObject({ thinking: { type: "adaptive" }, output_config: { effort: "medium" }, stream: false });
+    const budgetPersistent = responsesToMessages({ ...codexTurn, reasoning: { effort: "persistent" } }, { model: MODEL, stream: false }).body;
+    expect(budgetPersistent).toMatchObject({ thinking: { type: "enabled", budget_tokens: 32_000 }, max_tokens: 40_192 });
     const plain = responsesToMessages(
       { ...codexTurn, reasoning: { effort: "none" }, temperature: 0.2, top_p: 0.9, max_output_tokens: 900, tool_choice: { type: "function", name: "shell" }, parallel_tool_calls: false },
       { model: MODEL, stream: true },

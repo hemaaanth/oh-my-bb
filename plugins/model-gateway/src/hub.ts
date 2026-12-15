@@ -1582,7 +1582,7 @@ export class AccountPoolHub {
               break;
             }
             if (
-              adapter.provider === "claude" &&
+              (adapter.provider === "claude" || adapter.provider === "codex") &&
               selected.account.kind === "oauth" &&
               !transientRetried
             ) {
@@ -1744,7 +1744,7 @@ export class AccountPoolHub {
                 response.status +
                 ".";
             if (
-              adapter.provider === "claude" &&
+              (adapter.provider === "claude" || adapter.provider === "codex") &&
               selected.account.kind === "oauth" &&
               !transientRetried &&
               [408, 500, 502, 503, 504, 529].includes(response.status)

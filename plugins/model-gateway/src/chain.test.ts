@@ -176,6 +176,8 @@ describe("chain config", () => {
     expect(fitForCompatibleResponses({ input: "hi", reasoning: { effort: "medium" } }, model).reasoning).toEqual({ effort: "high" });
     expect(fitForCompatibleResponses({ input: "hi", reasoning: { effort: "minimal" } }, model).reasoning).toEqual({ effort: "low" });
     expect(fitForCompatibleResponses({ input: "hi", reasoning: { effort: "max" } }, model).reasoning).toEqual({ effort: "max" });
+    expect(fitForCompatibleResponses({ input: "hi", reasoning: { effort: "ultra" } }, model).reasoning).toEqual({ effort: "max" });
+    expect(fitForCompatibleResponses({ input: "hi", reasoning: { effort: "persistent" } }, model).reasoning).toEqual({ effort: "max" });
     expect(fitForCompatibleResponses({ input: "hi", reasoning: { effort: "none" } }, "deepseek-ai/DeepSeek-V4.1-Flash-1017-abliterated").reasoning).toEqual({ effort: "low" });
     // A model with no published effort list, and a request without one, pass through.
     expect(fitForCompatibleResponses({ input: "hi", reasoning: { effort: "medium" } }, "DeepSeek-V4.1-Flash-1017")).toEqual({ input: "hi", reasoning: { effort: "medium" } });
@@ -929,6 +931,60 @@ describe("chain failover in the hub", () => {
         category: "availability",
         status: 529,
         message: expect.stringContaining("temporarily overloaded"),
+        at: T,
+      },
+    });
+  });
+
+  it("retries a transient Codex OAuth failure once before crossing providers and clamps persistent effort on fallback", async () => {
+    const gw = await gateway({ withCodex: true });
+    await gw.host.harness.behavior.callRpc("config.set", { allowClaudeOAuthAcrossHarnesses: true });
+    await gw.cli("chain", "set", "codex", "chatgpt-oauth:*", "claude-oauth:*");
+    const key = await gw.token("codex", "thr_codex_transient");
+    const codexTurn = {
+      model: "gpt-6.3-astra",
+      input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] }],
+      reasoning: { effort: "persistent" },
+      stream: false,
+    };
+
+    let failures = 1;
+    gw.upstream.reply = (who) => {
+      if (who === "pro-token" && failures-- > 0) throw new Error("ECONNRESET");
+      return undefined;
+    };
+    expect((await gw.send(key, codexTurn, "/v1/responses")).status).toBe(200);
+    expect(gw.upstream.attempts).toEqual(["pro-token", "pro-token"]);
+    expect(await gw.route("thr_codex_transient")).toMatchObject({
+      entryIndex: 0,
+      reason: "primary",
+      fallbackCause: null,
+    });
+
+    gw.upstream.attempts.length = 0;
+    gw.upstream.requests.length = 0;
+    gw.upstream.reply = (who) => {
+      if (who === "pro-token") throw new Error("ECONNRESET");
+      return Response.json({
+        id: "msg_1",
+        type: "message",
+        role: "assistant",
+        model: "claude-opus-5-5",
+        content: [{ type: "text", text: "ok" }],
+        stop_reason: "end_turn",
+        usage: { input_tokens: 1, output_tokens: 1 },
+      });
+    };
+    expect((await gw.send(key, codexTurn, "/v1/responses")).status).toBe(200);
+    expect(gw.upstream.attempts).toEqual(["pro-token", "pro-token", "max-token"]);
+    const claudeReq = JSON.parse(gw.upstream.requests.at(-1)!.body) as { output_config?: { effort?: string } };
+    expect(claudeReq.output_config?.effort).toBe("max");
+    expect(await gw.route("thr_codex_transient")).toMatchObject({
+      entryIndex: 1,
+      reason: "fallback",
+      fallbackCause: {
+        category: "transport",
+        status: 502,
         at: T,
       },
     });

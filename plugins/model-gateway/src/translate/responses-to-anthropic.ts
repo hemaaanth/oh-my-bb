@@ -40,13 +40,27 @@ const OUTPUT_HEADROOM = 8_192;
 const OUTPUT_FLOOR = 4_096;
 const MIN_THINKING_BUDGET = 1_024;
 
+const ANTHROPIC_EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
+
+function anthropicEffort(effort: string): string {
+  if (ANTHROPIC_EFFORTS.has(effort)) return effort;
+  switch (effort) {
+    case "minimal": return "low";
+    case "ultra":
+    case "persistent": return "max";
+    default: return "medium";
+  }
+}
+
 function reasoningBudget(effort: string): number {
   switch (effort) {
     case "minimal": return 1_024;
     case "low": return 4_096;
     case "high": return 16_384;
     case "xhigh": return 24_576;
-    case "max": return 32_000;
+    case "max":
+    case "ultra":
+    case "persistent": return 32_000;
     default: return 8_192;
   }
 }
@@ -337,7 +351,7 @@ export function responsesToMessages(
   if (effort && effort !== "none") {
     if (usesAdaptiveThinking(model)) {
       body.thinking = { type: "adaptive" };
-      body.output_config = { effort: effort === "minimal" ? "low" : effort };
+      body.output_config = { effort: anthropicEffort(effort) };
       body.max_tokens = Math.max(maxOut, reasoningBudget(effort) + OUTPUT_HEADROOM);
     } else {
       const want = reasoningBudget(effort);

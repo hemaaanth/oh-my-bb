@@ -72,7 +72,7 @@ export const COMPATIBLE_KEY_MODELS: Record<string, CompatibleKeyModel> = {
   },
 };
 
-const EFFORT_ORDER = ["none", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+const EFFORT_ORDER = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"] as const;
 
 /**
  * A route's own ceiling may exclude a level the client asks for. Clamp to the
