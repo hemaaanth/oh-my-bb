@@ -19,6 +19,7 @@ import {
   gatewayModel,
   isLegalUpstream,
   isNewUserTurn,
+  isResponsesCompactionRequest,
   mapModel,
   modelRoutesSchema,
   modelChain,
@@ -437,6 +438,35 @@ describe("sticky rules", () => {
       }),
     ).toBe(false);
     expect(isNewUserTurn(null)).toBe(false);
+  });
+
+  it("detects Codex remote compaction v2 requests only when compaction_trigger is the final input item", () => {
+    expect(
+      isResponsesCompactionRequest({
+        input: [
+          { type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] },
+          { type: "compaction_trigger" },
+        ],
+      }),
+    ).toBe(true);
+    expect(
+      isResponsesCompactionRequest({
+        input: [
+          { type: "compaction_trigger" },
+          { type: "compaction", encrypted_content: "opaque" },
+          { type: "message", role: "user", content: "next" },
+        ],
+      }),
+    ).toBe(false);
+    expect(
+      isResponsesCompactionRequest({
+        input: [{ type: "message", role: "user", content: "hi" }],
+      }),
+    ).toBe(false);
+    expect(
+      isResponsesCompactionRequest({ messages: [{ role: "user", content: "hi" }] }),
+    ).toBe(false);
+    expect(isResponsesCompactionRequest(null)).toBe(false);
   });
 
   it("keeps a bound fallback first until the primary resets, and always mid tool-loop", () => {
@@ -988,6 +1018,83 @@ describe("chain failover in the hub", () => {
         at: T,
       },
     });
+  });
+
+  it("routes Codex remote compaction v2 back to ChatGPT and never crosses to Claude fallback", async () => {
+    const gw = await gateway({ withCodex: true });
+    await gw.host.harness.behavior.callRpc("config.set", { allowClaudeOAuthAcrossHarnesses: true });
+    await gw.cli("chain", "set", "codex", "chatgpt-oauth:*", "claude-oauth:*");
+    const key = await gw.token("codex", "thr_codex_compact");
+    const codexTurn = {
+      model: "gpt-6.3-astra",
+      input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] }],
+      stream: false,
+    };
+    const compactionTurn = {
+      model: "gpt-6.3-astra",
+      input: [
+        { type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] },
+        { type: "compaction_trigger" },
+      ],
+      stream: false,
+    };
+
+    // First, force a transient ChatGPT failure so the thread binds to claude-oauth fallback.
+    gw.upstream.reply = (who) => {
+      if (who === "pro-token") throw new Error("ECONNRESET");
+      return Response.json({
+        id: "msg_fallback",
+        type: "message",
+        role: "assistant",
+        model: "claude-opus-5-5",
+        content: [{ type: "text", text: "ok" }],
+        stop_reason: "end_turn",
+        usage: { input_tokens: 1, output_tokens: 1 },
+      });
+    };
+    expect((await gw.send(key, codexTurn, "/v1/responses")).status).toBe(200);
+    expect(await gw.route("thr_codex_compact")).toMatchObject({
+      entryIndex: 1,
+      reason: "fallback",
+      stickyUntil: null,
+    });
+
+    // When ChatGPT is healthy again, compaction_trigger must not stay locked to claude-oauth.
+    gw.upstream.attempts.length = 0;
+    gw.upstream.reply = () => undefined;
+    expect((await gw.send(key, compactionTurn, "/v1/responses")).status).toBe(200);
+    expect(gw.upstream.attempts).toEqual(["pro-token"]);
+    expect(await gw.route("thr_codex_compact")).toMatchObject({
+      entryIndex: 0,
+      reason: "primary",
+      fallbackCause: null,
+    });
+
+    // When ChatGPT fails during compaction_trigger, return the ChatGPT failure instead of crossing to claude-oauth.
+    gw.upstream.attempts.length = 0;
+    gw.upstream.reply = (who) => {
+      if (who === "pro-token") throw new Error("ECONNRESET");
+      return Response.json({
+        id: "msg_should_not_run",
+        type: "message",
+        role: "assistant",
+        model: "claude-opus-5-5",
+        content: [{ type: "text", text: "nope" }],
+        stop_reason: "end_turn",
+        usage: { input_tokens: 1, output_tokens: 1 },
+      });
+    };
+    const failed = await gw.send(key, compactionTurn, "/v1/responses");
+    expect(failed.status).toBe(502);
+    expect(gw.upstream.attempts).toEqual(["pro-token", "pro-token"]);
+
+    // When a Codex chain has only claude-oauth, reject compaction_trigger explicitly without calling Claude.
+    await gw.cli("chain", "set", "--thread", "thr_codex_compact", "codex", "claude-oauth:*");
+    gw.upstream.attempts.length = 0;
+    const rejected = await gw.send(key, compactionTurn, "/v1/responses");
+    expect(rejected.status).toBe(400);
+    expect(rejected.text).toMatch(/remote compaction requires a Responses upstream/u);
+    expect(gw.upstream.attempts).toEqual([]);
   });
 
   it("moves a held primary to entry 1 and returns after the hold is cleared (P1 test hook)", async () => {

@@ -72,6 +72,7 @@ import {
   isLegalUpstream,
   isNewUserTurn,
   isRecord,
+  isResponsesCompactionRequest,
   mapModel,
   type ModelRoutes,
   needsApiKeyUpstream,
@@ -1018,7 +1019,9 @@ export class AccountPoolHub {
           );
     const rejected = new Map<string, number | null>();
     const modelFor = (account: Account) => this.candidateModel(account, client, fitResponses, model);
-    const loopAccount = boundIndex > 0 && !isNewUserTurn(json)
+    const compactionRequest =
+      client.provider === "codex" && isResponsesCompactionRequest(json);
+    const loopAccount = boundIndex > 0 && !isNewUserTurn(json) && !compactionRequest
       ? allAccounts.find((account) => account.id === route?.upstreamId)
       : undefined;
     // A primary that reset early (hold cleared, usage refreshed) ends stickiness.
@@ -1029,7 +1032,7 @@ export class AccountPoolHub {
       entries.length,
       boundIndex,
       primaryBlocked ? (route?.stickyUntil ?? null) : null,
-      isNewUserTurn(json),
+      isNewUserTurn(json) || compactionRequest,
       now,
     );
     let estimate: number | null = null;
@@ -1060,6 +1063,7 @@ export class AccountPoolHub {
       if (until !== null) waitUntil = Math.min(waitUntil ?? until, until);
     };
     let served = false;
+    let compactionCrossSkipped = false;
     let failure: FailureSummary | null = null;
     try {
       for (const index of order) {
@@ -1071,6 +1075,12 @@ export class AccountPoolHub {
           const upstream = this.upstreamAdapter(first);
           const kind = upstreamKind(first);
           const cross = upstream.provider !== client.provider;
+          // Codex remote compaction v2 requires a Responses upstream that emits a
+          // `compaction` output item; Anthropic translation drops `compaction_trigger`.
+          if (compactionRequest && cross) {
+            compactionCrossSkipped = true;
+            continue;
+          }
           const isKey = first.kind === "api-key";
           // A compatible key's `<kind>:<label>` map wins over its kind's map.
           const candidate: ChainCandidate = {
@@ -1197,6 +1207,11 @@ export class AccountPoolHub {
         return client.errorResponse(429, "No Model Gateway account is currently eligible.", {
           "retry-after": String(Math.max(1, Math.ceil((waitUntil - this.options.now()) / 1_000))),
         });
+      if (failure === null && compactionCrossSkipped && !served)
+        return client.errorResponse(
+          400,
+          "Codex remote compaction requires a Responses upstream and cannot run on a cross-protocol Anthropic fallback.",
+        );
       return failure === null
         ? this.noEligibleResponse(entries.flat(), family, client)
         : client.errorResponse(

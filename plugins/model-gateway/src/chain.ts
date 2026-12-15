@@ -604,6 +604,17 @@ export function isNewUserTurn(body: unknown): boolean {
 }
 
 /**
+ * True when a Responses body ends with a `compaction_trigger` item (Codex
+ * remote compaction v2). Anthropic translation drops `compaction_trigger`
+ * and cannot produce the required `compaction` output item.
+ */
+export function isResponsesCompactionRequest(body: unknown): boolean {
+  if (!isRecord(body) || !Array.isArray(body.input)) return false;
+  const last = body.input.at(-1);
+  return isRecord(last) && last.type === "compaction_trigger";
+}
+
+/**
  * Sticky order (plan 4.5). A thread bound past entry 0 starts at its bound
  * entry while the primary has not reset, and always mid tool-loop. Earlier
  * entries move to the end: they are a last resort, not skipped forever.
