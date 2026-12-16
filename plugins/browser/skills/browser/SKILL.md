@@ -74,6 +74,41 @@ scale curves. It cannot execute arbitrary page JavaScript; every probe has a
 selector and property only. A render fails if the preview does not expose that
 video API.
 
+Both render commands use the host GPU when `/dev/dri/renderD*` exists (ANGLE
+on Vulkan). Without it, Brave falls back to SwiftShader, which draws WebGL on
+the CPU and is about 3× slower per frame. The output JSON reports `renderer`.
+Set `BB_RENDER_GPU=0` to force the old software path. Set `"requireGpu": true`
+in a spec to fail instead of falling back.
+
+### Canvas video
+
+`bb-browser render video <spec.json>` is for canvas and WebGL films (games,
+3D scenes). It skips PNGs. The page draws each frame on the GPU, and the
+browser's WebCodecs `VideoEncoder` writes VP9 at a fixed quantizer. It is
+about 10–30× faster than `render frames` and uses far less disk.
+
+```json
+{
+  "url": "http://127.0.0.1:4173/shot.html?take=boost",
+  "width": 1920, "height": 1080, "fps": 60,
+  "start": 0, "frames": 172,
+  "canvas": "#stage",
+  "quantizer": 6,
+  "requireGpu": true,
+  "output": "out/clips/boost.webm"
+}
+```
+
+- `start` and `frames` are frame indexes. Frame `n` is `show(n / fps)`.
+- The canvas size must equal `width` × `height`. Both must be even.
+- `output` is relative to the spec. It may end in `.webm`, `.mkv`, `.mp4`,
+  `.mov` or `.ivf`.
+- `quantizer` 6 is visually lossless (about 42 dB PSNR against a PNG). Use it
+  as an edit intermediate, then encode the delivery with ffmpeg.
+- The file is tagged BT.709 limited range. Keep those tags when you encode.
+- DOM or CSS films still need `render frames`, because WebCodecs only reads
+  the canvas.
+
 ## Compact observation and guarded actions
 
 ```sh

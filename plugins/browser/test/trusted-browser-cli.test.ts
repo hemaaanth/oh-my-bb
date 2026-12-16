@@ -349,7 +349,7 @@ describe("bb-browser identity", () => {
         { time: 1 / 30, path: "out/000001.png", selector: "#stage" },
       ],
     }));
-    const result = run(["render", "frames", spec], { env: { BB_THREAD_ID: "thr_render", BB_BROWSER_BACKEND: "agent" } });
+    const result = run(["render", "frames", spec], { env: { BB_THREAD_ID: "thr_render", BB_BROWSER_BACKEND: "agent", BB_RENDER_GPU: "0" } });
     expect(result.status).toBe(0);
     expect(JSON.parse(result.stdout)).toMatchObject({ rendered: 2, viewport: { width: 1440, height: 810, scale: 2 } });
     const browser = await calls("agent-browser");
@@ -357,7 +357,9 @@ describe("bb-browser identity", () => {
     expect(session).toMatch(/^render-[0-9a-f]{16}$/);
     expect(browser.every(call => flag(call.argv, "--session") === session)).toBe(true);
     expect(browser.some(call => call.argv.includes("set") && call.argv.includes("viewport") && call.argv.includes("2"))).toBe(true);
-    expect(browser.filter(call => call.argv.includes("eval"))).toHaveLength(2);
+    // One WebGL renderer probe, then one show(time) per frame.
+    expect(browser.filter(call => call.argv.includes("eval"))).toHaveLength(3);
+    expect(browser.some(call => call.argv.join(" ").includes("--use-angle"))).toBe(false);
     expect(browser.some(call => call.argv.includes("screenshot") && call.argv.includes("#stage"))).toBe(true);
     expect(browser.at(-1)?.argv).toContain("close");
   });

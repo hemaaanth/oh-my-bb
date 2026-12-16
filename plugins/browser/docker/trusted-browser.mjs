@@ -1999,6 +1999,7 @@ function runAgentBrowser(argv, options = {}) {
     env: agentBrowserEnv(options.identity),
     stdio: options.inherit ? "inherit" : "pipe",
     timeout: options.timeoutMs,
+    maxBuffer: options.maxBuffer ?? 1024 * 1024,
   });
   if (result.error?.code === "ENOENT") fail("agent-browser is not installed");
   if (result.error) fail(`agent-browser failed: ${result.error.message}`);
@@ -3110,6 +3111,173 @@ function passthrough(argv) {
 // A render job is intentionally separate from the thread-owned interactive
 // session. It has no imported state and always tears down its Agent Browser
 // session, so frame seeking cannot resize, navigate, or capture a user's tab.
+// Runs in the page. Draws each frame through window.__video.show(time), wraps
+// the canvas in a VideoFrame and encodes it with WebCodecs. No screenshots.
+const PAGE_RECORDER = `window.__bbRecorder = {
+  start(cfg) {
+    this.chunks = []; this.error = null; this.count = 0; this.cfg = cfg;
+    this.canvas = document.querySelector(cfg.canvas);
+    if (!(this.canvas instanceof HTMLCanvasElement)) throw new Error('render video needs a canvas matching ' + cfg.canvas);
+    if (this.canvas.width !== cfg.config.width || this.canvas.height !== cfg.config.height) throw new Error('canvas is ' + this.canvas.width + 'x' + this.canvas.height + ', expected ' + cfg.config.width + 'x' + cfg.config.height);
+    this.encoder = new VideoEncoder({
+      output: chunk => { const bytes = new Uint8Array(chunk.byteLength); chunk.copyTo(bytes); this.chunks.push(bytes.toBase64()); },
+      error: error => { this.error = error; },
+    });
+    this.encoder.configure(cfg.config);
+    return true;
+  },
+  async step(times) {
+    const video = window.__video;
+    if (!video || typeof video.show !== 'function') throw new Error('window.__video.show is required');
+    for (const time of times) {
+      await video.show(time);
+      const frame = new VideoFrame(this.canvas, { timestamp: Math.round(this.count * 1e6 / this.cfg.fps), duration: Math.round(1e6 / this.cfg.fps) });
+      this.encoder.encode(frame, { keyFrame: this.count % this.cfg.gop === 0, ...this.cfg.options });
+      frame.close();
+      this.count++;
+      while (this.encoder.encodeQueueSize > 3) await new Promise(done => this.encoder.addEventListener('dequeue', done, { once: true }));
+      if (this.error) throw this.error;
+    }
+    return this.take();
+  },
+  take() { const chunks = this.chunks; this.chunks = []; return chunks; },
+  async finish() { await this.encoder.flush(); if (this.error) throw this.error; const chunks = this.take(); this.encoder.close(); return chunks; },
+};`;
+
+function ivfFile(chunks, width, height, fps) {
+  const header = Buffer.alloc(32);
+  header.write("DKIF", 0); header.writeUInt16LE(0, 4); header.writeUInt16LE(32, 6); header.write("VP90", 8);
+  header.writeUInt16LE(width, 12); header.writeUInt16LE(height, 14);
+  header.writeUInt32LE(fps, 16); header.writeUInt32LE(1, 20); header.writeUInt32LE(chunks.length, 24);
+  const parts = [header];
+  chunks.forEach((chunk, index) => {
+    const frame = Buffer.alloc(12);
+    frame.writeUInt32LE(chunk.length, 0); frame.writeBigUInt64LE(BigInt(index), 4);
+    parts.push(frame, chunk);
+  });
+  return Buffer.concat(parts);
+}
+
+function renderVideo(args) {
+  if (args.length !== 2) fail("usage: bb-browser render video <spec.json>");
+  const specPath = resolve(args[1]);
+  let spec;
+  try { spec = JSON.parse(readFileSync(specPath, "utf8")); }
+  catch { fail("render spec must be valid JSON"); }
+  if (!spec || typeof spec !== "object" || Array.isArray(spec)) fail("render spec must be an object");
+  let url;
+  try { url = new URL(spec.url); } catch { fail("render spec needs an absolute url"); }
+  if (!/^https?:$/.test(url.protocol)) fail("render url must use http or https");
+  const { width, height } = spec;
+  if (!Number.isInteger(width) || !Number.isInteger(height) || width < 16 || height < 16 || width > 7680 || height > 4320 || width % 2 || height % 2) {
+    fail("render video needs even integer width and height");
+  }
+  const fps = spec.fps ?? 60;
+  const first = spec.start ?? 0;
+  const count = spec.frames;
+  if (!Number.isInteger(fps) || fps < 1 || fps > 240) fail("render video fps must be an integer from 1 through 240");
+  if (!Number.isInteger(first) || first < 0) fail("render video start must be a frame index");
+  if (!Number.isInteger(count) || count < 1 || count > 100_000) fail("render video frames must be a count from 1 through 100000");
+  if (typeof spec.output !== "string" || !/\.(webm|mkv|mp4|mov|ivf)$/i.test(spec.output)) fail("render video output must end in .webm, .mkv, .mp4, .mov or .ivf");
+  const output = resolve(dirname(specPath), spec.output);
+  const quantizer = spec.quantizer ?? 6;
+  if (!Number.isInteger(quantizer) || quantizer < 0 || quantizer > 63) fail("render video quantizer must be 0 through 63");
+  const batch = spec.batch ?? 15;
+  if (!Number.isInteger(batch) || batch < 1 || batch > 120) fail("render video batch must be 1 through 120");
+  const canvas = typeof spec.canvas === "string" && spec.canvas ? spec.canvas : "canvas";
+  const session = openRenderSession(url, { width, height, scale: 1 }, spec.requireGpu === true);
+  const chunks = [];
+  const began = Date.now();
+  const take = (result) => {
+    let value;
+    try { value = JSON.parse(result.stdout); } catch { fail("render video returned invalid data"); }
+    const list = Array.isArray(value) ? value : value?.data?.result ?? value?.result;
+    if (!Array.isArray(list)) fail("render video returned invalid data");
+    for (const chunk of list) chunks.push(Buffer.from(chunk, "base64"));
+  };
+  try {
+    session.call(["eval", `${PAGE_RECORDER}; true`]);
+    // VP9 with a fixed quantizer: the only software WebCodecs mode with
+    // constant quality. Chromium encodes canvas pixels as BT.709 limited range.
+    const config = { codec: "vp09.00.41.08", width, height, framerate: fps, bitrateMode: "quantizer", latencyMode: "quality" };
+    session.call(["eval", `window.__bbRecorder.start(${JSON.stringify({ config, options: { vp9: { quantizer } }, fps, gop: fps * 2, canvas })})`]);
+    for (let index = 0; index < count; index += batch) {
+      const times = [];
+      for (let frame = index; frame < Math.min(count, index + batch); frame++) times.push((first + frame) / fps);
+      take(session.call(["eval", `window.__bbRecorder.step(${JSON.stringify(times)})`], 512 * 1024 * 1024));
+    }
+    take(session.call(["eval", "window.__bbRecorder.finish()"], 512 * 1024 * 1024));
+  } finally {
+    session.close();
+  }
+  if (chunks.length !== count) fail(`render video encoded ${chunks.length} of ${count} frames`);
+  mkdirSync(dirname(output), { recursive: true });
+  const ivf = /\.ivf$/i.test(output) ? output : `${output}.bb-render-${process.pid}.ivf`;
+  writeFileSync(ivf, ivfFile(chunks, width, height, fps));
+  if (ivf !== output) {
+    const temporary = output.replace(/(\.[^.]+)$/, `.bb-render-${process.pid}$1`);
+    const muxed = spawnSync("ffmpeg", ["-hide_banner", "-nostdin", "-v", "error", "-y", "-i", ivf, "-c", "copy",
+      "-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", temporary], { encoding: "utf8", timeout: 300_000 });
+    rmSync(ivf, { force: true });
+    if (muxed.error?.code === "ENOENT") fail("render video needs ffmpeg on PATH for this container; use .ivf to skip it");
+    if (muxed.status !== 0) { rmSync(temporary, { force: true }); fail(`render video mux failed: ${String(muxed.stderr).trim().slice(-300)}`); }
+    renameSync(temporary, output);
+  }
+  const seconds = (Date.now() - began) / 1000;
+  console.log(JSON.stringify({ rendered: count, width, height, fps, codec: "vp9", quantizer, renderer: session.renderer, seconds, output }));
+  return 0;
+}
+
+// A disposable, signed-out Brave on the host GPU, shared by render frames and
+// render video.
+function openRenderSession(url, viewport, requireGpu) {
+  const base = verifiedIdentity();
+  if (base.backend === "existing") fail("render jobs never attach to a regular Brave profile");
+  const session = `render-${randomBytes(8).toString("hex")}`;
+  const identity = { ...base, backend: "agent", state: null, namespace: `bb-render-${randomBytes(8).toString("hex")}` };
+  // Headless Brave falls back to SwiftShader, which draws WebGL on the CPU at
+  // seconds per frame. Use the host GPU when it has a render node.
+  const gpu = env.BB_RENDER_GPU !== "0" && hasRenderNode();
+  const browserArgs = gpu ? ["--use-angle=vulkan", "--enable-features=Vulkan", "--ignore-gpu-blocklist"] : [];
+  const call = (operation, maxBuffer) => {
+    const result = agentBrowser(identity, ["--session", session, ...operation], { includeState: false, timeoutMs: 90_000, browserArgs, maxBuffer });
+    if (result.status !== 0) {
+      const detail = String(result.stderr || result.stdout || result.error?.message || "").trim().split("\n").slice(-3).join(" | ");
+      fail(`render ${operation[0]} failed${detail ? `: ${detail.slice(0, 500)}` : ""}`);
+    }
+    return result;
+  };
+  const close = () => agentBrowser(identity, ["--session", session, "close"], { includeState: false, timeoutMs: 30_000 });
+  try {
+    call(["open", url.href]);
+    call(["set", "viewport", String(viewport.width), String(viewport.height), String(viewport.scale)]);
+    const renderer = webglRenderer(call);
+    if (/swiftshader|llvmpipe|softpipe/i.test(renderer)) {
+      if (requireGpu) fail(`render needs a GPU but WebGL uses ${renderer}`);
+      process.stderr.write(`bb-browser render: WebGL is software (${renderer}); canvas and WebGL frames will be slow\n`);
+    }
+    return { call, close, renderer };
+  } catch (error) {
+    close();
+    throw error;
+  }
+}
+
+function hasRenderNode() {
+  try { return readdirSync("/dev/dri").some(name => name.startsWith("renderD")); } catch { return false; }
+}
+
+function webglRenderer(call) {
+  const result = call(["eval", `(() => { const gl = document.createElement('canvas').getContext('webgl2') || document.createElement('canvas').getContext('webgl'); if (!gl) return 'none'; const info = gl.getExtension('WEBGL_debug_renderer_info'); return String(gl.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER)); })()`]);
+  try {
+    const output = JSON.parse(result.stdout);
+    if (typeof output === "string") return output;
+    return String(output?.data?.result ?? output?.result ?? "unknown");
+  } catch {
+    return String(result.stdout || "unknown").trim().replace(/^"|"$/g, "");
+  }
+}
+
 function renderFrames(args) {
   if (args.length !== 2 || args[0] !== "frames") {
     fail("usage: bb-browser render frames <spec.json>");
@@ -3159,15 +3327,8 @@ function renderFrames(args) {
     });
     trace = { path: resolve(dirname(specPath), spec.trace.path), probes };
   }
-  const base = verifiedIdentity();
-  if (base.backend === "existing") fail("render jobs never attach to a regular Brave profile");
-  const session = `render-${randomBytes(8).toString("hex")}`;
-  const identity = { ...base, backend: "agent", state: null, namespace: `bb-render-${randomBytes(8).toString("hex")}` };
-  const call = (operation) => {
-    const result = agentBrowser(identity, ["--session", session, ...operation], { includeState: false, timeoutMs: 90_000 });
-    if (result.status !== 0) fail(`render ${operation[0]} failed`);
-    return result;
-  };
+  const session = openRenderSession(url, viewport, spec.requireGpu === true);
+  const { call, renderer } = session;
   const show = (time) => call(["eval", `(() => { const video = window.__video; if (!video || typeof video.show !== 'function') throw new Error('window.__video.show is required'); return video.show(${JSON.stringify(time)}); })()`]);
   const measure = (selector, property) => {
     const result = call(["eval", `(() => { const video = window.__video; if (!video || typeof video.get !== 'function') throw new Error('window.__video.get is required for trace capture'); return video.get(${JSON.stringify(selector)}, ${JSON.stringify(property)}); })()`]);
@@ -3191,8 +3352,6 @@ function renderFrames(args) {
     renameSync(temporary, path);
   };
   try {
-    call(["open", url.href]);
-    call(["set", "viewport", String(viewport.width), String(viewport.height), String(viewport.scale)]);
     const measurements = [];
     for (const frame of frames) {
       show(frame.time);
@@ -3204,9 +3363,9 @@ function renderFrames(args) {
     }
     if (trace) writeFileSync(trace.path, `${JSON.stringify({ viewport, frames: measurements }, null, 2)}\n`, { mode: 0o600 });
   } finally {
-    agentBrowser(identity, ["--session", session, "close"], { includeState: false, timeoutMs: 30_000 });
+    session.close();
   }
-  console.log(JSON.stringify({ rendered: frames.length, viewport, ...(clip ? { clip } : {}), ...(trace ? { trace: trace.path } : {}), paths: frames.map(frame => frame.path) }));
+  console.log(JSON.stringify({ rendered: frames.length, viewport, renderer, ...(clip ? { clip } : {}), ...(trace ? { trace: trace.path } : {}), paths: frames.map(frame => frame.path) }));
   return 0;
 }
 
@@ -3226,6 +3385,7 @@ const USAGE = `bb-browser — Brave through agent-browser with a pinned identity
   bb-browser state save <name>                save the running browser's state
   bb-browser state list | rm <name>
   bb-browser render frames <spec.json>       deterministic, isolated Brave frame capture
+  bb-browser render video <spec.json>        canvas to VP9 video on the GPU with WebCodecs
   bb-browser profiles list | archive <id> [--apply] | cleanup <id> [--apply]
   bb-browser provision < settings.json        used by the sandboxes plugin
 
@@ -3558,7 +3718,7 @@ function main(argv) {
     case "state":
       return stateCommand(rest);
     case "render":
-      return renderFrames(rest);
+      return rest[0] === "video" ? renderVideo(rest) : renderFrames(rest);
     case "provision":
       return provision(readFileSync(0, "utf8"));
     case "egress": {
