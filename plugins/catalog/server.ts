@@ -1053,6 +1053,26 @@ export default async function plugin(bb: BbPluginApi) {
     });
   }
 
+  async function runBounded<T, R>(
+    items: readonly T[],
+    concurrency: number,
+    worker: (item: T) => Promise<R>,
+  ): Promise<Array<R | null>> {
+    const results: Array<R | null> = new Array(items.length).fill(null);
+    let nextIndex = 0;
+    const workers = Math.min(concurrency, items.length);
+    await Promise.all(
+      Array.from({ length: workers }, async () => {
+        while (!disposeController.signal.aborted) {
+          const index = nextIndex++;
+          if (index >= items.length) break;
+          results[index] = await worker(items[index]!);
+        }
+      }),
+    );
+    return results;
+  }
+
   /**
    * Project checkouts plus every ready worktree bb knows about, on machines that
    * are reachable right now. A sleeping sandbox is projected when it comes back
@@ -1068,8 +1088,9 @@ export default async function plugin(bb: BbPluginApi) {
       }
     }
     const threads = await bb.sdk.threads.list({ limit: 500 });
-    for (const environmentId of new Set(threads.map((thread) => thread.environmentId).filter((id): id is string => id !== null))) {
-      const workspace = await readyWorkspace(environmentId);
+    const envIds = [...new Set(threads.map((thread) => thread.environmentId).filter((id): id is string => id !== null))];
+    const resolved = await runBounded(envIds, 6, (environmentId) => readyWorkspace(environmentId));
+    for (const workspace of resolved) {
       if (workspace && connected.has(workspace.hostId)) {
         const key = `${workspace.hostId}:${workspace.path}`;
         // A legacy or manually selected environment can point at a checkout
@@ -1110,18 +1131,23 @@ export default async function plugin(bb: BbPluginApi) {
     const machine = config.primaryHostId ? await projectMachine(config.primaryHostId, null) : null;
     const report: ProjectionReport = { machine: { skillCount: machine?.skillCount ?? 0, roots: machine?.roots ?? [] }, workspaces: [] };
     const now = Date.now();
+    const eligible: Workspace[] = [];
     for (const workspace of await workspaces()) {
-      if (disposeController.signal.aborted) break;
       const cacheKey = `${workspace.hostId}:${workspace.path}`;
       const blockedUntil = missingWorkspaceCooldown.get(cacheKey) ?? 0;
       if (reason !== "cli" && now < blockedUntil) continue;
+      eligible.push(workspace);
+    }
+    const projected = await runBounded(eligible, 4, async (workspace) => {
+      if (disposeController.signal.aborted) return null;
+      const cacheKey = `${workspace.hostId}:${workspace.path}`;
+      const blockedUntil = missingWorkspaceCooldown.get(cacheKey) ?? 0;
       try {
         const outcome = await projectWorkspace(workspace);
         missingWorkspaceCooldown.delete(cacheKey);
-        report.workspaces.push({ path: workspace.path, skillCount: outcome.skillCount, error: null });
+        return { path: workspace.path, skillCount: outcome.skillCount, error: null };
       } catch (error) {
         const errText = message(error);
-        report.workspaces.push({ path: workspace.path, skillCount: 0, error: errText });
         if (isMissingPathError(error)) {
           missingWorkspaceCooldown.set(cacheKey, now + WORKSPACE_ENOENT_COOLDOWN_MS);
           if (now >= blockedUntil) {
@@ -1130,7 +1156,11 @@ export default async function plugin(bb: BbPluginApi) {
         } else {
           bb.log.warn(`Could not project Executor skills into ${workspace.path}: ${errText}`);
         }
+        return { path: workspace.path, skillCount: 0, error: errText };
       }
+    });
+    for (const entry of projected) {
+      if (entry) report.workspaces.push(entry);
     }
     const reached = report.workspaces.filter((workspace) => workspace.error === null).length;
     if (!disposeController.signal.aborted) {

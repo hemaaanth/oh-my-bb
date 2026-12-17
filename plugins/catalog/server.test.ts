@@ -197,4 +197,79 @@ describe("Catalog native capability availability", () => {
     expect(await harness.behavior.callRpc("legacyAssignments", null)).toEqual({ assignments: [] });
     await harness.lifecycle.dispose();
   });
+
+  it("discovers and projects multiple workspaces with bounded concurrency while keeping cooldowns", async () => {
+    const executor = fakeExecutor({
+      connections: ["shared"],
+      skills: { shared: [{ app: "docs", appName: "Docs", name: "review", description: "Review" }] },
+    });
+    vi.stubGlobal("fetch", executor.fetcher);
+    let inFlightEnvGets = 0;
+    let maxEnvGets = 0;
+    let inFlightProjReads = 0;
+    let maxProjReads = 0;
+    const host = createFakePluginHost({
+      pluginId: "catalog",
+      settings: { executorUrl: "https://executor.test", executorApiKey: "exp_test" },
+      sdk: {
+        system: { config: async () => ({ primaryHostId: null, dataDir: "/tmp/bb-test", serverUrl: "http://127.0.0.1:38886", serverAccess: { effectiveUrl: null } }) as never },
+        hosts: { list: async () => [{ id: "host_1", status: "connected" }] as never },
+        files: {
+          mkdir: async ({ rootPath }: { rootPath?: string }) => {
+            if (rootPath?.includes("/ws_missing/")) throw new Error("ENOENT: missing dir");
+            return undefined as never;
+          },
+          remove: async () => undefined as never,
+          read: async ({ path }: { path: string }) => {
+            if (path.endsWith("/catalog-manifest.json") && path.includes("/ws_")) {
+              inFlightProjReads += 1;
+              maxProjReads = Math.max(maxProjReads, inFlightProjReads);
+              await new Promise((resolve) => setTimeout(resolve, 15));
+              inFlightProjReads -= 1;
+            }
+            throw new Error("ENOENT: no such file");
+          },
+          write: async () => ({ outcome: "written", sha256: "x", sizeBytes: 1 } as never),
+        },
+        threads: {
+          list: async () => ["e1", "e2", "e3", "e4", "e5", "e6", "e7"].map((environmentId, i) =>
+            makeThreadResponse({ id: `t_${i}`, environmentId }),
+          ),
+        },
+        environments: {
+          get: async ({ environmentId }: { environmentId: string }) => {
+            inFlightEnvGets += 1;
+            maxEnvGets = Math.max(maxEnvGets, inFlightEnvGets);
+            await new Promise((resolve) => setTimeout(resolve, 15));
+            inFlightEnvGets -= 1;
+            return {
+              id: environmentId,
+              hostId: "host_1",
+              path: environmentId === "e7" ? "/ws_missing/proj" : `/ws_${environmentId}/proj`,
+              projectId: "proj_one",
+              status: "ready",
+            } as never;
+          },
+        },
+        projects: {
+          list: async () => [{ id: "proj_one", kind: "standard" as const, name: "one", gitRemoteUrl: null, createdAt: 1, updatedAt: 1, sources: [] }],
+        },
+      },
+    });
+    await plugin(host.bb);
+    await signIn(host.harness, executor, "shared");
+    await host.harness.behavior.runCli(["executor", "use", "shared", "--project", "one"]);
+    maxEnvGets = 0;
+    maxProjReads = 0;
+
+    const cli = await host.harness.behavior.runCli(["project"]);
+    expect(cli.exitCode).toBe(0);
+    expect(maxEnvGets).toBeGreaterThan(1);
+    expect(maxEnvGets).toBeLessThanOrEqual(6);
+    expect(maxProjReads).toBeGreaterThan(1);
+    expect(maxProjReads).toBeLessThanOrEqual(4);
+    expect(cli.stdout).toContain("/ws_e1/proj\t1 project skills");
+    expect(cli.stdout).toContain("/ws_missing/proj\tENOENT: missing dir");
+    await host.harness.lifecycle.dispose();
+  });
 });
