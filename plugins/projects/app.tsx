@@ -1,12 +1,20 @@
-import { definePluginApp } from "@get-bb/plugin-sdk/app";
+import { definePluginApp, experimental_lazy } from "@get-bb/plugin-sdk/app";
 import { ProjectRouterBanner } from "./project-router-ui";
-import { PreferencesSettings } from "./settings";
-import {
-  ProjectsSettings,
-  GroupsSettings,
-  MoreSettings,
-} from "./project-settings";
 import { registerScriptsApp } from "./scripts-runtime/app";
+
+const LazyPreferencesSettings = experimental_lazy(() =>
+  import("./settings").then((mod) => ({ default: mod.PreferencesSettings })),
+);
+const LazyGroupsSettings = experimental_lazy(() =>
+  import("./project-settings").then((mod) => ({ default: mod.GroupsSettings })),
+);
+const LazyProjectsSettings = experimental_lazy(() =>
+  import("./project-settings").then((mod) => ({ default: mod.ProjectsSettings })),
+);
+const LazyMoreSettings = experimental_lazy(() =>
+  import("./project-settings").then((mod) => ({ default: mod.MoreSettings })),
+);
+
 export default definePluginApp((app) => {
   app.composer.customize({
     id: "jev-project-router",
@@ -21,10 +29,10 @@ export default definePluginApp((app) => {
   });
   app.slots.settingsSection({
     id: "preferences",
-    component: PreferencesSettings,
+    component: LazyPreferencesSettings,
   });
-  app.slots.settingsSection({ id: "groups", component: GroupsSettings });
-  app.slots.settingsSection({ id: "projects", component: ProjectsSettings });
-  app.slots.settingsSection({ id: "more", component: MoreSettings });
+  app.slots.settingsSection({ id: "groups", component: LazyGroupsSettings });
+  app.slots.settingsSection({ id: "projects", component: LazyProjectsSettings });
+  app.slots.settingsSection({ id: "more", component: LazyMoreSettings });
   registerScriptsApp(app);
 });
