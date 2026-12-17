@@ -52,4 +52,32 @@ export const specTools: ToolSpec[] = [
     outputSchema: obj({ environments: list(obj({ id: str, name: str, branch: str, base: str, status: str, updatedAt: str })) }),
     annotations: { readOnlyHint: true },
   },
+  {
+    name: "kv_get",
+    description: "Read a saved JSON value by key for this thread or project.",
+    inputSchema: { type: "object", properties: { key: str, scope: { type: "string", enum: ["thread", "project"], description: "Scope: thread (default) or project." } }, required: ["key"] },
+    outputSchema: obj({ key: str, scope: str, found: bool, value: {}, updatedAt: { type: ["string", "null"] } }),
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: "kv_list",
+    description: "List saved key-value entries in this thread or project, newest first.",
+    inputSchema: { type: "object", properties: { prefix: str, scope: { type: "string", enum: ["thread", "project"], description: "Scope: thread (default) or project." }, limit: num } },
+    outputSchema: obj({ scope: str, items: list(obj({ key: str, value: {}, updatedAt: str })), total: num }),
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: "kv_set",
+    description: "Save a JSON value (up to 64 KB) under a key for this thread or project. Use via Mutation().",
+    inputSchema: { type: "object", properties: { key: str, value: {}, scope: { type: "string", enum: ["thread", "project"], description: "Scope: thread (default) or project." } }, required: ["key", "value"] },
+    outputSchema: obj({ ok: bool, key: str, scope: str, updatedAt: str }),
+    annotations: { readOnlyHint: false },
+  },
+  {
+    name: "kv_delete",
+    description: "Delete a saved key from this thread or project KV store. Use via Mutation().",
+    inputSchema: { type: "object", properties: { key: str, scope: { type: "string", enum: ["thread", "project"], description: "Scope: thread (default) or project." } }, required: ["key"] },
+    outputSchema: obj({ ok: bool, key: str, scope: str, deleted: bool }),
+    annotations: { readOnlyHint: false },
+  },
 ];

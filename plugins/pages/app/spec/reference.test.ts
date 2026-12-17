@@ -3,11 +3,12 @@ import { specReference } from "./reference.js";
 import { checkOpenUi } from "../../server/spec/check.js";
 
 describe("agent reference", () => {
-  it("keeps generated actions read-only and avoids fabricated source data", () => {
+  it("documents KV-scoped mutations and avoids fabricated source data", () => {
     const reference = specReference()["openui.md"]!;
-    expect(reference).not.toContain("Mutation(");
+    expect(reference).toContain("Mutation(");
+    expect(reference).toContain("kv_set");
     expect(reference).not.toContain("realistic mock data");
-    expect(reference).toContain("@Run(queryRef)");
+    expect(reference).toContain("@Run(ref)");
     expect(reference).toContain("explain the missing source");
   });
 

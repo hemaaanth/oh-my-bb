@@ -100,6 +100,14 @@ in bb-plugins. Copyright (c) 2026 Hemanth. MIT License.
 
 - License: `licenses/bb-plugins-MIT.txt`
 
+## Sucrase
+
+Pages compiles inline TSX apps (`ReactApp` and ```` ```pages-tsx ```` fences) in
+chat and on the server with Sucrase 3.35.1. Copyright (c) 2012-2024 Alan Pierce.
+MIT License.
+
+- Source: https://github.com/alangpierce/sucrase
+
 ## Package dependencies
 
 Other runtime and development dependencies are installed from npm and retain

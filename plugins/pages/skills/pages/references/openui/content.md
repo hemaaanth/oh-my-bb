@@ -66,6 +66,24 @@ Three numbers:
 root = Stats([Stat("Signups", 1240, "+12%", "up"), Stat("Churn", "2.1%", "+0.4%", "down"), Stat("Due", "Fri")])
 ```
 
+## Delta
+
+`Delta(label: string, before: number, after: number, unit?: string, better?: "higher" | "lower" | "neutral")`
+
+Before/after numeric delta card. Computes change amount and %; better is "higher" (default), "lower", or "neutral".
+
+Latency drop:
+
+```openui-lang
+root = Delta("API p95", 340, 215, "ms", "lower")
+```
+
+Revenue lift:
+
+```openui-lang
+root = Stack([Delta("ARR", 42000, 51400, "$", "higher"), Delta("Churn", 3.4, 2.8, "%", "lower")], "row")
+```
+
 ## Badge
 
 `Badge(text: string, tone?: "neutral" | "info" | "success" | "warning" | "danger")`

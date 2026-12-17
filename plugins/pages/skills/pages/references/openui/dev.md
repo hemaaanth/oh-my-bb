@@ -221,3 +221,63 @@ From a HAR file:
 data = Query("file", {path: "/tmp/shop.har"}, {data: null})
 root = Waterfall(data.data, "Page load")
 ```
+
+## ContextMeter
+
+`ContextMeter(used: number, limit: number, segments?: {label: string, value: number, tone?: "neutral" | "info" | "success" | "warning" | "danger"}[], label?: string)`
+
+Token context or quota meter with optional labeled breakdown segments (System, History, Tools). Shows usage % and warns above 75% / 90%.
+
+Token budget:
+
+```openui-lang
+root = ContextMeter(148200, 200000, [{label: "System", value: 14000, tone: "info"}, {label: "History", value: 98200, tone: "success"}, {label: "Files", value: 36000, tone: "warning"}], "Claude context")
+```
+
+## HttpExchange
+
+`HttpExchange(method: string, url: string, status?: number, request?: {headers?: Record<string, string | number>, body?: any}, response?: {headers?: Record<string, string | number>, body?: any}, ms?: number)`
+
+HTTP request/response inspector. Masks auth/cookie/key headers by default, formats JSON bodies, and includes Copy as curl.
+
+POST JSON:
+
+```openui-lang
+root = HttpExchange("POST", "https://api.example.com/v1/orders", 201, {headers: {"Authorization": "Bearer secret-token", "Content-Type": "application/json"}, body: {plan: "pro"}}, {headers: {"X-Request-Id": "req_91a"}, body: {id: "ord_42", status: "active"}}, 142)
+```
+
+## AnnotatedCode
+
+`AnnotatedCode(code: string, notes: {line: number, endLine?: number, title?: string, text: string, tone?: "neutral" | "info" | "success" | "warning" | "danger"}[], language?: string, file?: string)`
+
+Code with line-pinned callout notes and Next/Prev tour controls. line/endLine are 1-based inclusive line numbers.
+
+Middleware check:
+
+```openui-lang
+root = AnnotatedCode("export function auth(req) {\n  const tok = req.headers.get(\"authorization\");\n  if (!tok) return new Response(null, { status: 401 });\n  return next(req);\n}", [{line: 2, title: "Token extraction", text: "Reads bearer header cleanly."}, {line: 3, title: "Fail closed", text: "Returns 401 when header is absent.", tone: "success"}], "ts", "src/auth.ts")
+```
+
+## SchemaDiff
+
+`SchemaDiff(changes: {table: string, op: "create" | "alter" | "drop", columns?: {op: "add" | "drop" | "alter" | "rename", name: string, to?: string, type?: string, fromType?: string, nullable?: boolean, breaking?: boolean}[], indexes?: {op: "add" | "drop", name: string, columns?: string[]}[]}[], title?: string)`
+
+SQL/DB migration diff per table (create/alter/drop) with column type changes and Breaking badges on destructive changes.
+
+Users migration:
+
+```openui-lang
+root = SchemaDiff([{table: "users", op: "alter", columns: [{op: "add", name: "role", type: "text", nullable: false}, {op: "alter", name: "plan", fromType: "text", type: "varchar(32)"}, {op: "drop", name: "legacy_id", type: "int"}]}], "0042_user_roles.sql")
+```
+
+## Regex
+
+`Regex(pattern: string, flags?: string, samples?: string[], title?: string)`
+
+Interactive regular expression tester with match highlighting, capture groups, and ReDoS timeout protection.
+
+Semantic tag:
+
+```openui-lang
+root = Regex("([a-z-]+)/v(\\d+\\.\\d+\\.\\d+)", "g", ["pages/v0.8.3", "invalid-tag", "catalog/v1.2.0"], "Release tags")
+```

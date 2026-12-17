@@ -55,13 +55,13 @@ export function PagesSetup() {
       </section>
       <section className="space-y-2 py-3">
         <h2 className="font-medium">Maps and web lookups</h2>
-        <p className="text-muted-foreground">A Mapbox token adds map tiles. Without it, maps show places on a blank grid. Web lookups fetch tiles from Mapbox, place names from Photon, photos from Wikimedia Commons, and linked images through the Pages server.</p>
+        <p className="text-muted-foreground">A Mapbox token switches maps to Mapbox tiles. Without it, maps use free OpenStreetMap tiles. Web lookups fetch tiles from OpenStreetMap or Mapbox, place names from Photon, photos from Wikimedia Commons, and linked images through the Pages server.</p>
         <p className="text-muted-foreground">Turn off Web lookups in Configuration to stop these fetches. Published pages keep the data saved when they were published.</p>
         <UrlLink href="https://account.mapbox.com/access-tokens/" className={`inline-flex items-center gap-1 text-xs underline underline-offset-2 ${focusRing}`}>Manage Mapbox tokens<Icon name="ExternalLink" aria-hidden className="size-3" /></UrlLink>
       </section>
       <section className="space-y-2 py-3">
         <h2 className="font-medium">Charts</h2>
-        <p className="text-muted-foreground">Pages includes Highcharts. You must obtain the license your use requires. Installing Pages does not grant one.</p>
+        <p className="text-muted-foreground">OpenUI charts draw with Pages' built-in MIT SVG renderer with no license required. Only legacy HTML pages using &lt;figure class="chart"&gt; load the bundled Highcharts runtime, which requires your own Highcharts license.</p>
         <UrlLink href="https://www.highcharts.com/license" className={`inline-flex items-center gap-1 text-xs underline underline-offset-2 ${focusRing}`}>Highcharts licensing<Icon name="ExternalLink" aria-hidden className="size-3" /></UrlLink>
       </section>
     </div>

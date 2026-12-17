@@ -17,7 +17,7 @@ export type WebMethod = (typeof WEB_METHODS)[number];
 
 const DAY_MS = 86_400_000;
 // Mapbox's own cache headers keep tiles 12 hours.
-const TTL = { tile: DAY_MS / 2, image: 7 * DAY_MS, found: 30 * DAY_MS, miss: DAY_MS };
+const TTL = { tile: DAY_MS / 2, osmTile: 7 * DAY_MS, image: 7 * DAY_MS, found: 30 * DAY_MS, miss: DAY_MS };
 const CACHE_BYTES = 64 * 1024 * 1024;
 const ROW_OVERHEAD = 256;
 /** Photon is fair-use; one request a second keeps well inside it. */
@@ -26,6 +26,7 @@ export const MAX_TILE_ZOOM = 19;
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 
 const MAPBOX = new Set(["api.mapbox.com"]);
+const OSM = new Set(["tile.openstreetmap.org"]);
 const PHOTON = new Set(["photon.komoot.io"]);
 const COMMONS = new Set(["commons.wikimedia.org"]);
 const WIKI = new Set(["en.wikipedia.org", "commons.wikimedia.org"]);
@@ -148,6 +149,7 @@ function lookup<T>(bb: BbPluginApi, key: string, fetch: () => Promise<{ value: T
 const normalize = (value: string) => value.trim().replace(/\s+/g, " ").toLowerCase();
 const dataUrl = (mime: string, body: Buffer) => `data:${mime};base64,${body.toString("base64")}`;
 const isDataUrl = (value: unknown): value is { dataUrl: string } => typeof (value as { dataUrl?: unknown } | null)?.dataUrl === "string";
+const isTile = (value: unknown): value is { dataUrl: string; provider?: "mapbox" | "osm" } => isDataUrl(value);
 const parseJson = (body: Buffer): unknown => { try { return JSON.parse(body.toString("utf8")); } catch { return undefined; } };
 
 async function get(url: string, options: GetOptions, what: string) {
@@ -219,14 +221,21 @@ function parse<T extends z.ZodType>(schema: T, input: unknown): z.infer<T> {
 
 async function tile(bb: BbPluginApi, input: unknown, token: string) {
   const { z: zoom, x, y, theme } = parse(inputs.tile, input);
-  if (!token) throw new SpecError("Map tiles need a Mapbox token. Add one in the Pages settings.");
+  if (!token) {
+    // OpenStreetMap uses a single style; the client tints dark maps and tiles stay cached longer under OSM's usage rules.
+    return lookup(bb, `tile:osm:${zoom}/${x}/${y}`, async () => {
+      const fetched = await limits.tile(() => get(`https://tile.openstreetmap.org/${zoom}/${x}/${y}.png`, { accept: "image/png", maxBytes: 1024 * 1024, timeoutMs: 15_000, hosts: OSM }, "The map tile didn't load"));
+      if (sniffImage(fetched.body) !== "image/png") throw new SpecError("The map tile didn't load.");
+      return { value: { dataUrl: dataUrl("image/png", fetched.body), provider: "osm" as const }, ttl: TTL.osmTile };
+    }, isTile);
+  }
   const style = theme === "dark" ? "dark-v11" : "light-v11";
   return lookup(bb, `tile:mapbox:${style}/${zoom}/${x}/${y}`, async () => {
     // 256 keeps the usual z/x/y grid; @2x makes each tile 512px for sharp screens.
     const fetched = await limits.tile(() => get(`https://api.mapbox.com/styles/v1/mapbox/${style}/tiles/256/${zoom}/${x}/${y}@2x?access_token=${encodeURIComponent(token)}`, { accept: "image/png", maxBytes: 1024 * 1024, timeoutMs: 15_000, hosts: MAPBOX }, "The map tile didn't load"));
     if (sniffImage(fetched.body) !== "image/png") throw new SpecError("The map tile didn't load.");
     return { value: { dataUrl: dataUrl("image/png", fetched.body) }, ttl: TTL.tile };
-  }, isDataUrl);
+  }, isTile);
 }
 
 async function geocode(bb: BbPluginApi, input: unknown): Promise<Located> {

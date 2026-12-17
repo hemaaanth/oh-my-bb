@@ -5,8 +5,10 @@ import { z } from "zod";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { ExperimentalLiveFileTarget } from "@get-bb/plugin-sdk/app";
 import { FileSourceError, containedPath, relativePath, storageRoot, workspaceRoot } from "../files.js";
+import { REALTIME_CHANNEL } from "../../contract.js";
 import { parseFile } from "./data-parse.js";
 import { SpecError } from "./errors.js";
+import { createLiveStore, type KvScope } from "./live-store.js";
 
 /** `roots` limits Query("file") to these roots; by default it reads the workspace, thread storage, and /tmp. */
 export type ToolCall = { threadId?: string; tool: string; args: Record<string, unknown>; roots?: readonly ReadRoot[] };
@@ -93,13 +95,23 @@ const githubPullRequestsSchema = z.record(
   ]),
 );
 
-const TOOLS: Record<string, (sdk: Sdk, threadId: string, args: Record<string, unknown>, roots?: readonly ReadRoot[]) => Promise<unknown>> = {
-  file: (sdk, threadId, args, roots) => readFile(sdk, threadId, args.path, roots),
-  asset: (sdk, threadId, args, roots) => readAsset(sdk, threadId, args.path, roots),
-  read_text: (sdk, threadId, args, roots) => readText(sdk, threadId, args.path, roots),
-  file_target: (sdk, threadId, args) => fileTarget(sdk, threadId, args.path),
-  changes: changes,
-  commits: async (sdk, threadId, args) => {
+async function kvTarget(bb: BbPluginApi, threadId: string, rawScope: unknown): Promise<{ scope: KvScope; scopeId: string }> {
+  if (rawScope === undefined || rawScope === "thread") return { scope: "thread", scopeId: threadId };
+  if (rawScope === "project") {
+    const thread = await bb.sdk.threads.get({ threadId });
+    return { scope: "project", scopeId: thread.projectId };
+  }
+  throw new SpecError('KV scope must be "thread" or "project".');
+}
+
+const TOOLS: Record<string, (bb: BbPluginApi, threadId: string, args: Record<string, unknown>, roots?: readonly ReadRoot[]) => Promise<unknown>> = {
+  file: (bb, threadId, args, roots) => readFile(bb.sdk, threadId, args.path, roots),
+  asset: (bb, threadId, args, roots) => readAsset(bb.sdk, threadId, args.path, roots),
+  read_text: (bb, threadId, args, roots) => readText(bb.sdk, threadId, args.path, roots),
+  file_target: (bb, threadId, args) => fileTarget(bb.sdk, threadId, args.path),
+  changes: (bb, threadId) => changes(bb.sdk, threadId),
+  commits: async (bb, threadId, args) => {
+    const sdk = bb.sdk;
     const env = await environmentOf(sdk, threadId);
     const status = await sdk.plugins.callRpc({
       pluginId: "bb--git",
@@ -112,7 +124,8 @@ const TOOLS: Record<string, (sdk: Sdk, threadId: string, args: Record<string, un
     const commits = (mergeBase?.commits ?? []).slice(0, limitOf(args.limit, 20, 100)).map((commit) => ({ sha: commit.sha, shortSha: commit.shortSha, subject: commit.subject, author: commit.authorName, date: iso(commit.authoredAt) }));
     return { branch: branch.currentBranch ?? env.branchName ?? "", base: mergeBase?.mergeBaseBranch ?? branch.defaultBranch ?? "", ahead: mergeBase?.aheadCount ?? 0, behind: mergeBase?.behindCount ?? 0, commits };
   },
-  pull_request: async (sdk, threadId) => {
+  pull_request: async (bb, threadId) => {
+    const sdk = bb.sdk;
     const env = await environmentOf(sdk, threadId);
     const rows = await sdk.plugins.callRpc({
       pluginId: "bb--github-pr-status",
@@ -130,16 +143,38 @@ const TOOLS: Record<string, (sdk: Sdk, threadId: string, args: Record<string, un
       review: pr.review?.state ?? null, mergeable: pr.mergeability?.state ?? null, attention: pr.attention ?? null,
     }, message: "" };
   },
-  threads: async (sdk, threadId, args) => {
+  threads: async (bb, threadId, args) => {
+    const sdk = bb.sdk;
     const { projectId } = await sdk.threads.get({ threadId });
     const rows = await sdk.threads.list({ projectId, limit: limitOf(args.limit, 20, 100) });
     return { threads: rows.map((thread) => ({ id: thread.id, title: thread.title || thread.titleFallback || "Untitled", status: thread.status, updatedAt: iso(thread.updatedAt), branch: thread.environmentBranchName ?? null, environment: thread.environmentName ?? null, waiting: Boolean(thread.hasPendingInteraction), current: thread.id === threadId })) };
   },
-  environments: async (sdk, threadId) => {
+  environments: async (bb, threadId) => {
+    const sdk = bb.sdk;
     const thread = await sdk.threads.get({ threadId, include: "environment" });
     const current = "environment" in thread ? thread.environment?.id : undefined;
     const rows = await sdk.environments.list({ projectId: thread.projectId, limit: 100 });
     return { environments: rows.filter((env) => env.status !== "destroyed").map((env) => ({ id: env.id, name: env.name, branch: env.branchName ?? null, base: env.mergeBaseBranch ?? env.baseBranch ?? env.defaultBranch ?? null, status: env.status, path: env.path ?? null, worktree: Boolean(env.isWorktree), updatedAt: iso(env.updatedAt), current: env.id === current })) };
+  },
+  kv_get: async (bb, threadId, args) => {
+    const { scope, scopeId } = await kvTarget(bb, threadId, args.scope);
+    return createLiveStore(bb.storage.database()).kvGet(scope, scopeId, args.key);
+  },
+  kv_list: async (bb, threadId, args) => {
+    const { scope, scopeId } = await kvTarget(bb, threadId, args.scope);
+    return createLiveStore(bb.storage.database()).kvList(scope, scopeId, typeof args.prefix === "string" ? args.prefix : undefined, typeof args.limit === "number" ? args.limit : undefined);
+  },
+  kv_set: async (bb, threadId, args) => {
+    const { scope, scopeId } = await kvTarget(bb, threadId, args.scope);
+    const saved = createLiveStore(bb.storage.database()).kvSet(scope, scopeId, args.key, args.value);
+    bb.realtime?.publish(REALTIME_CHANNEL, { kind: "kv", scope, scopeId, key: saved.key });
+    return saved;
+  },
+  kv_delete: async (bb, threadId, args) => {
+    const { scope, scopeId } = await kvTarget(bb, threadId, args.scope);
+    const deleted = createLiveStore(bb.storage.database()).kvDelete(scope, scopeId, args.key);
+    if (deleted.deleted) bb.realtime?.publish(REALTIME_CHANNEL, { kind: "kv", scope, scopeId, key: deleted.key });
+    return deleted;
   },
 };
 
@@ -148,7 +183,7 @@ export async function runTool(bb: BbPluginApi, call: ToolCall): Promise<unknown>
   if (!run) throw new SpecError(`Unknown tool "${call.tool}". Tools: ${Object.keys(TOOLS).join(", ")}.`);
   if (!call.threadId) throw new SpecError(`Query("${call.tool}") needs a thread, and this fence has none.`);
   try {
-    return await run(bb.sdk, call.threadId, call.args ?? {}, call.roots);
+    return await run(bb, call.threadId, call.args ?? {}, call.roots);
   } catch (error) {
     if (error instanceof FileSourceError) throw new SpecError(error.message);
     throw error;

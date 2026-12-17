@@ -218,6 +218,22 @@
   ]
  },
  {
+  "name": "Delta",
+  "group": "content",
+  "description": "Before/after numeric delta card. Computes change amount and %; better is \"higher\" (default), \"lower\", or \"neutral\".",
+  "signature": "Delta(label: string, before: number, after: number, unit?: string, better?: \"higher\" | \"lower\" | \"neutral\")",
+  "examples": [
+   {
+    "name": "Latency drop",
+    "code": "root = Delta(\"API p95\", 340, 215, \"ms\", \"lower\")"
+   },
+   {
+    "name": "Revenue lift",
+    "code": "root = Stack([Delta(\"ARR\", 42000, 51400, \"$\", \"higher\"), Delta(\"Churn\", 3.4, 2.8, \"%\", \"lower\")], \"row\")"
+   }
+  ]
+ },
+ {
   "name": "Badge",
   "group": "content",
   "description": "A short status in a tinted pill, like \"Shipped\", \"Blocked\", or \"3 open\". tone \"neutral\" (default), \"info\", \"success\", \"warning\", or \"danger\". For a topic or category, use Tag.",
@@ -545,6 +561,22 @@
    {
     "name": "Launch month",
     "code": "root = Calendar([{date: \"2026-11-03\", title: \"Design review\"}, {date: \"2026-11-12\", title: \"Code freeze\", tone: \"warning\"}, {date: \"2026-11-12\", title: \"QA starts\"}, {date: \"2026-11-19\", title: \"Launch\", tone: \"success\"}], \"2026-11\")"
+   }
+  ]
+ },
+ {
+  "name": "Cron",
+  "group": "data",
+  "description": "5-field cron schedule (or @hourly/@daily/@weekly/@monthly) in plain English with next 5 runs in the chosen IANA timezone (default UTC).",
+  "signature": "Cron(expr: string, title?: string, tz?: string)",
+  "examples": [
+   {
+    "name": "Weekday deploy check",
+    "code": "root = Cron(\"30 9 * * 1-5\", \"Daily triage\", \"America/New_York\")"
+   },
+   {
+    "name": "Every 15 minutes",
+    "code": "root = Cron(\"*/15 * * * *\", \"Sync poller\")"
    }
   ]
  },
@@ -1160,6 +1192,18 @@
   ]
  },
  {
+  "name": "ReactApp",
+  "group": "apps",
+  "description": "Sandboxed React 19 + TypeScript TSX component rendered with bundled React and zero network access. Export default a component or define function App(). Only 'react' imports are allowed; genui.answer(text) works from click handlers.",
+  "signature": "ReactApp(name: string, code: string)",
+  "examples": [
+   {
+    "name": "Interactive React counter",
+    "code": "root = ReactApp(\"react-counter\", \"import { useState } from \\\"react\\\";\\n\\ninterface CounterProps {\\n  initial?: number;\\n}\\n\\nexport default function Counter({ initial = 0 }: CounterProps) {\\n  const [count, setCount] = useState<number>(initial);\\n  return (\\n    <div style={{ display: \\\"flex\\\", alignItems: \\\"center\\\", gap: 10, padding: 8 }}>\\n      <button type=\\\"button\\\" onClick={() => setCount((c) => c - 1)}>−</button>\\n      <strong style={{ minWidth: 28, textAlign: \\\"center\\\" }}>{count}</strong>\\n      <button type=\\\"button\\\" onClick={() => setCount((c) => c + 1)}>+</button>\\n      {genui.canAnswer && (\\n        <button type=\\\"button\\\" onClick={() => genui.answer(\\\"Count: \\\" + count)}>Use count</button>\\n      )}\\n    </div>\\n  );\\n}\")"
+   }
+  ]
+ },
+ {
   "name": "Benchmark",
   "group": "dev",
   "description": "Benchmark results from manual before/after rows, hyperfine JSON, vitest bench JSON, or runs with metrics and conditions. unit accepts time, bytes, rates, percentages, or a label. Changes smaller than noise stay unchanged. Different recorded conditions are not presented as a like-for-like improvement. Expand a result for samples and conditions.",
@@ -1336,6 +1380,66 @@
    {
     "name": "From a HAR file",
     "code": "data = Query(\"file\", {path: \"/tmp/shop.har\"}, {data: null})\nroot = Waterfall(data.data, \"Page load\")"
+   }
+  ]
+ },
+ {
+  "name": "ContextMeter",
+  "group": "dev",
+  "description": "Token context or quota meter with optional labeled breakdown segments (System, History, Tools). Shows usage % and warns above 75% / 90%.",
+  "signature": "ContextMeter(used: number, limit: number, segments?: {label: string, value: number, tone?: \"neutral\" | \"info\" | \"success\" | \"warning\" | \"danger\"}[], label?: string)",
+  "examples": [
+   {
+    "name": "Token budget",
+    "code": "root = ContextMeter(148200, 200000, [{label: \"System\", value: 14000, tone: \"info\"}, {label: \"History\", value: 98200, tone: \"success\"}, {label: \"Files\", value: 36000, tone: \"warning\"}], \"Claude context\")"
+   }
+  ]
+ },
+ {
+  "name": "HttpExchange",
+  "group": "dev",
+  "description": "HTTP request/response inspector. Masks auth/cookie/key headers by default, formats JSON bodies, and includes Copy as curl.",
+  "signature": "HttpExchange(method: string, url: string, status?: number, request?: {headers?: Record<string, string | number>, body?: any}, response?: {headers?: Record<string, string | number>, body?: any}, ms?: number)",
+  "examples": [
+   {
+    "name": "POST JSON",
+    "code": "root = HttpExchange(\"POST\", \"https://api.example.com/v1/orders\", 201, {headers: {\"Authorization\": \"Bearer secret-token\", \"Content-Type\": \"application/json\"}, body: {plan: \"pro\"}}, {headers: {\"X-Request-Id\": \"req_91a\"}, body: {id: \"ord_42\", status: \"active\"}}, 142)"
+   }
+  ]
+ },
+ {
+  "name": "AnnotatedCode",
+  "group": "dev",
+  "description": "Code with line-pinned callout notes and Next/Prev tour controls. line/endLine are 1-based inclusive line numbers.",
+  "signature": "AnnotatedCode(code: string, notes: {line: number, endLine?: number, title?: string, text: string, tone?: \"neutral\" | \"info\" | \"success\" | \"warning\" | \"danger\"}[], language?: string, file?: string)",
+  "examples": [
+   {
+    "name": "Middleware check",
+    "code": "root = AnnotatedCode(\"export function auth(req) {\\n  const tok = req.headers.get(\\\"authorization\\\");\\n  if (!tok) return new Response(null, { status: 401 });\\n  return next(req);\\n}\", [{line: 2, title: \"Token extraction\", text: \"Reads bearer header cleanly.\"}, {line: 3, title: \"Fail closed\", text: \"Returns 401 when header is absent.\", tone: \"success\"}], \"ts\", \"src/auth.ts\")"
+   }
+  ]
+ },
+ {
+  "name": "SchemaDiff",
+  "group": "dev",
+  "description": "SQL/DB migration diff per table (create/alter/drop) with column type changes and Breaking badges on destructive changes.",
+  "signature": "SchemaDiff(changes: {table: string, op: \"create\" | \"alter\" | \"drop\", columns?: {op: \"add\" | \"drop\" | \"alter\" | \"rename\", name: string, to?: string, type?: string, fromType?: string, nullable?: boolean, breaking?: boolean}[], indexes?: {op: \"add\" | \"drop\", name: string, columns?: string[]}[]}[], title?: string)",
+  "examples": [
+   {
+    "name": "Users migration",
+    "code": "root = SchemaDiff([{table: \"users\", op: \"alter\", columns: [{op: \"add\", name: \"role\", type: \"text\", nullable: false}, {op: \"alter\", name: \"plan\", fromType: \"text\", type: \"varchar(32)\"}, {op: \"drop\", name: \"legacy_id\", type: \"int\"}]}], \"0042_user_roles.sql\")"
+   }
+  ]
+ },
+ {
+  "name": "Regex",
+  "group": "dev",
+  "description": "Interactive regular expression tester with match highlighting, capture groups, and ReDoS timeout protection.",
+  "signature": "Regex(pattern: string, flags?: string, samples?: string[], title?: string)",
+  "examples": [
+   {
+    "name": "Semantic tag",
+    "code": "root = Regex(\"([a-z-]+)/v(\\\\d+\\\\.\\\\d+\\\\.\\\\d+)\", \"g\", [\"pages/v0.8.3\", \"invalid-tag\", \"catalog/v1.2.0\"], \"Release tags\")"
    }
   ]
  },
@@ -1628,6 +1732,30 @@
   ]
  },
  {
+  "name": "Redline",
+  "group": "evidence",
+  "description": "Tracked inline prose diff with Redline, Clean, and Original views, word change counts, and Copy clean text.",
+  "signature": "Redline(blocks: {type: \"equal\" | \"insert\" | \"delete\", text: string}[] | {before: string, after: string}, title?: string)",
+  "examples": [
+   {
+    "name": "Before and after",
+    "code": "root = Redline({before: \"We will ship the beta release on Friday morning if tests pass.\", after: \"We plan to ship the beta release on Thursday afternoon once all tests pass.\"}, \"Copy tighten\")"
+   }
+  ]
+ },
+ {
+  "name": "FeatureMatrix",
+  "group": "evidence",
+  "description": "Grouped capability matrix. Values can be true (\"✓\"), false/null (\"–\"), \"partial\"/\"beta\"/\"addon\", or text. columns can be strings or {label, highlight?}.",
+  "signature": "FeatureMatrix(columns: (string | {label: string, highlight?: boolean})[], rows: {feature: string, group?: string, values: (boolean | string | number | any)[]}[], title?: string)",
+  "examples": [
+   {
+    "name": "Plan tiers",
+    "code": "root = FeatureMatrix([\"Free\", {label: \"Pro\", highlight: true}, \"Enterprise\"], [{feature: \"Live cards\", group: \"Core\", values: [true, true, true]}, {feature: \"Custom SSO\", group: \"Security\", values: [false, \"addon\", true]}], \"Edition comparison\")"
+   }
+  ]
+ },
+ {
   "name": "Flashcards",
   "group": "widgets",
   "description": "Study cards, one at a time. The reader flips a card to see its back, steps with Previous and Next (or arrow keys), and can shuffle.",
@@ -1688,6 +1816,18 @@
    {
     "name": "Plain steps",
     "code": "root = Walkthrough([\"Open Settings.\", \"Pick Billing.\", \"Choose Cancel plan and confirm.\"])"
+   }
+  ]
+ },
+ {
+  "name": "TimeZones",
+  "group": "widgets",
+  "description": "Interactive multi-timezone meeting planner with UTC hour scrubber, 24h overlap bar, and Best overlap finder.",
+  "signature": "TimeZones(zones: {label: string, tz: string}[], hour?: number, title?: string)",
+  "examples": [
+   {
+    "name": "Team sync",
+    "code": "root = TimeZones([{label: \"SF\", tz: \"America/Los_Angeles\"}, {label: \"NYC\", tz: \"America/New_York\"}, {label: \"London\", tz: \"Europe/London\"}, {label: \"Bengaluru\", tz: \"Asia/Kolkata\"}], 15, \"Release sync\")"
    }
   ]
  }

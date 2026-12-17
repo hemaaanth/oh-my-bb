@@ -68,9 +68,14 @@ export function pageHost(baked: Baked): Host {
   };
 }
 
-/** The Renderer's toolProvider on a page: each listed tool answers from the baked results. */
+/** The Renderer's toolProvider on a page: read-only tools answer from baked results; mutations fail cleanly. */
 export function bakedTools(baked: Baked): Tools {
-  return Object.fromEntries(specTools.map(({ name }) => [name, async (args: Record<string, unknown>) => answer(baked[bakedKey("tool", name, args)], `Query("${name}") was not saved with this page.`)]));
+  return Object.fromEntries(specTools.map(({ name, annotations }) => [
+    name,
+    annotations?.readOnlyHint === false
+      ? async () => { throw new Error(`Mutation("${name}") is only available inside BB.`); }
+      : async (args: Record<string, unknown>) => answer(baked[bakedKey("tool", name, args)], `Query("${name}") was not saved with this page.`),
+  ]));
 }
 
 /** The baked answers on the page, or none. */

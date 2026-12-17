@@ -19,11 +19,19 @@ function page(index: number, mime = "image/jpeg", width = 4000) {
 beforeEach(() => { calls.length = 0; respond = () => ({ ok: false, error: "offline" }); });
 
 describe("tile", () => {
-  it("fetches a Mapbox tile for the theme and caches it", async () => {
+  it("falls back to free OpenStreetMap tiles when no Mapbox token is set and caches them", async () => {
     const bb = host();
     respond = () => ok(PNG, "image/png");
-    await expect(runWeb(bb, "tile", { z: 3, x: 1, y: 2, theme: "dark" })).rejects.toThrow("Map tiles need a Mapbox token");
-    expect(calls).toHaveLength(0);
+    const osm = await runWeb(bb, "tile", { z: 3, x: 1, y: 2, theme: "dark" });
+    expect(osm).toEqual({ dataUrl: `data:image/png;base64,${PNG.toString("base64")}`, provider: "osm" });
+    expect(calls[0].url).toBe("https://tile.openstreetmap.org/3/1/2.png");
+    expect(calls[0].options.hosts?.has("tile.openstreetmap.org")).toBe(true);
+    expect(await runWeb(bb, "tile", { z: 3, x: 1, y: 2, theme: "light" })).toEqual(osm);
+    expect(calls).toHaveLength(1);
+  });
+  it("fetches a Mapbox tile for the theme when a token is set and caches it", async () => {
+    const bb = host();
+    respond = () => ok(PNG, "image/png");
     const first = await runWeb(bb, "tile", { z: 3, x: 1, y: 2, theme: "dark" }, "k&1");
     expect(first).toEqual({ dataUrl: `data:image/png;base64,${PNG.toString("base64")}` });
     expect(calls[0].url).toBe("https://api.mapbox.com/styles/v1/mapbox/dark-v11/tiles/256/3/1/2@2x?access_token=k%261");
@@ -35,11 +43,11 @@ describe("tile", () => {
   });
   it("refuses tiles off the grid and bodies that aren't png", async () => {
     const bb = host();
-    await expect(runWeb(bb, "tile", { z: 2, x: 4, y: 0 }, "k")).rejects.toThrow(SpecError);
+    await expect(runWeb(bb, "tile", { z: 2, x: 4, y: 0 })).rejects.toThrow(SpecError);
     await expect(runWeb(bb, "tile", { z: 30, x: 0, y: 0 }, "k")).rejects.toThrow(SpecError);
     await expect(runWeb(bb, "tile", { z: 1, x: 0, y: 0, theme: "neon" }, "k")).rejects.toThrow(SpecError);
     respond = () => ok("<html>", "image/png");
-    await expect(runWeb(bb, "tile", { z: 1, x: 1, y: 1 }, "k")).rejects.toThrow("The map tile didn't load.");
+    await expect(runWeb(bb, "tile", { z: 1, x: 1, y: 1 })).rejects.toThrow("The map tile didn't load.");
     expect(calls).toHaveLength(1);
   });
 });

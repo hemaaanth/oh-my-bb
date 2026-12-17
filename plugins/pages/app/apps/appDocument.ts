@@ -263,7 +263,8 @@ return true;
 };
 Object.defineProperty(genui,"reducedMotion",{get:reduced,enumerable:true});
 Object.defineProperty(genui,"canAnswer",{value:!standalone&&config.canAnswer!==false,enumerable:true});
-Object.defineProperty(window,"genui",{value:Object.freeze(genui),enumerable:true});`;
+Object.defineProperty(window,"genui",{value:Object.freeze(genui),enumerable:true});
+Object.defineProperty(window,"bbPages",{value:window.genui,enumerable:true});`;
 
 /**
  * The preview's runtime: it never runs the model's scripts. The host posts

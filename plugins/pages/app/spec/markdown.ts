@@ -10,6 +10,9 @@ import { manualBenchmarks } from "./benchmark-input.js";
 import { isTranscriptLines } from "./transcript-input.js";
 import { mapMarkers } from "./map-input.js";
 import { diagramGraph, diagramSource } from "./diagram-source.js";
+import { describeCron, isValidTimeZone, parseCron } from "./groups/cron-logic.js";
+import { cleanTextFromSpans, diffWords, wordCounts, type RedlineSpan } from "./groups/evidence-logic.js";
+import { evaluateRegexSync, isSensitiveHeader, maskHeaderValue } from "./groups/dev-extra.js";
 
 export interface MarkdownSnapshot {
   state?: Record<string, unknown>;
@@ -152,6 +155,82 @@ export function snapshotMarkdown(parsed: ParseResult, snapshot: MarkdownSnapshot
       case "Provenance": if (typeof raw.claim !== "string") return make("Provenance", { stages: converted(raw.claim), expected: converted(raw.steps), title: converted(raw.value) }); return markdown(prose([`**${text(raw.claim)}${raw.value ? `: ${text(raw.value)}` : ""}**`, ...list(raw.steps).map(step => { const s = record(step); return `- ${text(s.step)}${s.value ? `: ${text(s.value)}` : ""}${s.source ? ` · ${text(s.source)}` : ""}${s.url ? ` (${text(s.url)})` : ""}${s.detail ? ` · ${text(s.detail)}` : ""}`; })]));
       case "Transcript": if (!isTranscriptLines(raw.lines)) return make("Transcript", { tracks: converted(raw.lines), title: converted(raw.title), audio: converted(raw.audio) }); return markdown(prose([raw.title, ...raw.lines.map(line => `${line.time == null ? "" : `${line.time} `}**${line.speaker}:** ${line.text}`)]));
       case "App": return markdown(`Interactive app: **${text(raw.name)}**. Open it in Pages to use it.`);
+      case "ReactApp": return markdown(`Interactive React app: **${text(raw.name)}**. Open it in Pages to use it.`);
+      case "Delta": {
+        const before = Number(raw.before), after = Number(raw.after), unit = text(raw.unit);
+        const fmt = (n: number) => `${unit && /^[$€£¥]$/u.test(unit) ? `${n < 0 ? "-" : ""}${unit}${Math.abs(n)}` : `${n}${unit === "%" ? "%" : unit ? ` ${unit}` : ""}`}`;
+        const diff = Number((after - before).toPrecision(12));
+        const pct = before ? ` (${diff > 0 ? "+" : ""}${((diff / Math.abs(before)) * 100).toFixed(1)}%)` : "";
+        return markdown(`**${text(raw.label)}**: ${fmt(before)} → ${fmt(after)} (${diff > 0 ? "+" : ""}${fmt(diff)}${pct})`);
+      }
+      case "Cron": {
+        const parsed = parseCron(text(raw.expr));
+        const desc = parsed.ok ? describeCron(parsed.value) : parsed.error;
+        return markdown(`**${text(raw.title) || "Schedule"}** (\`${text(raw.expr)}\`${raw.tz ? `, ${text(raw.tz)}` : ""}): ${desc}`);
+      }
+      case "ContextMeter": {
+        const used = Number(raw.used) || 0, limit = Number(raw.limit) || 1;
+        const pct = Math.min(100, Math.round((used / limit) * 100));
+        const segs = list(raw.segments).map(s => { const o = record(s); return `- ${text(o.label)}: ${text(o.value)}`; });
+        return markdown(prose([`**${text(raw.label) || "Context window"}**: ${used} / ${limit} (${pct}%)`, ...segs]));
+      }
+      case "HttpExchange": {
+        const req = record(raw.request), res = record(raw.response);
+        const maskHeaders = (h: unknown) => Object.entries(record(h)).map(([k, v]) => `- ${k}: ${isSensitiveHeader(k) ? maskHeaderValue(text(v)) : text(v)}`);
+        const formatBody = (b: unknown) => b === undefined || b === null || b === "" ? "" : fence(typeof b === "string" ? b : JSON.stringify(b, null, 2), "json");
+        return markdown(prose([
+          `**${text(raw.method).toUpperCase()} ${text(raw.url)}**${raw.status !== undefined ? ` → ${text(raw.status)}` : ""}${raw.ms !== undefined ? ` (${text(raw.ms)} ms)` : ""}`,
+          ...maskHeaders(req.headers),
+          formatBody(req.body),
+          ...maskHeaders(res.headers),
+          formatBody(res.body),
+        ]));
+      }
+      case "AnnotatedCode": {
+        const notes = list(raw.notes).map(n => { const o = record(n); return `- Line ${text(o.line)}${o.endLine ? `–${text(o.endLine)}` : ""}${o.title ? ` (**${text(o.title)}**)`: ""}: ${text(o.text)}`; });
+        return markdown(prose([raw.file ? `\`${text(raw.file)}\`` : "", fence(text(raw.code), text(raw.language)), ...notes]));
+      }
+      case "SchemaDiff": {
+        const lines = list(raw.changes).flatMap(t => {
+          const tbl = record(t);
+          const cols = list(tbl.columns).map(c => { const col = record(c); return `  - ${text(col.op)} ${text(col.name)}${col.to ? ` → ${text(col.to)}` : ""}${col.type ? ` (${text(col.type)})` : ""}${col.op === "drop" || col.breaking ? " [breaking]" : ""}`; });
+          return [`- **${text(tbl.op).toUpperCase()} ${text(tbl.table)}**${tbl.op === "drop" ? " [breaking]" : ""}`, ...cols];
+        });
+        return markdown(prose([raw.title ? `**${text(raw.title)}**` : "", ...lines]));
+      }
+      case "Regex": {
+        const res = evaluateRegexSync(text(raw.pattern), text(raw.flags) || "g", list(raw.samples).map(text));
+        const body = res.ok ? res.results.map(r => `- ${JSON.stringify(r.sample)}: ${r.matches.length} ${r.matches.length === 1 ? "match" : "matches"}`) : [res.error];
+        return markdown(prose([`${raw.title ? `**${text(raw.title)}**: ` : ""}\`/${text(raw.pattern)}/${text(raw.flags) || "g"}\``, ...body]));
+      }
+      case "Redline": {
+        const b = raw.blocks;
+        const spans: RedlineSpan[] = Array.isArray(b)
+          ? b.map(s => { const o = record(s); return { type: o.type === "insert" || o.type === "delete" ? o.type : "equal", text: text(o.text) }; })
+          : diffWords(text(record(b).before), text(record(b).after));
+        const counts = wordCounts(spans);
+        return markdown(prose([`${raw.title ? `**${text(raw.title)}** ` : ""}(+${counts.added} / -${counts.removed} words)`, cleanTextFromSpans(spans)]));
+      }
+      case "FeatureMatrix": {
+        const cols = list(raw.columns).map(c => typeof c === "string" ? c : text(record(c).label));
+        const rows = list(raw.rows).map(r => {
+          const row = record(r);
+          return [text(row.feature), ...list(row.values).map(v => v === true ? "✓" : v === false || v === null ? "–" : text(v))];
+        });
+        return markdown(prose([raw.title ? `**${text(raw.title)}**` : "", table(["Feature", ...cols], rows)]));
+      }
+      case "TimeZones": {
+        const hour = Number.isFinite(Number(raw.hour)) ? ((Math.round(Number(raw.hour)) % 24) + 24) % 24 : 14;
+        const dt = new Date(Date.UTC(2026, 0, 15, hour, 0, 0));
+        const lines = list(raw.zones).map(zItem => {
+          const item = record(zItem);
+          const tz = text(item.tz);
+          if (!isValidTimeZone(tz)) return `- ${text(item.label)} (${tz}): Invalid timezone`;
+          const time = new Intl.DateTimeFormat("en-US", { timeZone: tz, hour: "2-digit", minute: "2-digit", hour12: false }).format(dt);
+          return `- **${text(item.label)}** (${tz}): ${time}`;
+        });
+        return markdown(prose([`**${text(raw.title) || "Time zones"}** (${String(hour).padStart(2, "0")}:00 UTC)`, ...lines]));
+      }
     }
     const type = Object.hasOwn(aliases, name) ? aliases[name]! : name as ComponentName;
     return make(type, props);

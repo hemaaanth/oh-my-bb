@@ -9,10 +9,11 @@ describe("optional integrations on a fresh install", () => {
     expect(harness.inspection.needsConfigurationMessages).toEqual([]);
   });
 
-  it("names the missing Mapbox token where a map asks for tiles", async () => {
+  it("gates map tiles and web lookups when webLookups is off", async () => {
     const { harness } = pagesHost();
+    await harness.behavior.setSettings({ webLookups: false });
     const answer = await harness.behavior.callRpc("specWeb", { method: "tile", input: { z: 3, x: 1, y: 2, theme: "dark" } });
-    expect(answer).toMatchObject({ ok: false, message: expect.stringContaining("Mapbox token") });
+    expect(answer).toMatchObject({ ok: false, message: "Web lookups are off in the Pages settings." });
   });
 
   it("tells the Share popover that Here.now is not configured", async () => {

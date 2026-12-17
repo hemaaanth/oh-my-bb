@@ -1,6 +1,6 @@
 // The BB side of spec fences: BB's code and diff viewers, Markdown, links, and the Pages server for
 // Query tools and web lookups. The chat fence and the gallery share it; group files only see the Host.
-import { useCallback, useMemo } from "react";
+import { useCallback, useMemo, useRef } from "react";
 import { Markdown, experimental_Diff as Diff, useBbNavigate, useRpc, useSettings, type ExperimentalLiveFileTarget } from "@get-bb/plugin-sdk/app";
 import type { PagesRpc, SpecResult } from "../contract.js";
 import { CodeFrame, type Host } from "./spec/host.js";
@@ -58,8 +58,95 @@ export function useBbHost(kind: Host["kind"], scope: { threadId?: string; blockK
   }), [kind, rpc, navigate, resources, animations, threadId, blockKey, appsReady, loadText]);
 }
 
-/** The Renderer's toolProvider in chat: each listed tool goes to the Pages server with this thread. */
-export function useBbTools(threadId: string): Tools {
+export const MIN_POLL_SECONDS = 5;
+export const MIN_POLL_MS = MIN_POLL_SECONDS * 1_000;
+export const READ_ONLY_TOOLS = new Set(specTools.filter((tool) => tool.annotations?.readOnlyHint !== false).map((tool) => tool.name));
+export const MUTATION_TOOLS = new Set(specTools.filter((tool) => tool.annotations?.readOnlyHint === false).map((tool) => tool.name));
+
+export type BbToolsOptions = {
+  refreshNonce?: number;
+  paused?: boolean;
+  visible?: boolean;
+  onActivity?: (event: { tool: string; kind: "read" | "write"; at: number }) => void;
+  onLoadingChange?: (loading: boolean) => void;
+  onSkippedPoll?: () => void;
+};
+
+function stableJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
+  if (value && typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b));
+    return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${stableJson(v)}`).join(",")}}`;
+  }
+  return JSON.stringify(value ?? null);
+}
+
+/** The Renderer's toolProvider in chat: each listed tool goes to the Pages server with cooldown, pause, and visibility gating. */
+export function useBbTools(threadId: string, options?: BbToolsOptions): Tools {
   const rpc = useRpc<PagesRpc>();
-  return useMemo(() => Object.fromEntries(specTools.map(({ name }) => [name, async (args: Record<string, unknown>) => unwrap(await rpc.call("specTool", { threadId, tool: name, args }))])), [rpc, threadId]);
+  const refreshNonce = options?.refreshNonce ?? 0;
+  const optionsRef = useRef(options);
+  optionsRef.current = options;
+  const cacheRef = useRef(new Map<string, { value: unknown; fetchedAt: number }>());
+  const inFlightRef = useRef(new Map<string, Promise<unknown>>());
+  const activeCountRef = useRef(0);
+  const prevNonceRef = useRef(refreshNonce);
+
+  return useMemo(() => {
+    if (prevNonceRef.current !== refreshNonce) {
+      prevNonceRef.current = refreshNonce;
+      for (const entry of cacheRef.current.values()) entry.fetchedAt = 0;
+    }
+
+    const track = async <T,>(work: () => Promise<T>): Promise<T> => {
+      if (activeCountRef.current++ === 0) optionsRef.current?.onLoadingChange?.(true);
+      try {
+        return await work();
+      } finally {
+        if (--activeCountRef.current === 0) optionsRef.current?.onLoadingChange?.(false);
+      }
+    };
+
+    return Object.fromEntries(specTools.map(({ name }) => [name, async (args: Record<string, unknown>) => {
+      const normalizedArgs = args ?? {};
+      if (MUTATION_TOOLS.has(name)) {
+        return track(async () => {
+          const data = unwrap(await rpc.call("specTool", { threadId, tool: name, args: normalizedArgs }));
+          if (name === "kv_set" || name === "kv_delete") {
+            for (const [key, entry] of cacheRef.current) {
+              if (key.startsWith("kv_get:") || key.startsWith("kv_list:")) entry.fetchedAt = 0;
+            }
+          }
+          optionsRef.current?.onActivity?.({ tool: name, kind: "write", at: Date.now() });
+          return data;
+        });
+      }
+
+      const key = `${name}:${stableJson(normalizedArgs)}`;
+      const opts = optionsRef.current;
+      const cached = cacheRef.current.get(key);
+      const hidden = typeof document !== "undefined" && document.visibilityState === "hidden";
+      if (cached && (opts?.paused || opts?.visible === false || hidden)) {
+        opts?.onSkippedPoll?.();
+        return cached.value;
+      }
+      if (cached && Date.now() - cached.fetchedAt < MIN_POLL_MS) {
+        return cached.value;
+      }
+
+      const existing = inFlightRef.current.get(key);
+      if (existing) return existing;
+
+      const promise = track(async () => {
+        const data = unwrap(await rpc.call("specTool", { threadId, tool: name, args: normalizedArgs }));
+        cacheRef.current.set(key, { value: data, fetchedAt: Date.now() });
+        optionsRef.current?.onActivity?.({ tool: name, kind: "read", at: Date.now() });
+        return data;
+      }).finally(() => {
+        inFlightRef.current.delete(key);
+      });
+      inFlightRef.current.set(key, promise);
+      return promise;
+    }]));
+  }, [rpc, threadId, refreshNonce]);
 }

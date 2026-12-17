@@ -3,10 +3,47 @@ import { mathRuntimeFunctions } from "../../app/spec/math.js";
 
 export type ResolveQuery = (tool: string, args: Record<string, unknown>, id: string) => unknown;
 
+/** Evaluate one deterministic Query/Mutation tool name without evaluating dynamic args. */
+export function evalToolName(
+  statement: Pick<QueryStatementInfo, "toolAST">,
+  queries: ReadonlyMap<string, unknown>,
+): string | null {
+  const ctx: EvaluationContext = {
+    functions: mathRuntimeFunctions,
+    getState: () => { throw new Error("Dynamic state."); },
+    resolveRef: (name) => {
+      if (queries.has(name)) return queries.get(name);
+      throw new Error(`Unresolved query ${name}.`);
+    },
+  };
+  try {
+    const tool = statement.toolAST ? evaluate(statement.toolAST, ctx) : null;
+    return typeof tool === "string" ? tool : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Evaluate optional fourth Query() refreshInterval (in seconds) when static. */
+export function evalRefreshSeconds(query: Pick<QueryStatementInfo, "refreshAST">): number | null {
+  if (!query.refreshAST) return null;
+  const ctx: EvaluationContext = {
+    functions: mathRuntimeFunctions,
+    getState: () => undefined,
+    resolveRef: () => undefined,
+  };
+  try {
+    const value = evaluate(query.refreshAST, ctx);
+    return typeof value === "number" && Number.isFinite(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Evaluate one deterministic Query's tool name and args against already-resolved queries (skipping dynamic $state reads). */
 export function evalQueryCall(
   _result: ParseResult,
-  query: QueryStatementInfo,
+  query: Pick<QueryStatementInfo, "toolAST" | "argsAST">,
   queries: ReadonlyMap<string, unknown>,
 ): { tool: string; args: Record<string, unknown> } | null {
   const ctx: EvaluationContext = {

@@ -8,7 +8,7 @@ import { evaluateSpec, specElements } from "./evaluate.js";
 import { runTool } from "./data.js";
 
 const markdown = new MarkdownIt();
-const allowedTools = new Set(specTools.map(tool => tool.name));
+const allowedTools = new Set(specTools.filter(tool => tool.annotations?.readOnlyHint !== false).map(tool => tool.name));
 const MAX_READS = 16;
 
 /** Resolves native read-only Queries in the caller's existing file/project scope. */

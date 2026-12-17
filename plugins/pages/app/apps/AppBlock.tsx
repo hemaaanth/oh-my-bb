@@ -23,6 +23,9 @@ export interface AppBlockProps {
   ready: boolean;
   stateKey: string;
   persist?: boolean;
+  sourceCode?: string;
+  sourcePath?: string;
+  titleOverride?: string;
   onAnswer?: (text: string | null) => void | Promise<void>;
   feedback?: ReactNode;
   onDownload?: (fileName: string, blob: Blob) => Promise<void>;
@@ -41,7 +44,7 @@ export function AppBlock(props: AppBlockProps) {
   </div>;
 }
 
-function AppFrame({ html, stateKey, persist = true, onAnswer, feedback, onDownload, covered, onLoaded }: AppBlockProps & { covered: boolean; onLoaded: () => void }) {
+function AppFrame({ html, stateKey, persist = true, sourceCode, sourcePath, titleOverride, onAnswer, feedback, onDownload, covered, onLoaded }: AppBlockProps & { covered: boolean; onLoaded: () => void }) {
   const host = useHost();
   const iframe = useRef<HTMLIFrameElement>(null);
   const dialog = useRef<HTMLDialogElement>(null);
@@ -65,7 +68,7 @@ function AppFrame({ html, stateKey, persist = true, onAnswer, feedback, onDownlo
   const [limits, setLimits] = useState(false);
   const [portal, setPortal] = useState<Element | ShadowRoot | undefined>();
   const pending = useRef<"full" | "download" | "source" | "limits" | null>(null);
-  const title = appFileName(html).replace(/\.html$/iu, "");
+  const title = titleOverride?.trim() || appFileName(html).replace(/\.html$/iu, "");
 
   useLayoutEffect(() => {
     const width = iframe.current?.getBoundingClientRect().width ?? 0;
@@ -202,7 +205,7 @@ function AppFrame({ html, stateKey, persist = true, onAnswer, feedback, onDownlo
       if (event.key === "Escape" && source) { event.preventDefault(); setSource(false); menu.current?.focus(); }
     }}>
       <summary ref={sourceSummary} className={`w-fit cursor-pointer text-xs text-muted-foreground ${focusRing}`}>Source</summary>
-      {source ? <div className="mt-2"><host.SourceCode content={html} path="app.html" /></div> : null}
+      {source ? <div className="mt-2"><host.SourceCode content={sourceCode ?? html} path={sourcePath ?? "app.html"} /></div> : null}
     </details> : null}
   </>;
 }

@@ -59,13 +59,13 @@ allows a fence: it is not a tool call. Skip UI only for a one-line answer, plain
 conversation, or an explicit text-only request.
 Inline supplied data. `Query("file")` is only for existing workspace files.
 
-The catalog has over 100 components. When a moment is new, browse
-`page_examples` with no names to list them all before settling for text.
-Use `page_examples` when unsure of a signature or data shape.
+All 109 components and their positional argument orders are indexed under
+`page_examples`. Call `page_examples` with component names, group names, or
+`["Recipes"]` whenever a component's fields or data shapes are unclear.
 The CLI equivalent is `bb pages examples <component>`.
 Read `references/openui.md` for syntax and actions, and a group reference for detail.
-Use `page_check` when unsure of validity, for complex inputs/data reads and author
-HTML/CSS. Neither tool is mandatory for every known-valid fence.
+Use `page_check` (or `bb pages check <file>`) for Query reads, inputs, Table
+component-fit hints, rendered text outlines, and author HTML/CSS.
 The `app` check also checks embedded `text/openui-lang` blocks.
 Static checks do not prove browser rendering or security.
 

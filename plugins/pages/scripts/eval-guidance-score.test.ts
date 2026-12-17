@@ -33,8 +33,8 @@ describe("guidance scorer", () => {
     const failed = await scoreGuidanceReply(status, fence('root = Status("done")'), "timeout");
     const success = await scoreGuidanceReply(status, fence('root = Status("done")'));
     const summary = summarizeGuidanceRun([{ ...failed, variant: "baseline" }, { ...success, variant: "new" }]);
-    expect(summary.variants.baseline).toMatchObject({ total: 1, passed: 0 });
-    expect(summary.delta).toEqual({ passed: 1, passRate: 1 });
+    expect(summary.variants.baseline).toMatchObject({ total: 1, passed: 0, uniqueComponents: 1 });
+    expect(summary.delta).toEqual({ passed: 1, passRate: 1, uniqueComponents: 0 });
   });
   it("uses scoped fixture reads and rejects unknown/dynamic query defaults", async () => {
     const test = { ...status, families: [["Tests"]], fixtures: { "/eval/tests.json": '[{"name":"a","status":"passed"}]' } };
@@ -43,8 +43,8 @@ describe("guidance scorer", () => {
       expect((await scoreGuidanceReply(test, fence(`d = ${query}\nroot = Tests(d.data)`))).pass).toBe(false);
     }
   });
-  it("checks all 34 synthetic fixture answers without invoking a model", async () => {
-    expect(cases).toHaveLength(34);
+  it("checks all 44 synthetic fixture answers without invoking a model", async () => {
+    expect(cases).toHaveLength(44);
     for (const test of cases) expect(await scoreGuidanceReply(test, test.dryReply), test.id).toMatchObject({ pass: true, diagnostics: [] });
   });
 });

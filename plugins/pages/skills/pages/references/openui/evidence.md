@@ -95,3 +95,27 @@ Recognition comparison:
 ```openui-lang
 root = Transcript([{name:"Reference",words:[{text:"Send",start:0,end:0.4},{text:"the",start:0.4,end:0.6},{text:"invoice",start:0.6,end:1.1},{text:"tomorrow",start:1.1,end:1.8}]},{name:"Recognizer",words:[{text:"Send",start:0,end:0.4},{text:"an",start:0.4,end:0.6},{text:"invoice",start:0.6,end:1.1},{text:"today",start:1.1,end:1.7}]}], "Check recognition errors")
 ```
+
+## Redline
+
+`Redline(blocks: {type: "equal" | "insert" | "delete", text: string}[] | {before: string, after: string}, title?: string)`
+
+Tracked inline prose diff with Redline, Clean, and Original views, word change counts, and Copy clean text.
+
+Before and after:
+
+```openui-lang
+root = Redline({before: "We will ship the beta release on Friday morning if tests pass.", after: "We plan to ship the beta release on Thursday afternoon once all tests pass."}, "Copy tighten")
+```
+
+## FeatureMatrix
+
+`FeatureMatrix(columns: (string | {label: string, highlight?: boolean})[], rows: {feature: string, group?: string, values: (boolean | string | number | any)[]}[], title?: string)`
+
+Grouped capability matrix. Values can be true ("✓"), false/null ("–"), "partial"/"beta"/"addon", or text. columns can be strings or {label, highlight?}.
+
+Plan tiers:
+
+```openui-lang
+root = FeatureMatrix(["Free", {label: "Pro", highlight: true}, "Enterprise"], [{feature: "Live cards", group: "Core", values: [true, true, true]}, {feature: "Custom SSO", group: "Security", values: [false, "addon", true]}], "Edition comparison")
+```

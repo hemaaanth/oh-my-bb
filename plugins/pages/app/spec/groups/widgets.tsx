@@ -1,7 +1,7 @@
 // Widgets: small interactive tools: flashcards, quizzes, timers, walkthroughs. They keep their state locally.
 import { useContext, useEffect, useState, type KeyboardEvent } from "react";
 import { defineComponent, useIsStreaming, useTriggerAction } from "@openuidev/react-lang";
-import { Check, ChevronLeft, ChevronRight, Shuffle, X } from "../icons.generated.js";
+import { Check, ChevronLeft, ChevronRight, Globe, Shuffle, X } from "../icons.generated.js";
 import { z } from "zod";
 import { SentContext, focusRing, useReadOnly, type Group } from "../kit.js";
 import { useHost } from "../host.js";
@@ -261,6 +261,140 @@ const Walkthrough = defineComponent({
   },
 });
 
+function tzLocalInfo(utcHour: number, tz: string, baseDate: Date) {
+  try {
+    const dt = new Date(Date.UTC(baseDate.getUTCFullYear(), baseDate.getUTCMonth(), baseDate.getUTCDate(), utcHour, 0, 0));
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone: tz,
+      year: "numeric",
+      month: "numeric",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+      weekday: "short",
+      hour12: false,
+    }).formatToParts(dt);
+    let hour = 0;
+    let minute = 0;
+    let day = 0;
+    let weekday = "";
+    for (const p of parts) {
+      if (p.type === "hour") hour = Number(p.value) % 24;
+      else if (p.type === "minute") minute = Number(p.value);
+      else if (p.type === "day") day = Number(p.value);
+      else if (p.type === "weekday") weekday = p.value;
+    }
+    const utcDay = dt.getUTCDate();
+    const diff = day - utcDay;
+    const dayOffset = diff > 15 ? "-1d" : diff < -15 ? "+1d" : diff > 0 ? "+1d" : diff < 0 ? "-1d" : "";
+    const status = hour >= 9 && hour < 17 ? "work" : (hour >= 7 && hour < 9) || (hour >= 17 && hour <= 20) ? "shoulder" : "off";
+    return {
+      ok: true as const,
+      time: `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`,
+      weekday,
+      dayOffset,
+      status,
+    };
+  } catch {
+    return { ok: false as const };
+  }
+}
+
+const TimeZones = defineComponent({
+  name: "TimeZones",
+  props: z.object({
+    zones: z.array(z.object({ label: z.string(), tz: z.string() })),
+    hour: z.number().optional(),
+    title: z.string().optional(),
+  }),
+  description: "Interactive multi-timezone meeting planner with UTC hour scrubber, 24h overlap bar, and Best overlap finder.",
+  component: ({ props }) => {
+    const initialHour = Number.isFinite(props.hour) ? ((Math.round(props.hour!) % 24) + 24) % 24 : 14;
+    const [utcHour, setUtcHour] = useState(initialHour);
+    const [baseDate] = useState(() => new Date());
+
+    const overlapScores = Array.from({ length: 24 }, (_, h) => {
+      let work = 0;
+      let shoulder = 0;
+      for (const zItem of props.zones) {
+        const info = tzLocalInfo(h, zItem.tz, baseDate);
+        if (info.ok) {
+          if (info.status === "work") work++;
+          else if (info.status === "shoulder") shoulder++;
+        }
+      }
+      return { hour: h, work, shoulder };
+    });
+
+    const bestHour = overlapScores.reduce((best, cur) =>
+      cur.work > best.work || (cur.work === best.work && cur.shoulder > best.shoulder) ? cur : best,
+    overlapScores[0]!).hour;
+
+    return <div className="flex min-w-0 flex-col gap-2.5 rounded-md border border-border-hairline p-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="flex items-center gap-1.5 font-medium text-foreground">
+          <Globe className="size-4 text-muted-foreground" aria-hidden />
+          <span>{props.title ?? "Time zones"}</span>
+        </span>
+        <div className="flex items-center gap-2 text-xs">
+          <span className="tabular-nums text-muted-foreground">{String(utcHour).padStart(2, "0")}:00 UTC</span>
+          <button type="button" onClick={() => setUtcHour(bestHour)} className={`cursor-pointer rounded border border-border-hairline px-2 py-0.5 font-medium text-foreground hover:bg-state-hover ${focusRing}`}>
+            Best overlap
+          </button>
+        </div>
+      </div>
+      <div className="flex flex-col gap-1">
+        <input
+          type="range"
+          min={0}
+          max={23}
+          step={1}
+          aria-label="UTC hour"
+          value={utcHour}
+          onChange={(e) => setUtcHour(Number(e.target.value))}
+          className="w-full accent-primary"
+        />
+        <div aria-hidden className="grid gap-0.5" style={{ gridTemplateColumns: "repeat(24, minmax(0, 1fr))" }}>
+          {overlapScores.map((slot) => {
+            const total = Math.max(1, props.zones.length);
+            const full = slot.work === total;
+            const some = slot.work > 0;
+            return <button
+              key={slot.hour}
+              type="button"
+              tabIndex={-1}
+              onClick={() => setUtcHour(slot.hour)}
+              title={`${String(slot.hour).padStart(2, "0")}:00 UTC (${slot.work}/${total} in 9–17h)`}
+              className={`h-2 cursor-pointer rounded-[1px] ${slot.hour === utcHour ? "ring-1 ring-primary" : ""} ${full ? "bg-success" : some ? "bg-primary/50" : "bg-muted"}`}
+            />;
+          })}
+        </div>
+      </div>
+      <ul className="m-0 flex list-none flex-col divide-y divide-border-hairline p-0 text-sm">
+        {props.zones.map((item, i) => {
+          const info = tzLocalInfo(utcHour, item.tz, baseDate);
+          const dotCls = !info.ok ? "bg-destructive" : info.status === "work" ? "bg-success" : info.status === "shoulder" ? "bg-warning" : "bg-muted-foreground";
+          const statusText = !info.ok ? "Invalid timezone" : info.status === "work" ? "Work" : info.status === "shoulder" ? "Shoulder" : "Off";
+          return <li key={i} className="flex flex-wrap items-center justify-between gap-2 py-1.5">
+            <span className="flex min-w-0 items-center gap-2">
+              <span aria-hidden className={`size-2 shrink-0 rounded-full ${dotCls}`} />
+              <span className="font-medium text-foreground">{item.label}</span>
+              <span className="truncate font-mono text-xs text-muted-foreground">{item.tz}</span>
+            </span>
+            {info.ok ? (
+              <span className="flex items-center gap-2 text-xs tabular-nums">
+                <span className="text-muted-foreground">{info.weekday}{info.dayOffset ? ` (${info.dayOffset})` : ""}</span>
+                <span className="font-mono text-sm font-semibold text-foreground">{info.time}</span>
+                <span className="w-14 text-right text-muted-foreground">{statusText}</span>
+              </span>
+            ) : <span className="text-xs text-destructive">Invalid timezone</span>}
+          </li>;
+        })}
+      </ul>
+    </div>;
+  },
+});
+
 export const group: Group = {
   id: "widgets",
   name: "Widgets",
@@ -281,6 +415,9 @@ export const group: Group = {
     { component: Walkthrough, summary: "step-by-step guide", examples: [
       { name: "Setup", code: "root = Walkthrough([{title: \"Install\", body: \"Add the package to the app.\", code: \"npm install @acme/sdk\", language: \"sh\"}, {title: \"Configure\", body: \"Set **ACME_KEY** in `.env`.\"}, {title: \"Call it\", code: \"import { acme } from \\\"@acme/sdk\\\";\\nawait acme.ping();\", language: \"ts\"}], \"Add the SDK\")" },
       { name: "Plain steps", code: `root = Walkthrough(["Open Settings.", "Pick Billing.", "Choose Cancel plan and confirm."])` },
+    ] },
+    { component: TimeZones, summary: "multi-timezone meeting overlap planner", examples: [
+      { name: "Team sync", code: `root = TimeZones([{label: "SF", tz: "America/Los_Angeles"}, {label: "NYC", tz: "America/New_York"}, {label: "London", tz: "Europe/London"}, {label: "Bengaluru", tz: "Asia/Kolkata"}], 15, "Release sync")` },
     ] },
   ],
 };

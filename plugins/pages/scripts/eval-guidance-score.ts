@@ -81,14 +81,17 @@ export async function scoreGuidanceReply(test: GuidanceCase, reply: string, proc
   return { id: test.id, category: test.category, hasFence, validFences, fittingComponent, pass, components: [...components], diagnostics, ...(processFailure ? { processFailure } : {}) };
 }
 export function summarizeGuidanceRun(rows: Array<GuidanceScore & { variant: string }>) {
-  const variants: Record<string, { total: number; passed: number; categories: Record<string, { total: number; passed: number }>; components: Record<string, number> }> = {};
+  const variants: Record<string, { total: number; passed: number; uniqueComponents: number; categories: Record<string, { total: number; passed: number }>; components: Record<string, number> }> = {};
   for (const row of rows) {
-    const variant = variants[row.variant] ??= { total: 0, passed: 0, categories: {}, components: {} };
+    const variant = variants[row.variant] ??= { total: 0, passed: 0, uniqueComponents: 0, categories: {}, components: {} };
     variant.total++; variant.passed += Number(row.pass);
     const category = variant.categories[row.category] ??= { total: 0, passed: 0 };
     category.total++; category.passed += Number(row.pass);
     for (const name of row.components) variant.components[name] = (variant.components[name] ?? 0) + 1;
   }
+  for (const variant of Object.values(variants)) {
+    variant.uniqueComponents = Object.keys(variant.components).length;
+  }
   const baseline = variants.baseline, candidate = variants.new;
-  return { caveat: "Component fit is a structural heuristic, not semantic correctness. Tool-free eval does not prove BB delivery, rendering or workflows.", variants, delta: baseline && candidate ? { passed: candidate.passed - baseline.passed, passRate: candidate.passed / candidate.total - baseline.passed / baseline.total } : null };
+  return { caveat: "Component fit is a structural heuristic, not semantic correctness. Tool-free eval does not prove BB delivery, rendering or workflows.", variants, delta: baseline && candidate ? { passed: candidate.passed - baseline.passed, passRate: candidate.passed / candidate.total - baseline.passed / baseline.total, uniqueComponents: candidate.uniqueComponents - baseline.uniqueComponents } : null };
 }

@@ -43,15 +43,12 @@ or shared site, read-only, with their data saved when you publish.
 
 ## Standalone by default
 
-Pages needs BB 0.46.1 or later and no setup. Sharing (a Here.now API key) and map
-tiles (a Mapbox token) are optional settings. Each shows its own status where you
-use it: the Share popover says when the key is not set, and a map names the
-missing token. Pages does not require another BB plugin. If PR Review is installed separately,
+Pages needs BB 0.46.1 or later and no setup. Sharing (a Here.now API key) and a
+Mapbox token are optional settings. Without a Mapbox token, maps fall back to
+OpenStreetMap tiles. The Share popover says when sharing is not set up. Pages does not require another BB plugin. If PR Review is installed separately,
 it can publish structured review documents and receive actions from their page
 menus. That integration remains inactive otherwise.
 
-## Highcharts requirement
+## Free charts and legacy Highcharts note
 
-Charts on pages and in chat use the bundled Highcharts runtime. Highcharts is not MIT licensed.
-You must obtain and manage your own Highcharts license for your intended use;
-installing Pages does not grant one. Highcharts loads only when a chart draws. See the [Highcharts license](https://www.highcharts.com/license).
+OpenUI charts (`Chart`, `Sparkline`, `Gauge`, `CalendarHeatmap`, `Treemap`, `Waterfall`) in chat and published pages use Pages' built-in MIT SVG chart renderer with no external license required. Only legacy static HTML pages that declare `<figure class="chart">` load the bundled Highcharts runtime (`charts.js`), which is not MIT licensed and requires your own license for commercial use. See the [Highcharts license](https://www.highcharts.com/license).

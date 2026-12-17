@@ -1,7 +1,7 @@
 // Media: maps, galleries, before/after pictures, hotspots, and web image search. Map tiles, place names, photo search,
 // and remote pictures all come through useHost().web, so chat never loads a third-party URL itself. When a lookup fails
 // or is off, the component says so quietly and still draws what it can.
-import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEvent, type PointerEvent, type RefObject } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEvent, type PointerEvent, type RefObject } from "react";
 import { defineComponent, useIsStreaming } from "@openuidev/react-lang";
 import { ArrowUpRight, Image as ImageIcon, Maximize2, Minus, Plus, X } from "../icons.generated.js";
 import type { IconComponent } from "../glyph.js";
@@ -199,14 +199,16 @@ function WikiPhoto({ title, name, onError }: { title: string; name: string; onEr
 
 const PAN_STEP = 80;
 
-function MapTile({ tile, theme, onError }: { tile: Tile; theme: "light" | "dark"; onError: (message: string) => void }) {
-  const { value, error } = useAsk<{ dataUrl?: unknown }>("tile", { z: tile.z, x: tile.x, y: tile.y, theme });
+function MapTile({ tile, theme, onError, onProvider }: { tile: Tile; theme: "light" | "dark"; onError: (message: string) => void; onProvider?: (provider: "osm" | "mapbox") => void }) {
+  const { value, error } = useAsk<{ dataUrl?: unknown; provider?: unknown }>("tile", { z: tile.z, x: tile.x, y: tile.y, theme });
   useEffect(() => { if (error) onError(error); }, [error, onError]);
+  useEffect(() => { if (value?.provider === "osm") onProvider?.("osm"); }, [value?.provider, onProvider]);
   // One extra pixel, from rounded corners, hides the seams between fractional-zoom tiles.
   const side = Math.ceil(tile.size) + 1;
+  const osmDark = theme === "dark" && value?.provider === "osm";
   return <div className="absolute" style={{ left: Math.floor(tile.left), top: Math.floor(tile.top), width: side, height: side }}>
     <div className="absolute inset-0 border-r border-b border-border-hairline" />
-    {typeof value?.dataUrl === "string" ? <img src={value.dataUrl} alt="" draggable={false} className="absolute inset-0 size-full" /> : null}
+    {typeof value?.dataUrl === "string" ? <img src={value.dataUrl} alt="" draggable={false} className="absolute inset-0 size-full" style={osmDark ? { filter: "invert(1) hue-rotate(180deg) brightness(0.92) contrast(0.92)" } : undefined} /> : null}
   </div>;
 }
 
@@ -241,6 +243,10 @@ function MapBody({ markers, areas, center, zoom, route = false, tour: wantedTour
   const [active, setActive] = useState<string | null>(null);
   const [hover, setHover] = useState<string | null>(null);
   const [tileError, setTileError] = useState<string>();
+  const [osmAttribution, setOsmAttribution] = useState(false);
+  const handleProvider = useCallback((provider: "osm" | "mapbox") => {
+    if (provider === "osm") setOsmAttribution(true);
+  }, []);
 
   // Place names are looked up one at a time, nudged toward the places given as coordinates. A name still streaming waits.
   const marks = mapMarkers(markers);
@@ -369,7 +375,7 @@ function MapBody({ markers, areas, center, zoom, route = false, tour: wantedTour
         setMoved(zoomAround(view, view.zoom + 1, { left: event.clientX - rect.left, top: event.clientY - rect.top }, size));
       }}
       className={`relative h-72 cursor-grab touch-none select-none overflow-hidden rounded-md border border-border-hairline bg-background text-foreground active:cursor-grabbing ${focusRing}`}>
-      <div aria-hidden className="absolute inset-0">{visibleTiles(view, size).map((tile) => <MapTile key={tile.key} tile={tile} theme={dark ? "dark" : "light"} onError={setTileError} />)}</div>
+      <div aria-hidden className="absolute inset-0">{visibleTiles(view, size).map((tile) => <MapTile key={tile.key} tile={tile} theme={dark ? "dark" : "light"} onError={setTileError} onProvider={handleProvider} />)}</div>
       <svg className="pointer-events-none absolute inset-0" width={size.width} height={size.height}>
         {route ? dayGroups.map(group => {
           const stops = group.pins.filter(pin => positionByKey.get(pin.key)! < tour.shown);
@@ -398,6 +404,7 @@ function MapBody({ markers, areas, center, zoom, route = false, tour: wantedTour
         {control("Zoom out", Minus, () => zoomBy(-1), view.zoom <= MIN_ZOOM)}
         {control("Fit everything", Maximize2, () => setMoved(null), moved === null)}
       </div>
+      {osmAttribution ? <a data-map-ui="" href="https://www.openstreetmap.org/copyright" onClick={openWith(host.openUrl, "https://www.openstreetmap.org/copyright")} className={`absolute right-1 bottom-1 rounded bg-background/85 px-1.5 py-0.5 text-[10px] leading-none text-muted-foreground hover:text-foreground ${focusRing}`}>© OpenStreetMap</a> : null}
     </div>
     {pins.length + shapes.length > 0 ? <ul className="m-0 flex list-none flex-wrap gap-x-4 gap-y-0.5 p-0 text-sm">
       {order.map((p) => <li key={p.key}><button type="button" onClick={() => show(p.key, p.at)} onPointerEnter={() => setHover(p.key)} onPointerLeave={() => setHover(null)} className={`inline-flex cursor-pointer items-center gap-1.5 rounded-sm border-0 bg-transparent p-0 text-left text-foreground hover:underline ${active === p.key || hover === p.key ? "underline" : ""} ${focusRing}`}>

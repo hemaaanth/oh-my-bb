@@ -8,7 +8,8 @@ import {
   byStage, findLinks, formatAmount, formatElapsed, frameRows, niceTicks, overallStatus, readLogs, readPipeline,
   readTiles, readTrace, readWaterfall, treemapPoints, type Job, type LogLevel, type PipelineStatus,
 } from "./dev-logic.js";
-import { ChartFailed, useChartClass, useHighchart } from "./charts.js";
+import { SvgTreemap, SvgWaterfall } from "../charts-specialized.js";
+import { devExtraEntries } from "./dev-extra.js";
 import { BenchmarkView } from "../reports/BenchmarkView.js";
 import { CoverageView } from "../reports/CoverageView.js";
 import { DependenciesView } from "../reports/DependenciesView.js";
@@ -27,9 +28,6 @@ function Title({ text, children }: { text?: string; children?: ReactNode }) {
 function Empty({ text }: { text: string }) {
   return <p className="m-0 text-muted-foreground">{text}</p>;
 }
-
-
-const esc = (value: string) => value.replace(/[&<>"]/gu, (char) => `&#${char.charCodeAt(0)};`);
 
 
 const Benchmark = defineComponent({
@@ -175,27 +173,10 @@ const Treemap = defineComponent({
     const total = tiles.reduce((sum, tile) => sum + tile.value, 0);
     const unit = props.unit;
     const share = (value: number) => `${formatAmount(value, unit)} (${total ? ((value / total) * 100).toFixed(1) : 0}%)`;
-    const chartClass = useChartClass();
-    const nested = points.some((point) => point.parent);
-    const { canvas, failed } = useHighchart(points.length ? JSON.stringify({ points, unit }) : "", () => ({
-      chart: { className: "bb-treemap", spacing: [0, 0, 0, 0], margin: [0, 0, 0, 0] },
-      legend: { enabled: false },
-      tooltip: { shared: false, formatter() { return `${esc(this.name ?? "")}: <b>${share(Number((this as unknown as { value?: number }).value ?? 0))}</b>`; } },
-      series: [{
-        type: "treemap", name: "Items", layoutAlgorithm: "squarified", colorByPoint: false, data: points, animation: false,
-        dataLabels: { enabled: true, align: "left", verticalAlign: "top", padding: 4, formatter() { return `${esc(this.name ?? "")}<br/><span class="bb-faint">${formatAmount(Number((this as unknown as { value?: number }).value ?? 0), unit)}</span>`; } },
-        levels: nested ? [
-          { level: 1, groupPadding: 0, dataLabels: { enabled: true, headers: true, align: "left", verticalAlign: "top", padding: 3, formatter() { return `<b>${esc(this.name ?? "")}</b> <span class="bb-faint">${formatAmount(Number((this as unknown as { value?: number }).value ?? 0), unit)}</span>`; } } },
-          { level: 2 },
-        ] : undefined,
-      }],
-    }), ["treemap"]);
+    const ariaLabel = `${props.title || "Treemap"}: ${points.filter((point) => point.value !== undefined).map((point) => `${point.name} ${share(point.value!)}`).join(", ")}`;
     return <div className="flex min-w-0 flex-col gap-2">
       <Title text={props.title}>{tiles.length ? <span className="text-muted-foreground">{formatAmount(total, unit)} total</span> : null}</Title>
-      {points.length ? <div className={chartClass}>
-        <div role="img" aria-label={`${props.title || "Treemap"}: ${points.filter((point) => point.value !== undefined).map((point) => `${point.name} ${share(point.value!)}`).join(", ")}`} className="relative aspect-[16/9] w-full min-w-0"><div ref={canvas} aria-hidden="true" className="absolute inset-0" /></div>
-        <ChartFailed failed={failed} />
-      </div> : <Empty text="Nothing to show." />}
+      {points.length ? <SvgTreemap tiles={tiles} total={total} ariaLabel={ariaLabel} formatValue={(v) => formatAmount(v, unit)} /> : <Empty text="Nothing to show." />}
     </div>;
   },
 });
@@ -210,24 +191,9 @@ const Waterfall = defineComponent({
     const ticks = niceTicks(0, end || 1);
     const time = (ms: number) => formatAmount(ms, "ms");
     const said = (span: (typeof spans)[number]) => `${span.name}: starts at ${time(span.start)}, takes ${time(span.duration)}${span.failed ? ", failed" : ""}${span.detail ? `, ${span.detail}` : ""}`;
-    const chartClass = useChartClass();
-    const { canvas, failed } = useHighchart(spans.length ? JSON.stringify({ spans, ticks }) : "", () => ({
-      chart: { type: "xrange", className: "bb-waterfall", spacing: [0, 0, 0, 0] },
-      legend: { enabled: false },
-      xAxis: { type: "linear", min: 0, max: ticks[ticks.length - 1], tickPositions: ticks, opposite: true, labels: { formatter() { return time(Number(this.value)); } } },
-      // Indented names, with the detail on hover, like a trace viewer.
-      // Durations sit in a column on the right.
-      yAxis: [{ categories: spans.map((span) => span.name), reversed: true, title: { enabled: false }, labels: { useHTML: true, align: "left", reserveSpace: true, formatter() { const span = spans[this.pos]; return span ? `<span title="${esc(span.detail ? `${span.name} · ${span.detail}` : span.name)}" style="display:inline-block;max-width:14rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding-left:${span.depth * 0.75}rem">${esc(span.name)}</span>` : ""; } } }, { linkedTo: 0, opposite: true, reversed: true, categories: spans.map((span) => time(span.duration)), title: { enabled: false }, gridLineWidth: 0 }],
-      tooltip: { shared: false, formatter() { const span = spans[this.index]; return span ? esc(said(span)) : false; } },
-      plotOptions: { xrange: { pointWidth: 8, borderRadius: 2, groupPadding: 0, pointPadding: 0, states: { inactive: { enabled: false } } } },
-      series: [{ type: "xrange", name: props.title ?? "Spans", data: spans.map((span, i) => ({ x: span.start, x2: span.start + span.duration, y: i, colorIndex: 0, className: span.failed ? "bb-failed" : undefined })) }],
-    }), ["xrange"]);
     return <div className="flex min-w-0 flex-col gap-2">
       <Title text={props.title}>{spans.length ? <span className="text-muted-foreground">{spans.length} {spans.length === 1 ? "span" : "spans"} · {time(end)}</span> : null}</Title>
-      {spans.length ? <div className={chartClass}>
-        <div role="img" aria-label={spans.map(said).join("; ")} className="relative min-w-0" style={{ height: 28 + spans.length * 24 }}><div ref={canvas} aria-hidden="true" className="absolute inset-0" /></div>
-        <ChartFailed failed={failed} />
-      </div> : <Empty text="No spans." />}
+      {spans.length ? <SvgWaterfall spans={spans} ticks={ticks} ariaLabel={spans.map(said).join("; ")} formatMs={time} /> : <Empty text="No spans." />}
     </div>;
   },
 });
@@ -313,5 +279,6 @@ export const group: Group = {
       { name: "Trace", code: 'root = Waterfall([{name: "POST /checkout", start: 0, duration: 412}, {name: "auth", start: 4, duration: 22, depth: 1}, {name: "load cart", start: 28, duration: 96, depth: 1}, {name: "SELECT items", start: 31, duration: 80, depth: 2}, {name: "charge card", start: 130, duration: 270, depth: 1, failed: true, detail: "card_declined"}], "Request trace")' },
       { name: "From a HAR file", code: 'data = Query("file", {path: "/tmp/shop.har"}, {data: null})\nroot = Waterfall(data.data, "Page load")', tools: fileOf("/tmp/shop.har", { data: har }) },
     ] },
+    ...devExtraEntries,
   ],
 };

@@ -24,7 +24,7 @@ const Card = defineComponent({
     const depth = useContext(CardDepth);
     const variant = props.variant === "sunk" || props.variant === "clear" ? props.variant : depth > 0 ? "sunk" : "card";
     return <CardDepth.Provider value={depth + 1}>
-      <section className={`flex min-w-0 flex-1 flex-col gap-3 ${cardFrame[variant]}`}>{props.title ? <h3 className="m-0 font-semibold text-foreground">{props.title}</h3> : null}{renderNode(props.children)}</section>
+      <section className={`flex min-w-0 flex-1 flex-col gap-3 ${cardFrame[variant]}`}>{props.title ? <h3 data-spec-card-title={depth === 0 ? "" : undefined} className="m-0 font-semibold text-foreground">{props.title}</h3> : null}{renderNode(props.children)}</section>
     </CardDepth.Provider>;
   },
 });

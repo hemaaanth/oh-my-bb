@@ -1,17 +1,24 @@
 // Server half of spec fences: Query tools and web lookups. Each handler answers SpecResult, so a
 // failed call shows its message in the component instead of breaking the fence.
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
-import { rpcContract, type SpecResult } from "../../contract.js";
+import { REALTIME_CHANNEL, rpcContract, type SpecResult } from "../../contract.js";
 import { containedPath, resolveRoot, type FileSource } from "../files.js";
 import { bakeSpecs } from "./bake.js";
 import { runTool, type ReadRoot } from "./data.js";
 import { SpecError } from "./errors.js";
+import { createLiveStore } from "./live-store.js";
 import { runWeb } from "./web.js";
 import type { PageSettings } from "../settings.js";
 
 export const specRpcContract = defineRpcContract({
   specTool: rpcContract.specTool,
   specWeb: rpcContract.specWeb,
+  getSpecState: rpcContract.getSpecState,
+  saveSpecState: rpcContract.saveSpecState,
+  clearSpecState: rpcContract.clearSpecState,
+  listPins: rpcContract.listPins,
+  pinCard: rpcContract.pinCard,
+  unpinCard: rpcContract.unpinCard,
 });
 
 async function answer(log: BbPluginApi["log"], run: () => Promise<unknown>): Promise<SpecResult> {
@@ -31,6 +38,9 @@ const WORKSPACE_TOOLS = new Set(["changes", "commits", "pull_request"]);
 export type SpecBaker = (html: string, from: { threadId: string; source: FileSource; baseDir?: string }) => Promise<string>;
 
 export function registerSpec(bb: BbPluginApi, settings: PageSettings): { bake: SpecBaker } {
+  let liveStore: ReturnType<typeof createLiveStore> | null = null;
+  const live = () => (liveStore ??= createLiveStore(bb.storage.database()));
+
   bb.rpc.register(specRpcContract, {
     specTool: ({ threadId, tool, args }) => answer(bb.log, () => runTool(bb, { threadId, tool, args })),
     specWeb: ({ method, input }) => answer(bb.log, async () => {
@@ -38,6 +48,20 @@ export function registerSpec(bb: BbPluginApi, settings: PageSettings): { bake: S
       if (!webLookups) throw new SpecError("Web lookups are off in the Pages settings.");
       return runWeb(bb, method, input, mapboxToken?.trim());
     }),
+    getSpecState: ({ threadId, fenceKey }) => live().getSpecState(threadId, fenceKey),
+    saveSpecState: ({ threadId, fenceKey, state, sent }) => live().saveSpecState(threadId, fenceKey, { state, sent }),
+    clearSpecState: ({ threadId, fenceKey }) => live().clearSpecState(threadId, fenceKey),
+    listPins: ({ threadId }) => ({ pins: live().listPins(threadId) }),
+    pinCard: (input) => {
+      const pin = live().upsertPin({ ...input, pinnedBy: "user" });
+      bb.realtime.publish(REALTIME_CHANNEL, { kind: "pin", threadId: input.threadId, pinKey: pin.pinKey });
+      return pin;
+    },
+    unpinCard: ({ threadId, pinKey }) => {
+      live().removePin(threadId, pinKey);
+      bb.realtime.publish(REALTIME_CHANNEL, { kind: "pin", threadId, pinKey });
+      return { ok: true as const };
+    },
   });
   // A published page reads only what its publish could: Query("file") inside the root the page came from,
   // and the workspace's git tools when it came from the workspace. Other threads and environments are left out.

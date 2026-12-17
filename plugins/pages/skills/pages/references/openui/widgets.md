@@ -73,3 +73,15 @@ Plain steps:
 ```openui-lang
 root = Walkthrough(["Open Settings.", "Pick Billing.", "Choose Cancel plan and confirm."])
 ```
+
+## TimeZones
+
+`TimeZones(zones: {label: string, tz: string}[], hour?: number, title?: string)`
+
+Interactive multi-timezone meeting planner with UTC hour scrubber, 24h overlap bar, and Best overlap finder.
+
+Team sync:
+
+```openui-lang
+root = TimeZones([{label: "SF", tz: "America/Los_Angeles"}, {label: "NYC", tz: "America/New_York"}, {label: "London", tz: "Europe/London"}, {label: "Bengaluru", tz: "Asia/Kolkata"}], 15, "Release sync")
+```

@@ -53,6 +53,9 @@
   "Stats": {
    "$ref": "#/$defs/Stats"
   },
+  "Delta": {
+   "$ref": "#/$defs/Delta"
+  },
   "Badge": {
    "$ref": "#/$defs/Badge"
   },
@@ -124,6 +127,9 @@
   },
   "Calendar": {
    "$ref": "#/$defs/Calendar"
+  },
+  "Cron": {
+   "$ref": "#/$defs/Cron"
   },
   "CalendarHeatmap": {
    "$ref": "#/$defs/CalendarHeatmap"
@@ -239,6 +245,9 @@
   "App": {
    "$ref": "#/$defs/App"
   },
+  "ReactApp": {
+   "$ref": "#/$defs/ReactApp"
+  },
   "Benchmark": {
    "$ref": "#/$defs/Benchmark"
   },
@@ -265,6 +274,21 @@
   },
   "Waterfall": {
    "$ref": "#/$defs/Waterfall"
+  },
+  "ContextMeter": {
+   "$ref": "#/$defs/ContextMeter"
+  },
+  "HttpExchange": {
+   "$ref": "#/$defs/HttpExchange"
+  },
+  "AnnotatedCode": {
+   "$ref": "#/$defs/AnnotatedCode"
+  },
+  "SchemaDiff": {
+   "$ref": "#/$defs/SchemaDiff"
+  },
+  "Regex": {
+   "$ref": "#/$defs/Regex"
   },
   "Changes": {
    "$ref": "#/$defs/Changes"
@@ -317,6 +341,12 @@
   "Transcript": {
    "$ref": "#/$defs/Transcript"
   },
+  "Redline": {
+   "$ref": "#/$defs/Redline"
+  },
+  "FeatureMatrix": {
+   "$ref": "#/$defs/FeatureMatrix"
+  },
   "Flashcards": {
    "$ref": "#/$defs/Flashcards"
   },
@@ -328,6 +358,9 @@
   },
   "Walkthrough": {
    "$ref": "#/$defs/Walkthrough"
+  },
+  "TimeZones": {
+   "$ref": "#/$defs/TimeZones"
   }
  },
  "required": [
@@ -348,6 +381,7 @@
   "Callout",
   "Stat",
   "Stats",
+  "Delta",
   "Badge",
   "Tag",
   "Chips",
@@ -372,6 +406,7 @@
   "Timeline",
   "Tree",
   "Calendar",
+  "Cron",
   "CalendarHeatmap",
   "Diagram",
   "Mermaid",
@@ -410,6 +445,7 @@
   "Scene",
   "Shader",
   "App",
+  "ReactApp",
   "Benchmark",
   "Coverage",
   "Dependencies",
@@ -419,6 +455,11 @@
   "StackTrace",
   "Treemap",
   "Waterfall",
+  "ContextMeter",
+  "HttpExchange",
+  "AnnotatedCode",
+  "SchemaDiff",
+  "Regex",
   "Changes",
   "Commits",
   "Json",
@@ -436,10 +477,13 @@
   "Compare",
   "Provenance",
   "Transcript",
+  "Redline",
+  "FeatureMatrix",
   "Flashcards",
   "Quiz",
   "Timer",
-  "Walkthrough"
+  "Walkthrough",
+  "TimeZones"
  ],
  "additionalProperties": false,
  "$defs": {
@@ -794,6 +838,38 @@
    ],
    "additionalProperties": false,
    "description": "A row of Stat numbers that wraps on narrow screens."
+  },
+  "Delta": {
+   "type": "object",
+   "properties": {
+    "label": {
+     "type": "string"
+    },
+    "before": {
+     "type": "number"
+    },
+    "after": {
+     "type": "number"
+    },
+    "unit": {
+     "type": "string"
+    },
+    "better": {
+     "type": "string",
+     "enum": [
+      "higher",
+      "lower",
+      "neutral"
+     ]
+    }
+   },
+   "required": [
+    "label",
+    "before",
+    "after"
+   ],
+   "additionalProperties": false,
+   "description": "Before/after numeric delta card. Computes change amount and %; better is \"higher\" (default), \"lower\", or \"neutral\"."
   },
   "Badge": {
    "type": "object",
@@ -1455,6 +1531,25 @@
    ],
    "additionalProperties": false,
    "description": "A month calendar with events. date is \"yyyy-mm-dd\". month \"yyyy-mm\" picks the month shown first; it defaults to the first event's month, then today. People step between months and pick a day to see its events. tone colours an event: \"info\" (default), \"success\", \"warning\", \"danger\", or \"neutral\"."
+  },
+  "Cron": {
+   "type": "object",
+   "properties": {
+    "expr": {
+     "type": "string"
+    },
+    "title": {
+     "type": "string"
+    },
+    "tz": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "expr"
+   ],
+   "additionalProperties": false,
+   "description": "5-field cron schedule (or @hourly/@daily/@weekly/@monthly) in plain English with next 5 runs in the chosen IANA timezone (default UTC)."
   },
   "CalendarHeatmap": {
    "type": "object",
@@ -2966,6 +3061,23 @@
    "additionalProperties": false,
    "description": "Self-contained HTML/JavaScript for a custom visual, game or simulation. name is stable within this block and keys its saved state. Scripts run only after the fence closes. The opaque iframe blocks fetches and remote resource loads, but it can navigate its own frame and make a network request. Embed assets and code. localStorage persists up to 256 KB per app, with a 1 MB total budget; sessionStorage is memory-only. genui.answer(text) stages an answer for review in BB; null removes it. genui.canAnswer is false on published pages and downloads. genui.openLink(httpsUrl) requests a link from a user gesture. genui.reducedMotion and matchMedia expose motion preferences. Use CSS theme variables and the SVG kit classes t, ts, th, box, arr, leader and tone-good/warn/bad/info/accent. App actions include pane-scoped full screen, download, source, and sandbox limits."
   },
+  "ReactApp": {
+   "type": "object",
+   "properties": {
+    "name": {
+     "type": "string"
+    },
+    "code": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "name",
+    "code"
+   ],
+   "additionalProperties": false,
+   "description": "Sandboxed React 19 + TypeScript TSX component rendered with bundled React and zero network access. Export default a component or define function App(). Only 'react' imports are allowed; genui.answer(text) works from click handlers."
+  },
   "Benchmark": {
    "type": "object",
    "properties": {
@@ -3247,6 +3359,302 @@
    ],
    "additionalProperties": false,
    "description": "Spans on one time axis: trace spans, build steps, page requests. spans is [{name, start, duration, depth?, failed?, detail?}] (end works for duration; status failure marks it failed), a HAR file (browser devtools export), or Chrome trace events. unit is the unit of start and duration: ms (default), s, or us. depth indents a child span."
+  },
+  "ContextMeter": {
+   "type": "object",
+   "properties": {
+    "used": {
+     "type": "number"
+    },
+    "limit": {
+     "type": "number"
+    },
+    "segments": {
+     "type": "array",
+     "items": {
+      "type": "object",
+      "properties": {
+       "label": {
+        "type": "string"
+       },
+       "value": {
+        "type": "number"
+       },
+       "tone": {
+        "type": "string",
+        "enum": [
+         "neutral",
+         "info",
+         "success",
+         "warning",
+         "danger"
+        ]
+       }
+      },
+      "required": [
+       "label",
+       "value"
+      ],
+      "additionalProperties": false
+     }
+    },
+    "label": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "used",
+    "limit"
+   ],
+   "additionalProperties": false,
+   "description": "Token context or quota meter with optional labeled breakdown segments (System, History, Tools). Shows usage % and warns above 75% / 90%."
+  },
+  "HttpExchange": {
+   "type": "object",
+   "properties": {
+    "method": {
+     "type": "string"
+    },
+    "url": {
+     "type": "string"
+    },
+    "status": {
+     "type": "number"
+    },
+    "request": {
+     "type": "object",
+     "properties": {
+      "headers": {
+       "type": "object",
+       "propertyNames": {
+        "type": "string"
+       },
+       "additionalProperties": {
+        "type": [
+         "string",
+         "number"
+        ]
+       }
+      },
+      "body": {}
+     },
+     "additionalProperties": false
+    },
+    "response": {
+     "type": "object",
+     "properties": {
+      "headers": {
+       "type": "object",
+       "propertyNames": {
+        "type": "string"
+       },
+       "additionalProperties": {
+        "type": [
+         "string",
+         "number"
+        ]
+       }
+      },
+      "body": {}
+     },
+     "additionalProperties": false
+    },
+    "ms": {
+     "type": "number"
+    }
+   },
+   "required": [
+    "method",
+    "url"
+   ],
+   "additionalProperties": false,
+   "description": "HTTP request/response inspector. Masks auth/cookie/key headers by default, formats JSON bodies, and includes Copy as curl."
+  },
+  "AnnotatedCode": {
+   "type": "object",
+   "properties": {
+    "code": {
+     "type": "string"
+    },
+    "notes": {
+     "type": "array",
+     "items": {
+      "type": "object",
+      "properties": {
+       "line": {
+        "type": "number"
+       },
+       "endLine": {
+        "type": "number"
+       },
+       "title": {
+        "type": "string"
+       },
+       "text": {
+        "type": "string"
+       },
+       "tone": {
+        "type": "string",
+        "enum": [
+         "neutral",
+         "info",
+         "success",
+         "warning",
+         "danger"
+        ]
+       }
+      },
+      "required": [
+       "line",
+       "text"
+      ],
+      "additionalProperties": false
+     }
+    },
+    "language": {
+     "type": "string"
+    },
+    "file": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "code",
+    "notes"
+   ],
+   "additionalProperties": false,
+   "description": "Code with line-pinned callout notes and Next/Prev tour controls. line/endLine are 1-based inclusive line numbers."
+  },
+  "SchemaDiff": {
+   "type": "object",
+   "properties": {
+    "changes": {
+     "type": "array",
+     "items": {
+      "type": "object",
+      "properties": {
+       "table": {
+        "type": "string"
+       },
+       "op": {
+        "type": "string",
+        "enum": [
+         "create",
+         "alter",
+         "drop"
+        ]
+       },
+       "columns": {
+        "type": "array",
+        "items": {
+         "type": "object",
+         "properties": {
+          "op": {
+           "type": "string",
+           "enum": [
+            "add",
+            "drop",
+            "alter",
+            "rename"
+           ]
+          },
+          "name": {
+           "type": "string"
+          },
+          "to": {
+           "type": "string"
+          },
+          "type": {
+           "type": "string"
+          },
+          "fromType": {
+           "type": "string"
+          },
+          "nullable": {
+           "type": "boolean"
+          },
+          "breaking": {
+           "type": "boolean"
+          }
+         },
+         "required": [
+          "op",
+          "name"
+         ],
+         "additionalProperties": false
+        }
+       },
+       "indexes": {
+        "type": "array",
+        "items": {
+         "type": "object",
+         "properties": {
+          "op": {
+           "type": "string",
+           "enum": [
+            "add",
+            "drop"
+           ]
+          },
+          "name": {
+           "type": "string"
+          },
+          "columns": {
+           "type": "array",
+           "items": {
+            "type": "string"
+           }
+          }
+         },
+         "required": [
+          "op",
+          "name"
+         ],
+         "additionalProperties": false
+        }
+       }
+      },
+      "required": [
+       "table",
+       "op"
+      ],
+      "additionalProperties": false
+     }
+    },
+    "title": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "changes"
+   ],
+   "additionalProperties": false,
+   "description": "SQL/DB migration diff per table (create/alter/drop) with column type changes and Breaking badges on destructive changes."
+  },
+  "Regex": {
+   "type": "object",
+   "properties": {
+    "pattern": {
+     "type": "string"
+    },
+    "flags": {
+     "type": "string"
+    },
+    "samples": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     }
+    },
+    "title": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "pattern"
+   ],
+   "additionalProperties": false,
+   "description": "Interactive regular expression tester with match highlighting, capture groups, and ReDoS timeout protection."
   },
   "Changes": {
    "type": "object",
@@ -4045,6 +4453,132 @@
    "additionalProperties": false,
    "description": "Speaker-labelled call notes keep the existing [{speaker,text,time?,highlight?}] view. Transcript(tracks, title?, audio?) compares recognizer outputs: the first track is the reference. Each track has {name,words} or {name,text}; Whisper, Deepgram, AssemblyAI, SRT, and WebVTT work. Shows aligned words, word error rate, speaker errors, a zoomable timeline, and error navigation. audio is an optional scoped file or embedded data URL; no transcription service is called."
   },
+  "Redline": {
+   "type": "object",
+   "properties": {
+    "blocks": {
+     "anyOf": [
+      {
+       "type": "array",
+       "items": {
+        "type": "object",
+        "properties": {
+         "type": {
+          "type": "string",
+          "enum": [
+           "equal",
+           "insert",
+           "delete"
+          ]
+         },
+         "text": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "type",
+         "text"
+        ],
+        "additionalProperties": false
+       }
+      },
+      {
+       "type": "object",
+       "properties": {
+        "before": {
+         "type": "string"
+        },
+        "after": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "before",
+        "after"
+       ],
+       "additionalProperties": false
+      }
+     ]
+    },
+    "title": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "blocks"
+   ],
+   "additionalProperties": false,
+   "description": "Tracked inline prose diff with Redline, Clean, and Original views, word change counts, and Copy clean text."
+  },
+  "FeatureMatrix": {
+   "type": "object",
+   "properties": {
+    "columns": {
+     "type": "array",
+     "items": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "object",
+        "properties": {
+         "label": {
+          "type": "string"
+         },
+         "highlight": {
+          "type": "boolean"
+         }
+        },
+        "required": [
+         "label"
+        ],
+        "additionalProperties": false
+       }
+      ]
+     }
+    },
+    "rows": {
+     "type": "array",
+     "items": {
+      "type": "object",
+      "properties": {
+       "feature": {
+        "type": "string"
+       },
+       "group": {
+        "type": "string"
+       },
+       "values": {
+        "type": "array",
+        "items": {
+         "type": [
+          "boolean",
+          "string",
+          "number",
+          "null"
+         ]
+        }
+       }
+      },
+      "required": [
+       "feature",
+       "values"
+      ],
+      "additionalProperties": false
+     }
+    },
+    "title": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "columns",
+    "rows"
+   ],
+   "additionalProperties": false,
+   "description": "Grouped capability matrix. Values can be true (\"✓\"), false/null (\"–\"), \"partial\"/\"beta\"/\"addon\", or text. columns can be strings or {label, highlight?}."
+  },
   "Flashcards": {
    "type": "object",
    "properties": {
@@ -4177,6 +4711,41 @@
    ],
    "additionalProperties": false,
    "description": "A step-by-step guide shown one step at a time, with Back and Next, or all at once. steps are strings (the body) or {title?, body?, code?, language?}; body is Markdown, code shows as a code block."
+  },
+  "TimeZones": {
+   "type": "object",
+   "properties": {
+    "zones": {
+     "type": "array",
+     "items": {
+      "type": "object",
+      "properties": {
+       "label": {
+        "type": "string"
+       },
+       "tz": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "label",
+       "tz"
+      ],
+      "additionalProperties": false
+     }
+    },
+    "hour": {
+     "type": "number"
+    },
+    "title": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "zones"
+   ],
+   "additionalProperties": false,
+   "description": "Interactive multi-timezone meeting planner with UTC hour scrubber, 24h overlap bar, and Best overlap finder."
   }
  },
  "functions": {

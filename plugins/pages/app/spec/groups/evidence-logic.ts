@@ -72,3 +72,96 @@ export function formatClock(seconds: number): string {
   const [hours, minutes, secs] = [Math.floor(safe / 3600), Math.floor((safe % 3600) / 60), String(safe % 60).padStart(2, "0")];
   return hours > 0 ? `${hours}:${String(minutes).padStart(2, "0")}:${secs}` : `${minutes}:${secs}`;
 }
+
+export type RedlineSpan = { type: "equal" | "insert" | "delete"; text: string };
+
+const MAX_LCS_CELLS = 250_000;
+
+export function mergeRedlineSpans(spans: readonly RedlineSpan[]): RedlineSpan[] {
+  const out: RedlineSpan[] = [];
+  for (const span of spans) {
+    if (!span.text) continue;
+    const prev = out[out.length - 1];
+    if (prev && prev.type === span.type) prev.text += span.text;
+    else out.push({ type: span.type, text: span.text });
+  }
+  return out;
+}
+
+/** Word-preserving diff between `before` and `after`, with DP cap so large texts stay O(N). */
+export function diffWords(before: string, after: string): RedlineSpan[] {
+  if (before === after) return before ? [{ type: "equal", text: before }] : [];
+  const a = before.match(/\S+|\s+/gu) ?? [];
+  const b = after.match(/\S+|\s+/gu) ?? [];
+
+  let start = 0;
+  while (start < a.length && start < b.length && a[start] === b[start]) start++;
+  let endA = a.length - 1;
+  let endB = b.length - 1;
+  while (endA >= start && endB >= start && a[endA] === b[endB]) {
+    endA--;
+    endB--;
+  }
+
+  const out: RedlineSpan[] = [];
+  if (start > 0) out.push({ type: "equal", text: a.slice(0, start).join("") });
+
+  const midA = a.slice(start, endA + 1);
+  const midB = b.slice(start, endB + 1);
+  if (midA.length === 0 && midB.length > 0) {
+    out.push({ type: "insert", text: midB.join("") });
+  } else if (midB.length === 0 && midA.length > 0) {
+    out.push({ type: "delete", text: midA.join("") });
+  } else if (midA.length * midB.length > MAX_LCS_CELLS) {
+    if (midA.length) out.push({ type: "delete", text: midA.join("") });
+    if (midB.length) out.push({ type: "insert", text: midB.join("") });
+  } else if (midA.length > 0 || midB.length > 0) {
+    const m = midA.length;
+    const n = midB.length;
+    const dp = new Uint32Array((m + 1) * (n + 1));
+    for (let i = m - 1; i >= 0; i--) {
+      for (let j = n - 1; j >= 0; j--) {
+        if (midA[i] === midB[j]) dp[i * (n + 1) + j] = 1 + dp[(i + 1) * (n + 1) + (j + 1)]!;
+        else dp[i * (n + 1) + j] = Math.max(dp[(i + 1) * (n + 1) + j]!, dp[i * (n + 1) + (j + 1)]!);
+      }
+    }
+    let i = 0;
+    let j = 0;
+    while (i < m && j < n) {
+      if (midA[i] === midB[j]) {
+        out.push({ type: "equal", text: midA[i]! });
+        i++;
+        j++;
+      } else if (dp[(i + 1) * (n + 1) + j]! >= dp[i * (n + 1) + (j + 1)]!) {
+        out.push({ type: "delete", text: midA[i]! });
+        i++;
+      } else {
+        out.push({ type: "insert", text: midB[j]! });
+        j++;
+      }
+    }
+    while (i < m) out.push({ type: "delete", text: midA[i++]! });
+    while (j < n) out.push({ type: "insert", text: midB[j++]! });
+  }
+
+  if (endA + 1 < a.length) out.push({ type: "equal", text: a.slice(endA + 1).join("") });
+  return mergeRedlineSpans(out);
+}
+
+const countWords = (text: string) => (text.trim() ? text.trim().split(/\s+/u).length : 0);
+
+export function wordCounts(spans: readonly RedlineSpan[]): { added: number; removed: number } {
+  let added = 0;
+  let removed = 0;
+  for (const s of spans) {
+    if (s.type === "insert") added += countWords(s.text);
+    else if (s.type === "delete") removed += countWords(s.text);
+  }
+  return { added, removed };
+}
+
+export const cleanTextFromSpans = (spans: readonly RedlineSpan[]): string =>
+  spans.filter((s) => s.type !== "delete").map((s) => s.text).join("");
+
+export const originalTextFromSpans = (spans: readonly RedlineSpan[]): string =>
+  spans.filter((s) => s.type !== "insert").map((s) => s.text).join("");

@@ -2,6 +2,7 @@
 import { act, cleanup, fireEvent, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadPluginApp, renderSlot, type RenderedSlot } from "@get-bb/plugin-sdk/testing/app";
+import { experimental_makeActionContext } from "@get-bb/plugin-sdk/testing";
 import { parseDirective } from "./app/directives.js";
 import { replyKey } from "./app/reply.js";
 
@@ -560,8 +561,8 @@ chart = Chart("bar", ["Mon", "Tue"], [Series("Signups", [4, 9]), Series("Churn",
   it("switches tabs and renders charts, code, and diffs with BB's viewers", async () => {
     const slot = renderSlot(fence, props(views));
     const chart = await slot.findByRole("img", { name: "Bar chart of Signups, Churn over Mon, Tue" });
-    // Highcharts draws each series in styled mode, with the chart CSS in place. jsdom has no layout, so no bars.
-    await waitFor(() => expect(chart.querySelectorAll(".highcharts-series.highcharts-column-series")).toHaveLength(2));
+    // Built-in SVG renderer draws each series synchronously with BB theme tokens.
+    expect(chart.querySelectorAll("[data-chart-series]")).toHaveLength(2);
     expect(slot.getByText("Churn")).toBeTruthy();
     const codeTab = slot.getByRole("tab", { name: "Code" });
     fireEvent.keyDown(slot.getByRole("tab", { name: "Trend" }), { key: "ArrowRight" });
@@ -659,6 +660,355 @@ chart = Chart("bar", ["Mon", "Tue"], [Series("Signups", [4, 9]), Series("Churn",
   it("shows BB's code block for a finished fence that does not parse", async () => {
     const slot = renderSlot(fence, props("this is not openui"));
     expect(await slot.findByText("original code block")).toBeTruthy();
+    slot.lifecycle.unmount();
+  });
+
+  it("offers quiet card actions for side panel, reset, copy, and source toggle without PNG export", async () => {
+    const send = vi.fn().mockResolvedValue({});
+    const slot = renderSlot(fence, props(program), { sdk: { threads: { send, updatePluginMetadata: vi.fn().mockResolvedValue({}) } } as never });
+    fireEvent.click(await slot.findByText("Ads"));
+    fireEvent.click(slot.getByRole("button", { name: "Approve" }));
+    await waitFor(() => expect(slot.getByRole("button", { name: "Approve" }).hasAttribute("disabled")).toBe(true));
+
+    const openCardMenu = async () => {
+      fireEvent.keyDown(slot.getByRole("button", { name: "Card actions" }), { key: "Enter" });
+      await slot.findByRole("menu");
+    };
+
+    await openCardMenu();
+    expect(slot.queryByRole("menuitem", { name: /png|image/i })).toBeNull();
+
+    fireEvent.click(slot.getByRole("menuitem", { name: "Open in side panel" }));
+    expect(slot.inspection.experimental_panelCalls.at(-1)).toMatchObject({
+      method: "openTab",
+      options: {
+        tab: { id: "page", context: { kind: "thread" }, availability: "action" },
+        title: "Launch check",
+        params: { specCode: program, specLanguage: "openui-lang", threadId: "thread-a", fenceKey: "m1#openui-lang#0", specTitle: "Launch check" },
+      },
+    });
+
+    await openCardMenu();
+    fireEvent.click(slot.getByRole("menuitem", { name: "Copy source" }));
+    await waitFor(() => expect(slot.inspection.experimental_clipboardWrites).toEqual([{ text: program }]));
+
+    await openCardMenu();
+    fireEvent.click(slot.getByRole("menuitem", { name: "Show source" }));
+    expect(slot.getByText("original code block")).toBeTruthy();
+
+    await openCardMenu();
+    fireEvent.click(slot.getByRole("menuitem", { name: "Hide source" }));
+    expect(slot.queryByText("original code block")).toBeNull();
+
+    await openCardMenu();
+    fireEvent.click(slot.getByRole("menuitem", { name: "Reset inputs" }));
+    await waitFor(() => expect(slot.getByRole("button", { name: "Approve" }).hasAttribute("disabled")).toBe(false));
+    slot.lifecycle.unmount();
+  });
+
+  it("opens openui-lang cards inside the thread panel", async () => {
+    const slot = renderSlot(panel, {
+      threadId: "thread-a",
+      environment: null,
+      params: { specCode: program, specLanguage: "openui-lang", threadId: "thread-a", fenceKey: "m1#openui-lang#0", specTitle: "Launch check" },
+    });
+    expect(await slot.findByRole("heading", { name: "Launch check", level: 2 })).toBeTruthy();
+    expect(slot.getByRole("button", { name: "Approve" })).toBeTruthy();
+    fireEvent.keyDown(slot.getByRole("button", { name: "Card actions" }), { key: "Enter" });
+    await slot.findByRole("menu");
+    expect(slot.queryByRole("menuitem", { name: "Open in side panel" })).toBeNull();
+    expect(slot.getByRole("menuitem", { name: "Reset inputs" })).toBeTruthy();
+    slot.lifecycle.unmount();
+  });
+});
+
+describe("Pages actions, commands, and page-ask picker", () => {
+  it("registers Show as Pages UI on assistant messages and the composer command", async () => {
+    const messageAction = app.messageActions.find(({ id }) => id === "pages-as-ui")!;
+    const command = app.composerCommands.find(({ id }) => id === "pages-show-ui")!;
+    expect(messageAction).toBeDefined();
+    expect(command).toBeDefined();
+
+    const send = vi.fn().mockResolvedValue({});
+    const confirm = vi.fn();
+    const ctx = experimental_makeActionContext({ sdk: { threads: { send } } as never });
+
+    expect(messageAction.experimental_item!({
+      ...ctx,
+      data: undefined,
+      requestEdit: null,
+      message: { id: "u1", threadId: "thread-a", role: "user", text: "Hi", sourceSeqEnd: 1, experimental_messageSeq: 1, experimental_settled: true, experimental_attachments: [], experimental_imageUrls: [] } as never,
+    })).toBeNull();
+
+    const evaluated = messageAction.experimental_item!({
+      ...ctx,
+      data: undefined,
+      requestEdit: null,
+      message: { id: "a1", threadId: "thread-a", role: "assistant", text: "Here are three options...", sourceSeqEnd: 2, experimental_messageSeq: 2, experimental_settled: true, experimental_attachments: [], experimental_imageUrls: [] } as never,
+    })!;
+    expect(evaluated.label).toBe("Show as Pages UI");
+    await evaluated.run({ invokedFrom: "button", confirm });
+    expect(send).toHaveBeenCalledWith({
+      threadId: "thread-a",
+      mode: "queue-if-active",
+      input: [{ type: "text", text: expect.stringContaining("openui-lang"), mentions: [] }],
+    });
+    expect(confirm).toHaveBeenCalledTimes(1);
+
+    await command.run({
+      ...ctx,
+      composer: { scope: { kind: "thread", threadId: "thread-b", projectId: "project-1", environmentId: null } } as never,
+    });
+    expect(send).toHaveBeenCalledWith({
+      threadId: "thread-b",
+      mode: "queue-if-active",
+      input: [{ type: "text", text: expect.stringContaining("openui-lang"), mentions: [] }],
+    });
+  });
+
+  it("renders page-ask forms and submits structured values or skips", async () => {
+    const askSlot = app.pendingInteractions.find(({ id }) => id === "page-ask")!;
+    expect(askSlot).toBeDefined();
+    const submit = vi.fn().mockResolvedValue(undefined);
+    const cancel = vi.fn().mockResolvedValue(undefined);
+    const formCode = 'root = Form("pick", [Choice("env", ["Staging", "Prod"], "Environment")], [Button("Continue")])';
+
+    const slot = renderSlot(askSlot, {
+      interaction: {
+        id: "ask-1",
+        threadId: "thread-a",
+        title: "Pick environment",
+        payload: { language: "openui-lang", code: formCode },
+        createdAt: 1,
+        expiresAt: null,
+      },
+      submit,
+      cancel,
+    });
+
+    fireEvent.click(await slot.findByText("Prod"));
+    fireEvent.click(slot.getByRole("button", { name: "Continue" }));
+    await waitFor(() => expect(submit).toHaveBeenCalledWith({
+      button: "Continue",
+      summary: "Prod",
+      values: { env: "Prod" },
+    }));
+
+    fireEvent.click(slot.getByRole("button", { name: "Skip" }));
+    await waitFor(() => expect(cancel).toHaveBeenCalledTimes(1));
+    slot.lifecycle.unmount();
+  });
+});
+
+describe("Wave 2 live state, polling, and pinned cards", () => {
+  const Original = () => <pre>original code block</pre>;
+  const fence = app.codeFenceRenderers.find(({ id }) => id === "pages-spec")!;
+  const pinnedHeader = app.threadHeaderRows.find(({ id }) => id === "pages-pins")!;
+  const props = (code: string, status: "closed" | "streaming" = "closed") => ({ code, language: "openui-lang", status, index: 0, message, Original });
+
+  beforeEach(() => {
+    localStorage.clear();
+    vi.stubGlobal("ResizeObserver", class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    });
+  });
+
+  it("supports live polling controls, pause/resume catch-up, cooldown, and KV realtime refresh", async () => {
+    vi.useFakeTimers();
+    try {
+      let kvSeq = 0;
+      const specTool = vi.fn(async ({ tool }: { tool: string }) => {
+        kvSeq += 1;
+        if (tool === "kv_get") return { ok: true, data: { key: "status-note", scope: "project", found: true, value: `KV v${kvSeq}`, updatedAt: "2026-12-16T00:00:00.000Z" } };
+        return { ok: true, data: {} };
+      });
+      const kvCode = 'note = Query("kv_get", {key: "status-note", scope: "project"}, {found: false, value: null}, 10)\nroot = Text(note.found ? note.value : "Loading")';
+      const slot = renderSlot(fence, props(kvCode), { rpc: { specTool } as never });
+      const flush = () => act(async () => { await vi.advanceTimersByTimeAsync(0); });
+
+      await flush();
+      expect(specTool).toHaveBeenCalledTimes(1);
+      expect(slot.getByText("KV v1")).toBeTruthy();
+      expect(slot.getByText("Live · 10s")).toBeTruthy();
+      expect(slot.getByRole("button", { name: "Refresh data" }).querySelector('[data-icon="ArrowReloadHorizontal"]')).toBeTruthy();
+      expect(slot.getByRole("button", { name: "Card actions" }).querySelector('[data-icon="MoreHorizontal"]')).toBeTruthy();
+
+      // Pausing skips scheduled ticks without losing current data; resuming catches up.
+      fireEvent.click(slot.getByRole("button", { name: "Pause auto-refresh" }));
+      expect(slot.getByText("Paused")).toBeTruthy();
+      await act(async () => { await vi.advanceTimersByTimeAsync(10_500); });
+      expect(specTool).toHaveBeenCalledTimes(1);
+
+      fireEvent.click(slot.getByRole("button", { name: "Resume auto-refresh" }));
+      await flush();
+      expect(specTool).toHaveBeenCalledTimes(2);
+      expect(slot.getByText("KV v2")).toBeTruthy();
+
+      // Manual refresh bypasses cooldown immediately.
+      fireEvent.click(slot.getByRole("button", { name: "Refresh data" }));
+      await flush();
+      expect(specTool).toHaveBeenCalledTimes(3);
+      expect(slot.getByText("KV v3")).toBeTruthy();
+
+      // Realtime KV notification forces fresh reload automatically.
+      await slot.behavior.emitRealtime(REALTIME_CHANNEL, { kind: "kv", scope: "project", scopeId: "project-1", key: "status-note" });
+      await flush();
+      expect(specTool).toHaveBeenCalledTimes(4);
+      expect(slot.getByText("KV v4")).toBeTruthy();
+
+      slot.lifecycle.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("unifies live polling and actions menu into one pill for live cards and keeps static cards hover-only", async () => {
+    const specTool = vi.fn().mockResolvedValue({ ok: true, data: { found: true, value: "OK" } });
+
+    const titledLive = renderSlot(
+      fence,
+      props('q = Query("kv_get", {key: "k"}, {found: false, value: null}, 15)\nroot = Card([Text(q.value ?? "")], "Live board")'),
+      { rpc: { specTool } as never },
+    );
+    await waitFor(() => expect(titledLive.getByRole("heading", { name: "Live board" })).toBeTruthy());
+    const pauseBtn = titledLive.getByRole("button", { name: "Pause auto-refresh" });
+    const refreshBtn = titledLive.getByRole("button", { name: "Refresh data" });
+    const liveMenuBtn = titledLive.getByRole("button", { name: "Card actions" });
+    expect(liveMenuBtn.parentElement).toBe(pauseBtn.parentElement);
+    expect(liveMenuBtn.parentElement).toBe(refreshBtn.parentElement);
+    expect(liveMenuBtn.className).not.toContain("opacity-0");
+    expect(titledLive.getByRole("heading", { name: "Live board" }).hasAttribute("data-spec-card-title")).toBe(true);
+    expect(titledLive.container.querySelector("[data-pages-fence]")?.className).toContain("[&_[data-spec-card-title]]:pr-40");
+    titledLive.lifecycle.unmount();
+
+    const untitledLive = renderSlot(
+      fence,
+      props('q = Query("kv_get", {key: "k"}, {found: false, value: null}, 15)\nroot = Text(q.value ?? "")'),
+      { rpc: { specTool } as never },
+    );
+    await waitFor(() => expect(untitledLive.getByRole("button", { name: "Pause auto-refresh" })).toBeTruthy());
+    const unframedPill = untitledLive.getByRole("button", { name: "Card actions" }).parentElement!;
+    expect(unframedPill).toBe(untitledLive.getByRole("button", { name: "Pause auto-refresh" }).parentElement);
+    expect(unframedPill.parentElement?.className).toContain("justify-end");
+    untitledLive.lifecycle.unmount();
+
+    const staticCard = renderSlot(fence, props('root = Card([Text("Static body")], "Static board")'));
+    await waitFor(() => expect(staticCard.getByRole("heading", { name: "Static board" })).toBeTruthy());
+    expect(staticCard.getByRole("button", { name: "Card actions" }).className).toContain("opacity-0");
+    staticCard.lifecycle.unmount();
+  });
+
+  it("hydrates and saves server spec state and clears it on Reset inputs", async () => {
+    const formCode = 'root = Form("launch", [Choice("channel", ["Email", "Ads"], "Channel")], [Button("Approve")])';
+    const getSpecState = vi.fn().mockResolvedValue({
+      state: { launch: { channel: { value: "Ads", componentType: "Choice" } } },
+      sent: { launch: "Approve" },
+      updatedAt: "2026-12-16T00:00:00.000Z",
+    });
+    const saveSpecState = vi.fn().mockResolvedValue({ ok: true, updatedAt: "2026-12-16T00:00:01.000Z" });
+    const clearSpecState = vi.fn().mockResolvedValue({ ok: true });
+
+    const slot = renderSlot(fence, props(formCode), {
+      rpc: { getSpecState, saveSpecState, clearSpecState } as never,
+    });
+
+    await waitFor(() => expect(slot.getByRole("button", { name: "Approve" }).hasAttribute("disabled")).toBe(true));
+    expect(slot.getByRole("button", { name: "Ads" }).getAttribute("aria-pressed")).toBe("true");
+
+    fireEvent.keyDown(slot.getByRole("button", { name: "Card actions" }), { key: "Enter" });
+    fireEvent.click(await slot.findByRole("menuitem", { name: "Reset inputs" }));
+    await waitFor(() => expect(clearSpecState).toHaveBeenCalledWith({ threadId: "thread-a", fenceKey: "m1#openui-lang#0" }));
+    expect(slot.getByRole("button", { name: "Approve" }).hasAttribute("disabled")).toBe(false);
+
+    fireEvent.click(slot.getByRole("button", { name: "Email" }));
+    await waitFor(() => expect(saveSpecState).toHaveBeenCalledWith(expect.objectContaining({
+      threadId: "thread-a",
+      fenceKey: "m1#openui-lang#0",
+      state: expect.objectContaining({ launch: expect.anything() }),
+    })));
+    slot.lifecycle.unmount();
+  });
+
+  it("pins and unpins cards from the card menu", async () => {
+    const pinCard = vi.fn(async (input) => ({ ...input, pinnedBy: "user", createdAt: "2026-12-16T00:00:00.000Z", updatedAt: "2026-12-16T00:00:00.000Z" }));
+    const unpinCard = vi.fn().mockResolvedValue({ ok: true });
+    const listPins = vi.fn().mockResolvedValue({ pins: [] });
+    const code = 'h = Heading("Ops status")\nroot = Stack([h, Text("OK")])';
+
+    const slot = renderSlot(fence, props(code), { rpc: { listPins, pinCard, unpinCard } as never });
+    await slot.findByText("Ops status");
+
+    fireEvent.keyDown(slot.getByRole("button", { name: "Card actions" }), { key: "Enter" });
+    fireEvent.click(await slot.findByRole("menuitem", { name: "Pin to thread" }));
+    await waitFor(() => expect(pinCard).toHaveBeenCalledWith({
+      threadId: "thread-a",
+      pinKey: "m1#openui-lang#0",
+      title: "Ops status",
+      code,
+      language: "openui-lang",
+    }));
+
+    fireEvent.keyDown(slot.getByRole("button", { name: "Card actions" }), { key: "Enter" });
+    fireEvent.click(await slot.findByRole("menuitem", { name: "Unpin from thread" }));
+    await waitFor(() => expect(unpinCard).toHaveBeenCalledWith({ threadId: "thread-a", pinKey: "m1#openui-lang#0" }));
+    slot.lifecycle.unmount();
+  });
+
+  it("renders PinnedBar collapsed with no background fetches, expands live card, opens in panel, and unpins", async () => {
+    expect(pinnedHeader).toBeDefined();
+
+    const empty = renderSlot(pinnedHeader, { threadId: "thread-a", projectId: "project-1", environment: null }, {
+      rpc: { listPins: async () => ({ pins: [] }) } as never,
+    });
+    await waitFor(() => expect(empty.container.firstChild).toBeNull());
+    empty.lifecycle.unmount();
+
+    const specTool = vi.fn().mockResolvedValue({ ok: true, data: { found: true, value: "Pinned live!" } });
+    const unpinCard = vi.fn().mockResolvedValue({ ok: true });
+    const pinCode = 'q = Query("kv_get", {key: "k"}, {found: false, value: null}, 10)\nroot = Text(q.found ? q.value : "Waiting")';
+    const slot = renderSlot(pinnedHeader, { threadId: "thread-a", projectId: "project-1", environment: null }, {
+      rpc: {
+        listPins: async () => ({
+          pins: [{
+            threadId: "thread-a",
+            pinKey: "board-1",
+            title: "Live board",
+            code: pinCode,
+            language: "openui-lang",
+            pinnedBy: "agent",
+            createdAt: "2026-12-16T00:00:00.000Z",
+            updatedAt: "2026-12-16T00:00:00.000Z",
+          }],
+        }),
+        specTool,
+        unpinCard,
+      } as never,
+    });
+
+    const toggle = await slot.findByRole("button", { name: "Live board" });
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(specTool).not.toHaveBeenCalled();
+
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    await slot.findByText("Pinned live!");
+    expect(specTool).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(slot.getByRole("button", { name: "Open Live board in side panel" }));
+    expect(slot.inspection.experimental_panelCalls.at(-1)).toMatchObject({
+      method: "openTab",
+      options: {
+        tab: { id: "page", context: { kind: "thread" }, availability: "action" },
+        title: "Live board",
+        params: { specCode: pinCode, specLanguage: "openui-lang", threadId: "thread-a", fenceKey: "board-1", specTitle: "Live board" },
+      },
+    });
+
+    fireEvent.click(slot.getByRole("button", { name: "Unpin Live board" }));
+    await waitFor(() => expect(unpinCard).toHaveBeenCalledWith({ threadId: "thread-a", pinKey: "board-1" }));
+    expect(slot.queryByRole("button", { name: "Live board" })).toBeNull();
     slot.lifecycle.unmount();
   });
 });

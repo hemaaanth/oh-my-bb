@@ -4,13 +4,16 @@ import { sceneErrors } from "../../app/spec/gpu/scene.js";
 import { shaderErrors, shaderInputNames, shaderPasses } from "../../app/spec/gpu/shader-args.js";
 import type { Props } from "../../app/spec/gpu/values.js";
 import { EDGES_ERROR, histogram, readSample } from "../../app/spec/groups/distribution.js";
-import { evaluateSpec, specElements } from "./evaluate.js";
+import { evalRefreshSeconds, evaluateSpec, specElements } from "./evaluate.js";
 import { checkShader } from "./glsl-check.js";
 import schema from "./library.schema.json";
 import { checkApp } from "./app-lint.js";
+import { checkTsxApp } from "./tsx-lint.js";
+import { renderOutline } from "./outline.js";
+import { collectHints } from "./shape-hints.js";
 
-export interface SpecIssue { severity: "error" | "warning"; kind: "parse" | "runtime" | "scene" | "shader" | "chart" | "probe"; component?: string; state?: string; message: string }
-export interface SpecCheck { ok: boolean; checks: number; issues: SpecIssue[] }
+export interface SpecIssue { severity: "error" | "warning"; kind: "parse" | "runtime" | "scene" | "shader" | "chart" | "probe" | "hint"; component?: string; state?: string; message: string }
+export interface SpecCheck { ok: boolean; checks: number; issues: SpecIssue[]; outline?: string }
 export const MAX_SPEC_CHARS = 100_000;
 const MAX_PROBES = 64;
 const parser = createParser(schema as unknown as LibraryJSONSchema);
@@ -69,10 +72,11 @@ function probes(result: ParseResult, queries: ReadonlyMap<string, unknown>): { v
   return [...candidates.values()];
 }
 
-/** Validate native OpenUI, including independent bound-control edges and Scene times 0 and 1. */
+/** Validate native OpenUI, including independent bound-control edges, Scene times 0 and 1, shape hints, and outline. */
 export function checkOpenUi(code: string, queries: ReadonlyMap<string, unknown> = new Map(), parsed?: ParseResult): SpecCheck {
   const issues: SpecIssue[] = [];
   let checks = 0, hasErrors = false;
+  let outline: string | undefined;
   const seen = new Set<string>();
   const report = (issue: SpecIssue) => {
     if (issue.severity === "error") hasErrors = true;
@@ -86,12 +90,22 @@ export function checkOpenUi(code: string, queries: ReadonlyMap<string, unknown> 
   for (const error of result.meta.errors) report({ severity: error.severity ?? "error", kind: "parse", component: error.component, message: error.message });
   if (result.meta.incomplete) report({ severity: "error", kind: "parse", message: "The program is incomplete." });
   for (const name of result.meta.unresolved) report({ severity: "error", kind: "parse", message: `Unresolved reference ${name}.` });
+  for (const query of result.queryStatements) {
+    const seconds = evalRefreshSeconds(query);
+    if (seconds !== null && seconds > 0 && seconds < 5) {
+      report({ severity: "warning", kind: "hint", component: "Query", message: "Query refreshInterval below 5s is clamped to 5s at runtime." });
+    }
+  }
   const shaderChecks = new Map<string, string[]>();
   const run = (overrides: Record<string, unknown>, state?: string) => {
     checks++;
     const evaluated = evaluateSpec(result, queries, overrides);
     for (const message of evaluated.errors) report({ severity: "error", kind: "runtime", state, message });
     if (!evaluated.root) { report({ severity: "error", kind: "runtime", state, message: "The program does not produce a root component." }); return; }
+    if (state === undefined) {
+      outline = renderOutline(evaluated.root);
+      for (const hint of collectHints(evaluated.root)) report(hint);
+    }
     for (const node of specElements(evaluated.root)) {
       if (node.typeName === "Scene") {
         const objects = prepareSceneObjects(node.props.objects, node.props.inputs as Record<string, number | boolean> | undefined);
@@ -109,8 +123,12 @@ export function checkOpenUi(code: string, queries: ReadonlyMap<string, unknown> 
         const samples = series.map((series) => readSample(String(series.props?.name ?? ""), Array.isArray(series.props?.values) ? series.props.values : []).values);
         if (!histogram(Array.isArray(node.props.labels) ? node.props.labels : [], samples)) report({ severity: "error", kind: "chart", component: "Chart", state, message: EDGES_ERROR });
       } else if (node.typeName === "App" && typeof node.props.html === "string") {
-        const app = checkApp(node.props.html);
+        // Inline widgets inside an OpenUI reply don't have document layout structure, so only run script/CSP checks.
+        const app = checkApp(node.props.html, { styleLint: false });
         if (!app.ok) report({ severity: "error", kind: "runtime", component: "App", state, message: app.report });
+      } else if (node.typeName === "ReactApp" && typeof node.props.code === "string") {
+        const tsx = checkTsxApp(node.props.code);
+        if (!tsx.ok) report({ severity: "error", kind: "runtime", component: "ReactApp", state, message: tsx.report });
       }
     }
   };
@@ -118,7 +136,7 @@ export function checkOpenUi(code: string, queries: ReadonlyMap<string, unknown> 
   const boundaries = probes(result, queries);
   for (const { variable, value } of boundaries.slice(0, MAX_PROBES)) run({ [variable]: value }, `${variable}=${JSON.stringify(value)}`);
   if (boundaries.length > MAX_PROBES) report({ severity: "warning", kind: "probe", message: `Checked the first ${MAX_PROBES} bound-control edges; ${boundaries.length - MAX_PROBES} remain.` });
-  return { ok: !hasErrors, checks, issues };
+  return { ok: !hasErrors, checks, issues, ...(outline ? { outline } : {}) };
 }
 
 export function parseCheckedSpec(code: string): ParseResult {

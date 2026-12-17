@@ -4,7 +4,9 @@ import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from
 import { z } from "zod";
 import { useCopy, useHost } from "../host.js";
 import { Chevron, focusRing, seriesColor, type Group } from "../kit.js";
-import { ChartFailed, useChartClass, useHighchart } from "./charts.js";
+import { SvgCalendarHeatmap, SvgGauge, SvgSparkline } from "../charts-specialized.js";
+import { Clock } from "../icons.generated.js";
+import { describeCron, isValidTimeZone, nextCronRuns, parseCron } from "./cron-logic.js";
 import { SourceLine } from "../SourceLine.js";
 import { bindSourceId, useComponentProvenance } from "../provenance.js";
 import { FileExcerpt } from "../FileExcerpt.js";
@@ -91,6 +93,58 @@ const textOf = (value: unknown) => typeof value === "string" ? value : isNum(val
 const DAY_MS = 86_400_000;
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const DAY_FORMAT = new Intl.DateTimeFormat("en-US", { weekday: "short", month: "short", day: "numeric", year: "numeric", timeZone: "UTC" });
+const Cron = defineComponent({
+  name: "Cron",
+  props: z.object({
+    expr: z.string(),
+    title: z.string().optional(),
+    tz: z.string().optional(),
+  }),
+  description: '5-field cron schedule (or @hourly/@daily/@weekly/@monthly) in plain English with next 5 runs in the chosen IANA timezone (default UTC).',
+  component: ({ props }) => {
+    const parsed = parseCron(props.expr);
+    const tz = props.tz?.trim() || "UTC";
+    const tzValid = isValidTimeZone(tz);
+    const runs = parsed.ok ? nextCronRuns(parsed.value, 5, new Date(), tzValid ? tz : "UTC") : [];
+    const labels = ["Minute", "Hour", "Day", "Month", "Weekday"];
+    return <div className="flex min-w-0 flex-col gap-2 rounded-md border border-border-hairline p-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="flex items-center gap-1.5 font-medium text-foreground">
+          <Clock className="size-4 text-muted-foreground" aria-hidden />
+          <span>{props.title ?? "Schedule"}</span>
+        </span>
+        <span className="flex items-center gap-1.5 text-xs">
+          <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-foreground">{props.expr}</code>
+          <span className={`rounded px-1.5 py-0.5 ${tzValid ? "bg-muted text-muted-foreground" : "bg-warning/10 text-warning"}`}>
+            {tzValid ? tz : `${tz} → UTC`}
+          </span>
+        </span>
+      </div>
+      {!parsed.ok ? (
+        <p role="alert" className="m-0 text-xs text-destructive">{parsed.error}</p>
+      ) : <>
+        <p className="m-0 text-sm text-foreground">{describeCron(parsed.value)}</p>
+        <div className="grid grid-cols-5 gap-1.5 text-center">
+          {parsed.value.fields.map((val, i) => (
+            <div key={labels[i]} className="rounded bg-muted/60 px-1.5 py-1">
+              <div className="font-mono text-xs font-medium text-foreground">{val}</div>
+              <div className="text-[11px] text-muted-foreground">{labels[i]}</div>
+            </div>
+          ))}
+        </div>
+        {runs.length > 0 ? (
+          <div className="flex flex-col gap-1 border-t border-border-hairline pt-2 text-xs">
+            <span className="text-muted-foreground">Next runs</span>
+            <ol className="m-0 flex list-none flex-wrap gap-x-4 gap-y-1 p-0 font-mono text-foreground">
+              {runs.map((run, i) => <li key={i}>{run}</li>)}
+            </ol>
+          </div>
+        ) : <p className="m-0 text-xs text-muted-foreground">No upcoming run found in the next 4 years.</p>}
+      </>}
+    </div>;
+  },
+});
+
 const MONTH_FORMAT = new Intl.DateTimeFormat("en-US", { month: "long", year: "numeric", timeZone: "UTC" });
 
 /** A real calendar date written "yyyy-mm-dd" as its day number; anything else is null. */
@@ -221,30 +275,6 @@ export function heatLevel(value: number, max: number, levels = 4): number {
   return Math.min(levels, Math.max(1, Math.ceil((value / max) * levels)));
 }
 
-type HeatCell = { x: number; y: number; value: number; className: string };
-
-/** The heatmap itself: one cell per day, a column per week, Sunday on top. */
-function HeatmapCells({ cells, months, weeks, start, tone, name, summary }: { cells: HeatCell[]; months: { week: number; label: string }[]; weeks: number; start: number; tone: Tone; name: string; summary: string }) {
-    const monthAt = new Map(months.map((month) => [month.week, month.label]));
-    const step = 13, left = 28, top = 16;
-    const width = left + weeks * step, height = top + 7 * step;
-    const chartClass = useChartClass();
-    // y axes snap to their first and last tick by default, which would hide the Sun and Sat rows.
-    const { canvas, failed } = useHighchart(JSON.stringify({ cells, months, tone, width, name }), () => ({
-      chart: { type: "heatmap", className: `bb-tone-${tone} hc-simple bb-calendar`, width, height, margin: [top, 0, 0, left], spacing: [0, 0, 0, 0], animation: false },
-      legend: { enabled: false },
-      xAxis: { min: -0.5, max: weeks - 0.5, opposite: true, lineWidth: 0, tickLength: 0, tickPositions: months.map((month) => month.week), labels: { align: "left", x: -5, y: 11, overflow: "allow", formatter() { return monthAt.get(this.pos) ?? ""; } } },
-      yAxis: { min: -0.5, max: 6.5, startOnTick: false, endOnTick: false, reversed: true, title: { enabled: false }, lineWidth: 0, tickPositions: [1, 3, 5], labels: { align: "left", x: -left, formatter() { return ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][this.pos] ?? ""; } } },
-      tooltip: { shared: false, formatter() { const cell = cells[this.index]; return cell ? `${dayLabel(start + cell.x * 7 + cell.y)}: <b>${formatNumber(cell.value)}</b>` : false; } },
-      plotOptions: { series: { animation: false, states: { inactive: { enabled: false } } } },
-      series: [{ type: "heatmap", name, data: cells, colsize: 1, rowsize: 1 }],
-    }), ["heatmap"]);
-  return <>
-    <div className="overflow-x-auto"><div role="img" aria-label={summary} className={`${chartClass} relative`} style={{ width, height }}><div ref={canvas} aria-hidden="true" className="absolute inset-0" /></div></div>
-    <ChartFailed failed={failed} />
-  </>;
-}
-
 const CalendarHeatmap = defineComponent({
   name: "CalendarHeatmap",
   props: z.object({ days: z.array(z.object({ date: z.string(), value: z.number() })), label: z.string().optional(), tone: tone.optional() }),
@@ -261,12 +291,12 @@ const CalendarHeatmap = defineComponent({
     const total = Number([...values.values()].reduce((sum, value) => sum + value, 0).toPrecision(12));
     const label = props.label ?? "Activity";
     const tone = toneOf(props.tone, "success");
-    const cells: HeatCell[] = [];
-    for (let i = 0; i < weeks * 7; i++) { const day = start + i; if (day < first || day > last) continue; const value = values.get(day) ?? 0; cells.push({ x: Math.floor(i / 7), y: i % 7, value, className: `bb-heat-${heatLevel(value, max)}` }); }
+    const cells: { x: number; y: number; value: number; level: number }[] = [];
+    for (let i = 0; i < weeks * 7; i++) { const day = start + i; if (day < first || day > last) continue; const value = values.get(day) ?? 0; cells.push({ x: Math.floor(i / 7), y: i % 7, value, level: heatLevel(value, max) }); }
     const opacity = [1, 0.3, 0.55, 0.8, 1];
     const color = toneText[tone];
     return <figure className="m-0 flex min-w-0 flex-col gap-1.5">
-      <HeatmapCells cells={cells} months={months} weeks={weeks} start={start} tone={tone} name={label} summary={`${label}: ${formatNumber(total)} from ${dayLabel(first)} to ${dayLabel(last)}, at most ${formatNumber(max)} a day`} />
+      <SvgCalendarHeatmap cells={cells} months={months} weeks={weeks} start={start} tone={tone} summary={`${label}: ${formatNumber(total)} from ${dayLabel(first)} to ${dayLabel(last)}, at most ${formatNumber(max)} a day`} formatDay={dayLabel} formatValue={formatNumber} />
       <figcaption className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-muted-foreground">
         <span><span className="text-foreground tabular-nums">{formatNumber(total)}</span> {label.toLowerCase()}</span>
         <span aria-hidden="true" className="inline-flex items-center gap-1 text-xs">Less{[0, 1, 2, 3, 4].map((level) => <span key={level} className={`size-2.5 rounded-sm ${level === 0 ? "bg-muted" : `bg-current ${color}`}`} style={{ opacity: opacity[level] }} />)}More</span>
@@ -305,23 +335,8 @@ const Gauge = defineComponent({
     const max = props.max && props.max > 0 ? props.max : 100;
     const value = Math.max(0, Math.min(max, props.value));
     const tone = toneOf(props.tone, "info");
-    const chartClass = useChartClass();
-    // A 144 by 77 box: the arc's centre sits near the bottom, with room for the value inside it.
-    const { canvas, failed } = useHighchart(JSON.stringify({ max, value, tone }), () => ({
-      chart: { type: "solidgauge", className: `bb-tone-${tone}`, margin: [0, 0, 0, 0], spacing: [0, 0, 0, 0] },
-      legend: { enabled: false },
-      tooltip: { enabled: false },
-      pane: { center: ["50%", 67], size: 122, startAngle: -90, endAngle: 90, background: [{ shape: "arc", innerRadius: "80%", outerRadius: "100%", className: "bb-track", borderWidth: 0 }] },
-      yAxis: { min: 0, max, lineWidth: 0, tickWidth: 0, minorTickInterval: undefined, tickPositions: [], labels: { enabled: false } },
-      plotOptions: { solidgauge: { innerRadius: "80%", radius: "100%", rounded: false, dataLabels: { enabled: false }, enableMouseTracking: false, states: { inactive: { enabled: false } } } },
-      series: [{ type: "solidgauge", name: props.label, data: [{ y: value, colorIndex: 0 }] }],
-    }), ["solidGauge"]);
     return <div role="meter" aria-label={props.label} aria-valuenow={props.value} aria-valuemin={0} aria-valuemax={max} className="flex w-36 flex-col items-center">
-      <div className={`${chartClass} relative h-[77px] w-full`}>
-        <div ref={canvas} aria-hidden="true" className="absolute inset-0" />
-        <span aria-hidden="true" className="absolute inset-x-0 bottom-2 text-center text-lg font-semibold leading-none tabular-nums text-foreground">{formatNumber(props.value)}</span>
-      </div>
-      <ChartFailed failed={failed} />
+      <SvgGauge value={value} max={max} tone={tone} formattedValue={formatNumber(props.value)} />
       <span className="text-center text-muted-foreground">{props.label}{props.max ? <span className="tabular-nums"> of {formatNumber(max)}</span> : null}</span>
     </div>;
   },
@@ -399,22 +414,7 @@ const Sparkline = defineComponent({
   component: ({ props }) => {
     const values = props.values.filter(isNum);
     const tone = toneOf(props.tone, "info");
-    const chartClass = useChartClass();
-    const { canvas, failed } = useHighchart<HTMLSpanElement>(values.length ? JSON.stringify({ values, tone }) : "", () => ({
-      chart: { type: "line", className: `bb-tone-${tone} bb-sparkline`, width: 80, height: 20, margin: [3, 3, 3, 3], spacing: [0, 0, 0, 0], animation: false },
-      legend: { enabled: false },
-      tooltip: { enabled: false },
-      xAxis: { visible: false, minPadding: 0, maxPadding: 0 },
-      yAxis: { visible: false, startOnTick: false, endOnTick: false, minPadding: 0, maxPadding: 0 },
-      plotOptions: { series: { animation: false, enableMouseTracking: false, pointPlacement: undefined, states: { hover: { enabled: false }, inactive: { enabled: false } } } },
-      // A dot on the last value, like the end of a stock ticker.
-      series: [{ type: "line", data: values.map((y, i) => i === values.length - 1 ? { y, marker: { enabled: true, radius: 2 } } : y) }],
-    }));
-    if (values.length === 0) return null;
-    return <>
-      <span role="img" aria-label={trendLabel(values)} className={`${chartClass} relative inline-block h-5 w-20 shrink-0 align-middle`}><span ref={canvas} aria-hidden="true" className="absolute inset-0" /></span>
-      <ChartFailed failed={failed} inline />
-    </>;
+    return <SvgSparkline values={values} tone={tone} label={trendLabel(values)} />;
   },
 });
 
@@ -631,6 +631,10 @@ export const group: Group = {
     ] },
     { component: Calendar, summary: "month grid with events", examples: [
       { name: "Launch month", code: `root = Calendar([{date: "2026-11-03", title: "Design review"}, {date: "2026-11-12", title: "Code freeze", tone: "warning"}, {date: "2026-11-12", title: "QA starts"}, {date: "2026-11-19", title: "Launch", tone: "success"}], "2026-11")` },
+    ] },
+    { component: Cron, summary: "cron schedule in plain English with next runs", examples: [
+      { name: "Weekday deploy check", code: `root = Cron("30 9 * * 1-5", "Daily triage", "America/New_York")` },
+      { name: "Every 15 minutes", code: `root = Cron("*/15 * * * *", "Sync poller")` },
     ] },
     { component: CalendarHeatmap, summary: "daily counts as a grid", examples: [
       { name: "Commits", code: `root = CalendarHeatmap([{date: "2026-09-01", value: 3}, {date: "2026-09-02", value: 5}, {date: "2026-09-04", value: 1}, {date: "2026-09-08", value: 8}, {date: "2026-09-09", value: 2}, {date: "2026-09-10", value: 6}, {date: "2026-09-15", value: 4}, {date: "2026-09-17", value: 9}, {date: "2026-09-18", value: 3}, {date: "2026-09-22", value: 2}, {date: "2026-09-24", value: 7}, {date: "2026-09-29", value: 5}, {date: "2026-10-01", value: 1}, {date: "2026-10-06", value: 6}, {date: "2026-10-08", value: 4}, {date: "2026-10-13", value: 10}], "Commits")` },

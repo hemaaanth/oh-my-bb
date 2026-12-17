@@ -396,5 +396,85 @@
     "evidence": "No structured data.",
     "families": [["Mermaid"]],
     "dryReply": "The app never sees the password.\n\n```openui-lang\nroot = Mermaid(\"sequenceDiagram\\n  participant B as Browser\\n  participant A as App\\n  participant G as Google\\n  B->>A: Sign in\\n  A-->>B: Redirect to Google\\n  B->>G: Log in and consent\\n  G-->>B: Redirect with code\\n  B->>A: Code\\n  A->>G: Exchange code\\n  G-->>A: Tokens\\n  A-->>B: Session cookie\", \"OAuth login\")\n```"
+  },
+  {
+    "id": "35-delta",
+    "category": "metrics",
+    "request": "Show the API p95 latency change before and after caching: 340 ms down to 215 ms.",
+    "evidence": "{\"label\": \"API p95\", \"before\": 340, \"after\": 215, \"unit\": \"ms\", \"better\": \"lower\"}",
+    "families": [["Delta"]],
+    "dryReply": "```openui-lang\nroot = Delta(\"API p95\", 340, 215, \"ms\", \"lower\")\n```"
+  },
+  {
+    "id": "36-cron",
+    "category": "planning",
+    "request": "Explain this cron schedule in plain English and list its next 5 runs in America/New_York: 30 9 * * 1-5",
+    "evidence": "{\"expr\": \"30 9 * * 1-5\", \"title\": \"Daily triage\", \"tz\": \"America/New_York\"}",
+    "families": [["Cron"]],
+    "dryReply": "```openui-lang\nroot = Cron(\"30 9 * * 1-5\", \"Daily triage\", \"America/New_York\")\n```"
+  },
+  {
+    "id": "37-context-meter",
+    "category": "metrics",
+    "request": "Visualize Claude's context window usage: 148,200 of 200,000 tokens used across System (14,000), History (98,200), and Files (36,000).",
+    "evidence": "{\"label\": \"Claude context\", \"used\": 148200, \"limit\": 200000, \"segments\": [{\"label\": \"System\", \"value\": 14000, \"tone\": \"info\"}, {\"label\": \"History\", \"value\": 98200, \"tone\": \"success\"}, {\"label\": \"Files\", \"value\": 36000, \"tone\": \"warning\"}]}",
+    "families": [["ContextMeter"]],
+    "dryReply": "```openui-lang\nroot = ContextMeter(148200, 200000, [{label: \"System\", value: 14000, tone: \"info\"}, {label: \"History\", value: 98200, tone: \"success\"}, {label: \"Files\", value: 36000, tone: \"warning\"}], \"Claude context\")\n```"
+  },
+  {
+    "id": "38-http-exchange",
+    "category": "code-work",
+    "request": "Inspect this POST API request/response exchange and keep sensitive auth headers masked by default.",
+    "evidence": "{\"method\": \"POST\", \"url\": \"https://api.example.com/v1/roles\", \"status\": 200, \"ms\": 84, \"request\": {\"headers\": {\"Authorization\": \"Bearer secret\"}, \"body\": {\"role\": \"admin\"}}, \"response\": {\"body\": {\"ok\": true}}}",
+    "families": [["HttpExchange"]],
+    "dryReply": "```openui-lang\nroot = HttpExchange(\"POST\", \"https://api.example.com/v1/roles\", 200, {headers: {\"Authorization\": \"Bearer secret\"}, body: {role: \"admin\"}}, {body: {ok: true}}, 84)\n```"
+  },
+  {
+    "id": "39-annotated-code",
+    "category": "code-work",
+    "request": "Walk through lines 2 and 3 of src/auth.ts with line-pinned callout notes.",
+    "evidence": "{\"file\": \"src/auth.ts\", \"language\": \"ts\", \"code\": \"export function auth(req) {\\n  const tok = req.headers.get(\\\"authorization\\\");\\n  if (!tok) return 401;\\n  return 200;\\n}\", \"notes\": [{\"line\": 2, \"title\": \"Extract token\", \"text\": \"Reads bearer header.\"}, {\"line\": 3, \"title\": \"Fail closed\", \"text\": \"Returns 401 when absent.\"}]}",
+    "families": [["AnnotatedCode"]],
+    "dryReply": "```openui-lang\nroot = AnnotatedCode(\"export function auth(req) {\\n  const tok = req.headers.get(\\\"authorization\\\");\\n  if (!tok) return 401;\\n  return 200;\\n}\", [{line: 2, title: \"Extract token\", text: \"Reads bearer header.\"}, {line: 3, title: \"Fail closed\", text: \"Returns 401 when absent.\", tone: \"success\"}], \"ts\", \"src/auth.ts\")\n```"
+  },
+  {
+    "id": "40-schema-diff",
+    "category": "code-work",
+    "request": "Render the DB migration diff for table users: add non-null column role (text), alter plan from text to varchar(32), and drop column legacy_id (int).",
+    "evidence": "{\"title\": \"0042_roles.sql\", \"changes\": [{\"table\": \"users\", \"op\": \"alter\", \"columns\": [{\"op\": \"add\", \"name\": \"role\", \"type\": \"text\", \"nullable\": false}, {\"op\": \"alter\", \"name\": \"plan\", \"fromType\": \"text\", \"type\": \"varchar(32)\"}, {\"op\": \"drop\", \"name\": \"legacy_id\", \"type\": \"int\"}]}]}",
+    "families": [["SchemaDiff"]],
+    "dryReply": "```openui-lang\nroot = SchemaDiff([{table: \"users\", op: \"alter\", columns: [{op: \"add\", name: \"role\", type: \"text\", nullable: false}, {op: \"alter\", name: \"plan\", fromType: \"text\", type: \"varchar(32)\"}, {op: \"drop\", name: \"legacy_id\", type: \"int\"}]}], \"0042_roles.sql\")\n```"
+  },
+  {
+    "id": "41-regex",
+    "category": "code-work",
+    "request": "Give an interactive regex tester for release tags matching ^([a-z-]+)/v(\\\\d+\\\\.\\\\d+\\\\.\\\\d+)$ against these sample strings.",
+    "evidence": "{\"title\": \"Release tags\", \"pattern\": \"^([a-z-]+)/v(\\\\d+\\\\.\\\\d+\\\\.\\\\d+)$\", \"flags\": \"g\", \"samples\": [\"pages/v0.8.3\", \"invalid-tag\", \"catalog/v1.2.0\"]}",
+    "families": [["Regex"]],
+    "dryReply": "```openui-lang\nroot = Regex(\"^([a-z-]+)/v(\\\\d+\\\\.\\\\d+\\\\.\\\\d+)$\", \"g\", [\"pages/v0.8.3\", \"invalid-tag\", \"catalog/v1.2.0\"], \"Release tags\")\n```"
+  },
+  {
+    "id": "42-redline",
+    "category": "evidence",
+    "request": "Show a tracked word diff (redline with clean/original views) between the old and revised release headline.",
+    "evidence": "{\"title\": \"Release headline\", \"before\": \"We will ship the beta on Friday.\", \"after\": \"We plan to ship the beta on Thursday.\"}",
+    "families": [["Redline"]],
+    "dryReply": "```openui-lang\nroot = Redline({before: \"We will ship the beta on Friday.\", after: \"We plan to ship the beta on Thursday.\"}, \"Release headline\")\n```"
+  },
+  {
+    "id": "43-feature-matrix",
+    "category": "comparison",
+    "request": "Show a grouped capability comparison matrix for Free, Pro (highlighted), and Enterprise covering Core: Live cards and Security: Custom SSO.",
+    "evidence": "{\"title\": \"Edition comparison\", \"columns\": [\"Free\", {\"label\": \"Pro\", \"highlight\": true}, \"Enterprise\"], \"rows\": [{\"feature\": \"Live cards\", \"group\": \"Core\", \"values\": [true, true, true]}, {\"feature\": \"Custom SSO\", \"group\": \"Security\", \"values\": [false, \"addon\", true]}]}",
+    "families": [["FeatureMatrix"]],
+    "dryReply": "```openui-lang\nroot = FeatureMatrix([\"Free\", {label: \"Pro\", highlight: true}, \"Enterprise\"], [{feature: \"Live cards\", group: \"Core\", values: [true, true, true]}, {feature: \"Custom SSO\", group: \"Security\", values: [false, \"addon\", true]}], \"Edition comparison\")\n```"
+  },
+  {
+    "id": "44-timezones",
+    "category": "planning",
+    "request": "Provide an interactive timezone overlap planner centered on 15:00 UTC for SF, NYC, London, and Bengaluru.",
+    "evidence": "{\"title\": \"Release sync\", \"hour\": 15, \"zones\": [{\"label\": \"SF\", \"tz\": \"America/Los_Angeles\"}, {\"label\": \"NYC\", \"tz\": \"America/New_York\"}, {\"label\": \"London\", \"tz\": \"Europe/London\"}, {\"label\": \"Bengaluru\", \"tz\": \"Asia/Kolkata\"}]}",
+    "families": [["TimeZones"]],
+    "dryReply": "```openui-lang\nroot = TimeZones([{label: \"SF\", tz: \"America/Los_Angeles\"}, {label: \"NYC\", tz: \"America/New_York\"}, {label: \"London\", tz: \"Europe/London\"}, {label: \"Bengaluru\", tz: \"Asia/Kolkata\"}], 15, \"Release sync\")\n```"
   }
 ]

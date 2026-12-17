@@ -4,7 +4,8 @@ import { z } from "zod";
 import { directive, displaySchema, fileSourceSchema, folderPathSchema, labelSchema, pageKeySchema, relativeFileSchema, titleSchema, type PageDetail, type PageDisplay } from "../contract.js";
 import type { PageService, PublishResult } from "./service.js";
 
-import { isPersonReadThread, PAGES_GUIDANCE, PUBLISH_INSTRUCTIONS, WORKER_INSTRUCTIONS } from "./guidance.js";
+import { isPersonReadThread, pagesGuidance, parseSkipPlugins, PUBLISH_INSTRUCTIONS, WORKER_INSTRUCTIONS, type GuidanceStance } from "./guidance.js";
+import type { PageSettings } from "./settings.js";
 import { formatStyleIssues } from "./spec/style-lint.js";
 
 /** First line of every publish result: agents must repeat the directive or the card never renders. */
@@ -32,7 +33,17 @@ export function lookupView(detail: PageDetail) {
   };
 }
 
-export function registerTools(bb: BbPluginApi, service: PageService) {
+export function registerTools(bb: BbPluginApi, service: PageService, settings?: PageSettings) {
+  let stance: GuidanceStance = "eager";
+  let skipPlugins = new Set<string>();
+  const applySettings = (values: { stance?: unknown; skipPlugins?: unknown }) => {
+    stance = values.stance === "balanced" ? "balanced" : "eager";
+    skipPlugins = parseSkipPlugins(typeof values.skipPlugins === "string" ? values.skipPlugins : undefined);
+  };
+  if (settings) {
+    void settings.get().then(applySettings).catch(() => undefined);
+    settings.onChange(applySettings);
+  }
   bb.agents.registerTool({
     name: "page_publish",
     description: "Publish a workspace or thread-storage .html/.md file, or a folder with index.html plus its images, CSS, fonts, scripts, and other pages, as a versioned page. Publishing the same file or folder (or key, or pageId) again adds a version; unchanged bytes add nothing. Local images referenced by path are embedded at publish.",
@@ -100,8 +111,8 @@ export function registerTools(bb: BbPluginApi, service: PageService) {
 
   bb.agents.configure((context) => ({
     // page_share is registered by server/share (T4); BB allows one configure callback, so it is selected here.
-    tools: ["page_publish", "page_lookup", "page_browse", "page_share", "page_check", "page_examples"],
+    tools: ["page_publish", "page_lookup", "page_browse", "page_share", "page_check", "page_examples", "page_ask", "page_pin"],
     skills: ["pages"],
-    instructions: isPersonReadThread(context) ? PAGES_GUIDANCE : WORKER_INSTRUCTIONS,
+    instructions: isPersonReadThread(context, { skipPlugins }) ? pagesGuidance(stance) : WORKER_INSTRUCTIONS,
   }));
 }

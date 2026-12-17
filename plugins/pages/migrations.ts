@@ -88,4 +88,36 @@ export const PAGE_MIGRATIONS = [
     sent_at TEXT NOT NULL,
     PRIMARY KEY (thread_id, subject, form_key)
   );`,
+  // Shared live state written/read by interactive OpenUI cards via kv_get/kv_set/kv_list/kv_delete.
+  `CREATE TABLE page_card_kv (
+    scope TEXT NOT NULL CHECK (scope IN ('thread','project')),
+    scope_id TEXT NOT NULL,
+    key TEXT NOT NULL,
+    value_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (scope, scope_id, key)
+  );
+  CREATE INDEX page_card_kv_scope ON page_card_kv(scope, scope_id, updated_at DESC);`,
+  // Server-persisted OpenUI card input state and sent form locks per thread and fence.
+  `CREATE TABLE page_spec_state (
+    thread_id TEXT NOT NULL,
+    fence_key TEXT NOT NULL,
+    state_json TEXT,
+    sent_json TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (thread_id, fence_key)
+  );`,
+  // Sticky interactive OpenUI cards pinned above a thread's timeline.
+  `CREATE TABLE page_pins (
+    thread_id TEXT NOT NULL,
+    pin_key TEXT NOT NULL,
+    title TEXT NOT NULL,
+    code TEXT NOT NULL,
+    language TEXT NOT NULL DEFAULT 'openui-lang',
+    pinned_by TEXT NOT NULL CHECK (pinned_by IN ('user','agent')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (thread_id, pin_key)
+  );
+  CREATE INDEX page_pins_thread ON page_pins(thread_id, created_at ASC);`,
 ] as const;

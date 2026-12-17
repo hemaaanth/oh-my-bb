@@ -16,6 +16,8 @@ import { createPageStore } from "./server/store.js";
 import { registerTools } from "./server/tools.js";
 import { definePageSettings } from "./server/settings.js";
 import { registerAuthoring } from "./server/spec/authoring.js";
+import { registerAsk } from "./server/spec/ask.js";
+import { registerPin } from "./server/spec/pin.js";
 
 /** The core (T1) half of the RPC contract. Share methods are registered by server/share (T4). */
 export const coreRpcContract = defineRpcContract({
@@ -112,9 +114,11 @@ export default function plugin(bb: BbPluginApi) {
     sentForms: (input) => service.listSentForms(input),
   });
   registerRoutes(bb, store);
-  registerTools(bb, service);
-  // BB allows one CLI registration; share and author commands join Pages here.
-  registerPagesCli(bb, service, store, { ...share.cliCommands, ...registerAuthoring(bb) });
+  registerTools(bb, service, settings);
+  registerAsk(bb);
+  const pinCommands = registerPin(bb);
+  // BB allows one CLI registration; share, author, and pin commands join Pages here.
+  registerPagesCli(bb, service, store, { ...share.cliCommands, ...registerAuthoring(bb), ...pinCommands });
 
   try {
     // Open the old database with the host's own better-sqlite3 build; the plugin bundles no native module.

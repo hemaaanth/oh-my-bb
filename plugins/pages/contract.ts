@@ -214,6 +214,32 @@ export const sentFormSchema = z.object({ formKey: z.string(), action: z.string()
 export type SentForm = z.infer<typeof sentFormSchema>;
 
 // ---- Spec fences (openui-lang) ------------------------------------------------
+export const MAX_PINS_PER_THREAD = 5;
+export const MAX_KV_VALUE_BYTES = 64 * 1024;
+export const MAX_KV_KEYS_PER_SCOPE = 200;
+export const MAX_SPEC_STATE_BYTES = 128 * 1024;
+export const MIN_POLL_SECONDS = 5;
+
+export const pinKeySchema = z.string().trim().min(1).max(200);
+export const pinSchema = z.object({
+  threadId: z.string().min(1),
+  pinKey: pinKeySchema,
+  title: titleSchema,
+  code: z.string().min(1).max(100_000),
+  language: z.enum(["openui-lang", "openui"]).default("openui-lang"),
+  pinnedBy: z.enum(["user", "agent"]),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+}).strict();
+export type PinnedCard = z.infer<typeof pinSchema>;
+
+export const specStateSchema = z.object({
+  state: z.record(z.string(), z.unknown()).nullable(),
+  sent: z.record(z.string(), z.string()).nullable(),
+  updatedAt: z.string(),
+}).strict();
+export type SpecStateRecord = z.infer<typeof specStateSchema>;
+
 /** Web lookups the Pages server runs for spec components (Map, Gallery, ImageSearch). */
 export const WEB_METHODS = ["tile", "geocode", "search", "image", "wiki"] as const;
 /** A spec call's answer. `ok: false` carries text the component shows, so errors do not throw. */
@@ -248,6 +274,12 @@ export const rpcContract = defineRpcContract({
   specTool: { input: z.object({ threadId: z.string().min(1).optional(), tool: z.string().trim().min(1).max(80), args: specArgsSchema }).strict(), output: specResultSchema },
   /** A web lookup for a spec component. Off when the "Web lookups" setting is off. server/spec/web.ts. */
   specWeb: { input: z.object({ method: z.enum(WEB_METHODS), input: specArgsSchema }).strict(), output: specResultSchema },
+  getSpecState: { input: z.object({ threadId: z.string().min(1), fenceKey: z.string().min(1).max(240) }).strict(), output: specStateSchema.nullable() },
+  saveSpecState: { input: z.object({ threadId: z.string().min(1), fenceKey: z.string().min(1).max(240), state: z.record(z.string(), z.unknown()).optional(), sent: z.record(z.string(), z.string()).optional() }).strict(), output: z.object({ ok: z.literal(true), updatedAt: z.string() }).strict() },
+  clearSpecState: { input: z.object({ threadId: z.string().min(1), fenceKey: z.string().min(1).max(240) }).strict(), output: z.object({ ok: z.literal(true) }).strict() },
+  listPins: { input: z.object({ threadId: z.string().min(1) }).strict(), output: z.object({ pins: z.array(pinSchema) }).strict() },
+  pinCard: { input: z.object({ threadId: z.string().min(1), pinKey: pinKeySchema, title: titleSchema, code: z.string().min(1).max(100_000), language: z.enum(["openui-lang", "openui"]).default("openui-lang") }).strict(), output: pinSchema },
+  unpinCard: { input: z.object({ threadId: z.string().min(1), pinKey: pinKeySchema }).strict(), output: z.object({ ok: z.literal(true) }).strict() },
   // T4
   getShare: { input: z.object({ pageId: uuid }).strict(), output: z.object({ configured: z.boolean(), share: shareSchema.nullable(), defaults: z.object({ access: accessSchema, allowedDomains: z.array(z.string()) }).strict() }).strict() },
   sharePage: { input: shareInputSchema, output: shareSchema },

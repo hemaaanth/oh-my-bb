@@ -45,6 +45,49 @@ const toneFill: Record<Tone, string> = { neutral: "bg-muted text-foreground", in
 const toneDot: Record<Tone, string> = { neutral: "bg-muted-foreground", info: "bg-primary", success: "bg-success", warning: "bg-warning", danger: "bg-destructive" };
 const TONES = 'tone "neutral" (default), "info", "success", "warning", or "danger"';
 
+const Delta = defineComponent({
+  name: "Delta",
+  props: z.object({
+    label: z.string(),
+    before: z.number(),
+    after: z.number(),
+    unit: z.string().optional(),
+    better: z.enum(["higher", "lower", "neutral"]).optional(),
+  }),
+  description: 'Before/after numeric delta card. Computes change amount and %; better is "higher" (default), "lower", or "neutral".',
+  component: ({ props }) => {
+    const { label, before, after, unit, better = "higher" } = props;
+    const fmtNum = (n: number) => new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 }).format(n);
+    const fmtAmt = (n: number) => {
+      const sign = n < 0 ? "-" : "";
+      const abs = fmtNum(Math.abs(n));
+      if (!unit) return `${sign}${abs}`;
+      if (/^[$€£¥]$/u.test(unit)) return `${sign}${unit}${abs}`;
+      if (unit === "%") return `${sign}${abs}%`;
+      return `${sign}${abs} ${unit}`;
+    };
+    const diff = Number((after - before).toPrecision(12));
+    const pct = before !== 0 && Number.isFinite(before) ? (diff / Math.abs(before)) * 100 : null;
+    const improved = better === "neutral" || diff === 0 ? null : better === "lower" ? diff < 0 : diff > 0;
+    const pillClass = improved === null ? toneFill.neutral : improved ? toneFill.success : toneFill.danger;
+    const sign = diff > 0 ? "+" : "";
+    const arrow = diff > 0 ? "▲" : diff < 0 ? "▼" : "•";
+    const pctText = pct !== null && Number.isFinite(pct) ? ` (${pct > 0 ? "+" : ""}${pct.toFixed(1)}%)` : "";
+    const deltaLabel = diff === 0 ? "No change (0%)" : `${arrow} ${sign}${fmtAmt(diff)}${pctText}`;
+    return <div className="flex min-w-0 flex-col gap-1 rounded-md border border-border-hairline px-3 py-2.5">
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <span className="font-medium text-foreground">{label}</span>
+        <span className={`inline-flex items-center rounded px-1.5 py-0.5 text-xs font-medium tabular-nums ${pillClass}`}>{deltaLabel}</span>
+      </div>
+      <div className="flex items-center gap-2 text-sm tabular-nums">
+        <span className="text-muted-foreground">{fmtAmt(before)}</span>
+        <ArrowRight aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
+        <span className="font-semibold text-foreground">{fmtAmt(after)}</span>
+      </div>
+    </div>;
+  },
+});
+
 const Stat = defineComponent({
   name: "Stat",
   props: z.object({ label: z.string(), value: z.union([z.string(), z.number()]), change: z.string().optional(), trend: z.enum(["neutral", "up", "down"]).optional(), tone: tone.optional(), source: z.string().optional() }),
@@ -344,6 +387,10 @@ export const group: Group = {
     ] },
     { component: Stats, summary: "row of Stat", examples: [
       { name: "Three numbers", code: `root = Stats([Stat("Signups", 1240, "+12%", "up"), Stat("Churn", "2.1%", "+0.4%", "down"), Stat("Due", "Fri")])` },
+    ] },
+    { component: Delta, summary: "before/after numeric delta with polarity", examples: [
+      { name: "Latency drop", code: `root = Delta("API p95", 340, 215, "ms", "lower")` },
+      { name: "Revenue lift", code: `root = Stack([Delta("ARR", 42000, 51400, "$", "higher"), Delta("Churn", 3.4, 2.8, "%", "lower")], "row")` },
     ] },
     { component: Badge, summary: "status pill", examples: [
       { name: "Tones", code: `root = Stack([Badge("Draft"), Badge("In review", "info"), Badge("Shipped", "success"), Badge("At risk", "warning"), Badge("Blocked", "danger")], "row", "s")` },

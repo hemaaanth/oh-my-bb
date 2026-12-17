@@ -9,6 +9,8 @@ export const SPEC_TYPE = "text/openui-lang";
 export const SPEC_LANGUAGES = ["openui-lang", "openui"] as const;
 /** Raw executable HTML fences; their documents stay in opaque resource-restricted frames. */
 export const APP_LANGUAGES = ["app", "pages-app"] as const;
+/** Compiled React TSX fences; transformed lazily with Sucrase and rendered inside the same sandbox. */
+export const TSX_APP_LANGUAGES = ["pages-tsx", "tsx-app", "react-app"] as const;
 export const APP_READY_ATTRIBUTE = "data-bb-apps-ready";
 export const BAKED_ATTRIBUTE = "data-bb-spec-baked";
 

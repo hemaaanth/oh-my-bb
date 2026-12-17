@@ -98,11 +98,11 @@ export function lintApp(html: string): Diagnostic[] {
 }
 
 /** Author check report with source locations. */
-export function checkApp(html: string): { readonly ok: boolean; readonly report: string; readonly issues: Diagnostic[] } {
+export function checkApp(html: string, options: { styleLint?: boolean } = {}): { readonly ok: boolean; readonly report: string; readonly issues: Diagnostic[] } {
   if (html.length > MAX_APP_CHARS) {
     return { ok: false, issues: [], report: `The app has ${html.length} characters; page_check reads up to ${MAX_APP_CHARS}.` };
   }
-  const styles = lintPageStyles(html);
+  const styles = options.styleLint === false ? [] : lintPageStyles(html);
   const findings: Diagnostic[] = [...lintApp(html), ...styles.slice(0, MAX_STYLE_ISSUES).map(issue => ({ ...issue, severity: "error" as const, message: `[${issue.rule}] ${issue.context}: ${issue.message}` }))].sort((a, b) => a.line - b.line || a.column - b.column);
   if (findings.length === 0) {
     return {

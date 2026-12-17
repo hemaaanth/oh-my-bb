@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useSyncExternalStore } from "react";
 import { useRealtime, useRealtimeConnectionState, useRpc } from "@get-bb/plugin-sdk/app";
-import type { PageDetail, PagesRpc } from "../contract.js";
+import type { PageDetail, PagesRpc, PinnedCard } from "../contract.js";
 import { messageOf } from "./ui.js";
 
 // The app imports contract.ts for types only: a value import would bundle zod (~200 KB) into every
@@ -19,6 +19,10 @@ function changedSourceKey(payload: unknown): string | null {
 
 export const pageTag = (pageId: string) => `page:${pageId}`;
 export const sourceTag = (sourceKey: string) => `source:${sourceKey}`;
+export const pinTag = (threadId: string) => `pins:${threadId}`;
+function changedPinThreadId(payload: unknown): string | null {
+  return payload && typeof payload === "object" && "kind" in payload && payload.kind === "pin" && "threadId" in payload && typeof payload.threadId === "string" ? payload.threadId : null;
+}
 
 // ---- One query cache per window ------------------------------------------------------------
 // Every ::page card in a thread, the panel, and the Share popover read the same few RPCs. The cache
@@ -106,7 +110,8 @@ function onPagesChanged(payload: unknown) {
   }
   const pageId = changedPageId(payload);
   const sourceKey = changedSourceKey(payload);
-  invalidatePages([...(pageId ? [pageTag(pageId)] : []), ...(sourceKey ? [sourceTag(sourceKey)] : [])]);
+  const pinThreadId = changedPinThreadId(payload);
+  invalidatePages([...(pageId ? [pageTag(pageId)] : []), ...(sourceKey ? [sourceTag(sourceKey)] : []), ...(pinThreadId ? [pinTag(pinThreadId)] : [])]);
 }
 
 /** Signals sent while the connection was down are lost, so refetch everything after a reconnect. */
@@ -177,6 +182,7 @@ export function useCachedQuery<T>(key: string | null, load: () => Promise<Load<T
 }
 
 export const pageKey = (pageId: string, versionId: string | null) => `getPage|${pageId}|${versionId ?? ""}`;
+export const pinsKey = (threadId: string) => `listPins|${threadId}`;
 
 /**
  * One page, optionally at a pinned version. Shared by every card and panel in the window and
@@ -196,4 +202,44 @@ export function usePageDetail(pageId: string | null, versionId: string | null) {
   }, () => pageId ? [pageTag(pageId)] : []);
   const reload = useCallback(() => { if (key) refreshCached(key); }, [key]);
   return { state, reload };
+}
+
+/** Sticky pinned OpenUI cards for a thread, shared across the header strip and card menus. */
+export function useThreadPins(threadId: string | null) {
+  const rpc = useRpc<PagesRpc>();
+  const key = threadId ? pinsKey(threadId) : null;
+  const state = useCachedQuery<PinnedCard[]>(key, async () => {
+    if (!threadId) return IDLE;
+    try {
+      const result = await rpc.call("listPins", { threadId });
+      return { status: "ready", value: result?.pins ?? [] };
+    } catch {
+      return { status: "ready", value: [] };
+    }
+  }, () => threadId ? [pinTag(threadId)] : []);
+
+  const pins = state.status === "ready" ? state.value : [];
+
+  const pin = useCallback(async (input: { pinKey: string; title: string; code: string; language?: "openui-lang" | "openui" }) => {
+    if (!threadId) return undefined;
+    const saved = await rpc.call("pinCard", { threadId, language: input.language ?? "openui-lang", ...input });
+    if (key) {
+      updateCached<PinnedCard[]>(key, (current) => {
+        const idx = current.findIndex((item) => item.pinKey === saved.pinKey);
+        if (idx < 0) return [...current, saved];
+        const next = current.slice();
+        next[idx] = saved;
+        return next;
+      });
+    }
+    return saved;
+  }, [rpc, threadId, key]);
+
+  const unpin = useCallback(async (pinKey: string) => {
+    if (!threadId) return;
+    await rpc.call("unpinCard", { threadId, pinKey });
+    if (key) updateCached<PinnedCard[]>(key, (current) => current.filter((item) => item.pinKey !== pinKey));
+  }, [rpc, threadId, key]);
+
+  return { pins, pin, unpin };
 }

@@ -59,8 +59,9 @@
   },
   "scripts": {
     "build:charts": "node render/charts-runtime/build.mjs",
+    "build:react-sandbox": "node render/app-runtime/build.mjs",
     "build:spec": "node render/spec-runtime/build.mjs",
-    "build": "node render/spec-runtime/contracts.mjs && bb plugin build && node render/spec-runtime/build.mjs",
+    "build": "node render/app-runtime/build.mjs && node render/spec-runtime/contracts.mjs && bb plugin build && node render/spec-runtime/build.mjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "build:icons": "node render/icons/build.mjs",
@@ -75,6 +76,7 @@
     "markdown-it": "^14.1.0",
     "pele": "1.13.0",
     "postcss": "8.5.28",
+    "sucrase": "^3.35.1",
     "three": "^0.186.1",
     "zod": "^4.6.7"
   },

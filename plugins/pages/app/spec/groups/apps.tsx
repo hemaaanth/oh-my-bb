@@ -1,6 +1,7 @@
 import { defineComponent, useIsStreaming } from "@openuidev/react-lang";
 import { Suspense, useId } from "react";
 import { z } from "zod";
+import { TsxApp } from "../../apps/TsxApp.js";
 import { useHost } from "../host.js";
 import type { Group } from "../kit.js";
 
@@ -14,6 +15,19 @@ const App = defineComponent({
     const instance = useId();
     const stateKey = `${host.blockKey ?? `gallery:${instance}`}|app:${props.name}`;
     return <Suspense fallback={<div role="status" className="flex h-20 items-center text-xs text-muted-foreground">Loading app…</div>}><host.App html={props.html} ready={host.appsReady && !streaming} stateKey={stateKey} persist={host.kind !== "gallery" && host.blockKey !== null} /></Suspense>;
+  },
+});
+
+const ReactApp = defineComponent({
+  name: "ReactApp",
+  props: z.object({ name: z.string(), code: z.string() }),
+  description: "Sandboxed React 19 + TypeScript TSX component rendered with bundled React and zero network access. Export default a component or define function App(). Only 'react' imports are allowed; genui.answer(text) works from click handlers.",
+  component: ({ props }) => {
+    const host = useHost();
+    const streaming = useIsStreaming();
+    const instance = useId();
+    const stateKey = `${host.blockKey ?? `gallery:${instance}`}|tsx:${props.name}`;
+    return <TsxApp code={props.code} name={props.name} ready={host.appsReady && !streaming} stateKey={stateKey} persist={host.kind !== "gallery" && host.blockKey !== null} />;
   },
 });
 
@@ -41,12 +55,36 @@ const diagram = `<title>Request flow</title>
 <path class="arr" d="M350 78H412" marker-end="url(#genui-arrow)"/><text class="ts" x="382" y="55" text-anchor="middle">query</text>
 <g class="tone-good"><rect class="box" x="420" y="46" width="132" height="64" rx="6"/><text class="th" x="486" y="84" text-anchor="middle">Database</text></g>
 </svg>`;
+const reactCounter = `import { useState } from "react";
+
+interface CounterProps {
+  initial?: number;
+}
+
+export default function Counter({ initial = 0 }: CounterProps) {
+  const [count, setCount] = useState<number>(initial);
+  return (
+    <div style={{ display: "flex", alignItems: "center", gap: 10, padding: 8 }}>
+      <button type="button" onClick={() => setCount((c) => c - 1)}>−</button>
+      <strong style={{ minWidth: 28, textAlign: "center" }}>{count}</strong>
+      <button type="button" onClick={() => setCount((c) => c + 1)}>+</button>
+      {genui.canAnswer && (
+        <button type="button" onClick={() => genui.answer("Count: " + count)}>Use count</button>
+      )}
+    </div>
+  );
+}`;
 
 export const group: Group = {
   id: "apps", name: "Apps",
-  notes: ["Use an app or pages-app fence for raw HTML, or App(name, html) inside OpenUI. The sandbox is not a strict network-isolation boundary: same-frame navigation remains possible. Never put secrets in an app. Existing Pages forms still send directly; app answers stage in the composer."],
-  entries: [{ component: App, summary: "sandboxed HTML, simulations, and custom visuals", examples: [
-    { name: "Persistent counter", code: `root = App("counter", ${JSON.stringify(counter)})` },
-    { name: "SVG diagram kit", code: `root = App("request-flow", ${JSON.stringify(diagram)})` },
-  ] }],
+  notes: ["Use an app/pages-app fence for raw HTML, pages-tsx for React TSX, or App(name, html) / ReactApp(name, code) inside OpenUI. The sandbox blocks fetch/remote loads, though same-frame navigation remains possible. Never put secrets in an app."],
+  entries: [
+    { component: App, summary: "sandboxed HTML, simulations, and custom visuals", examples: [
+      { name: "Persistent counter", code: `root = App("counter", ${JSON.stringify(counter)})` },
+      { name: "SVG diagram kit", code: `root = App("request-flow", ${JSON.stringify(diagram)})` },
+    ] },
+    { component: ReactApp, summary: "sandboxed React 19 + TypeScript TSX widget", examples: [
+      { name: "Interactive React counter", code: `root = ReactApp("react-counter", ${JSON.stringify(reactCounter)})` },
+    ] },
+  ],
 };

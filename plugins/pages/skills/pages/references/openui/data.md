@@ -198,6 +198,24 @@ Launch month:
 root = Calendar([{date: "2026-11-03", title: "Design review"}, {date: "2026-11-12", title: "Code freeze", tone: "warning"}, {date: "2026-11-12", title: "QA starts"}, {date: "2026-11-19", title: "Launch", tone: "success"}], "2026-11")
 ```
 
+## Cron
+
+`Cron(expr: string, title?: string, tz?: string)`
+
+5-field cron schedule (or @hourly/@daily/@weekly/@monthly) in plain English with next 5 runs in the chosen IANA timezone (default UTC).
+
+Weekday deploy check:
+
+```openui-lang
+root = Cron("30 9 * * 1-5", "Daily triage", "America/New_York")
+```
+
+Every 15 minutes:
+
+```openui-lang
+root = Cron("*/15 * * * *", "Sync poller")
+```
+
 ## CalendarHeatmap
 
 `CalendarHeatmap(days: {date: string, value: number}[], label?: string, tone?: "neutral" | "info" | "success" | "warning" | "danger")`
