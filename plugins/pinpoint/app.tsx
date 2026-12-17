@@ -1,33 +1,28 @@
 // bb-plugin-pinpoint — frontend entry.
-//
-// Registers the Pinpoint thread panel. The panel itself lives in ./panel and
-// is loaded lazily: `bb plugin build` emits a single app.js (no code
-// splitting), so the import() below is inlined, but esbuild still defers
-// evaluating the panel module (its schemas, icons, and UI) until Pinpoint is
-// first opened instead of on every app start.
-import { lazy, Suspense, useState } from "react";
 import {
   definePluginApp,
-  type ExperimentalThreadActionTabProps,
+  experimental_THREAD_INFO_ROW_GROUPS,
+  experimental_lazy,
 } from "@get-bb/plugin-sdk/app";
 import * as sessions from "./lib/session-registry";
-import { IntegrationSettings, MoreSettings, SetupGuide } from "./settings";
+import {
+  PinpointRowMetadataBadge,
+  usePinpointRowMetadata,
+} from "./thread-context";
 
-const LazyPinpointPanel = lazy(() =>
-  import("./panel").then((module) => ({ default: module.PinpointPanel })),
+const PinpointPanelEntry = experimental_lazy(() => import("./panel-entry"));
+const MoreSettings = experimental_lazy(() =>
+  import("./settings").then((module) => ({ default: module.MoreSettings })),
 );
-
-function PinpointPanelEntry(props: ExperimentalThreadActionTabProps) {
-  const [setupOpen, setSetupOpen] = useState(false);
-  return (
-    <>
-      <Suspense fallback={null}>
-        <LazyPinpointPanel {...props} onOpenSetup={() => setSetupOpen(true)} />
-      </Suspense>
-      <SetupGuide open={setupOpen} onOpenChange={setSetupOpen} />
-    </>
-  );
-}
+const IntegrationSettings = experimental_lazy(() =>
+  import("./settings").then((module) => ({ default: module.IntegrationSettings })),
+);
+const PinpointBrowserToolbarAction = experimental_lazy(
+  () => import("./browser-toolbar-action"),
+);
+const PinpointThreadContextCardRow = experimental_lazy(
+  () => import("./thread-context-row"),
+);
 
 export default definePluginApp((app) => {
   app.slots.settingsSection({ id: "more", component: MoreSettings });
@@ -52,5 +47,22 @@ export default definePluginApp((app) => {
         title: "Pinpoint",
       });
     },
+  });
+  app.slots.experimental_browserToolbarAction({
+    id: "picker",
+    title: "Pinpoint element picker",
+    component: PinpointBrowserToolbarAction,
+  });
+  app.slots.experimental_threadContextCardRow({
+    id: "feedback",
+    group: experimental_THREAD_INFO_ROW_GROUPS.thread,
+    order: 20,
+    component: PinpointThreadContextCardRow,
+  });
+  app.slots.experimental_threadRowMetadata({
+    id: "feedback",
+    order: 20,
+    useData: usePinpointRowMetadata,
+    component: PinpointRowMetadataBadge,
   });
 });

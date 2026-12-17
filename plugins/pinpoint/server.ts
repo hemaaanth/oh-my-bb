@@ -503,6 +503,25 @@ export const rpcContract = defineRpcContract({
       shot: z.object({ mime: z.string(), data: z.string() }).nullable(),
     }),
   },
+  pickerScript: {
+    input: z.null(),
+    output: z.object({
+      script: z.string(),
+      protocol: z.number().int(),
+    }),
+  },
+  threadCounts: {
+    input: z.object({ keys: z.array(z.string()).max(500) }).strict(),
+    output: z.record(
+      z.string(),
+      z.object({
+        open: z.number().int(),
+        ready: z.number().int(),
+        waitingInput: z.number().int(),
+        total: z.number().int(),
+      }),
+    ),
+  },
 });
 
 // ---------------------------------------------------------------------------
@@ -658,6 +677,7 @@ export const PICKER_JS = `
     try{
       if(window.__pinpointTargetUrl)return window.__pinpointTargetUrl();
     }catch(_){}
+    if(typeof bb!=='undefined'&&bb&&typeof bb.postMessage==='function')return location;
     var b=document.querySelector('base'); var href=b&&b.href?b.href:location.href;
     try{return new URL(href);}catch(_){return location;}
   }
@@ -738,7 +758,7 @@ export const PICKER_JS = `
       x:cx+(window.scrollX||0),y:cy+(window.scrollY||0),anchorOffsetX:offsetX,anchorOffsetY:offsetY,
       screenshotExpected:PP.screenshots};
   }
-  function post(m){ m.source='bb-pinpoint'; m.authToken=AUTH; try{ window.parent.postMessage(m,'*'); }catch(_){} }
+  function post(m){ m.source='bb-pinpoint'; m.authToken=AUTH; try{ if(typeof bb!=='undefined'&&bb&&typeof bb.postMessage==='function'){ bb.postMessage(m); return; } }catch(_){} try{ window.parent.postMessage(m,'*'); }catch(_){} }
   // ---- screenshots (fire-and-forget; every failure silently skips) ----
   // Capture only the selected element. Rasterizing documentElement clones and
   // paints the entire page on the UI thread, which freezes complex sites.
@@ -1135,7 +1155,7 @@ export const PICKER_JS = `
   document.addEventListener('mousedown',function(e){ if(!PP.popup)return; if(e.target&&e.target.closest&&(e.target.closest('.pp-pop')||e.target.closest('.pp-mark')))return; PP.suppressPickClick=true; closePopup(); },true);
   window.addEventListener('scroll',function(){ reposition(); positionHover(); hideCursor(); if(PP.mtip)PP.mtip.style.display='none'; },true);
   window.addEventListener('resize',function(){ reposition(); positionHover(); },true);
-  window.addEventListener('message',function(e){ var d=e.data; if(!d||d.__pinpoint!==true)return;
+  function handleCmd(d){ if(!d||d.__pinpoint!==true)return;
     if(d.cmd==='setPick'){ PP.persist=!!d.active; setActive(!!d.active); }
     else if(d.cmd==='annotations'){ PP.annos=Array.isArray(d.items)?d.items:[]; renderMarkers(); }
     else if(d.cmd==='reveal'){ revealAnno(d.item||{}); }
@@ -1143,7 +1163,9 @@ export const PICKER_JS = `
     else if(d.cmd==='panel'){ PP.panelOpen=!!d.open; }
     else if(d.cmd==='screenshots'){ PP.screenshots=d.enabled!==false; }
     else if(d.cmd==='preferences'){ PP.reviewPermissions=d.reviewPermissions||null; PP.confirmTextEdits=d.confirmTextEdits===true; PP.showElementOutline=d.showElementOutline===true; if(PP.curEl)positionHover(); else if(!PP.showElementOutline&&PP.hi)PP.hi.style.display='none'; }
-  });
+  }
+  window.__pinpointDispatch=handleCmd;
+  window.addEventListener('message',function(e){ handleCmd(e.data); });
   document.addEventListener('mousedown',function(e){ if(!PP.reveal)return; if(e.target&&e.target.closest&&e.target.closest('.pp-reveal'))return; clearReveal(); },true);
   document.addEventListener('click',function(e){
     if(PP.active&&!PP.edit)return;
@@ -1155,6 +1177,7 @@ export const PICKER_JS = `
     // it so the native link nav (and our re-proxy) don't fire and tear down
     // the pick/edit.
     if(PP.popup||PP.edit||(selNow&&!selNow.isCollapsed)){ e.preventDefault(); e.stopPropagation(); return; }
+    if(typeof bb!=='undefined'&&bb&&typeof bb.postMessage==='function')return;
     if(e.defaultPrevented||e.button!==0||e.metaKey||e.ctrlKey||e.shiftKey||a.target==='_blank')return;
     var href=a.href; if(!/^https?:/i.test(href))return;
     var b=document.querySelector('base'); var base=b?b.href:location.href; var cur,u;
@@ -2690,6 +2713,49 @@ export default async function plugin(bb: BbPluginApi) {
       }
       const shot = getScreenshot(db, input.id, input.kind);
       return { shot: shot ? { mime: shot.mime, data: shot.data } : null };
+    },
+    pickerScript() {
+      return { script: PICKER_JS, protocol: PICKER_PROTOCOL_VERSION };
+    },
+    threadCounts(input) {
+      const keys = [...new Set(input.keys)].filter(Boolean);
+      if (keys.length === 0) return {};
+      const placeholders = keys.map(() => "?").join(",");
+      const rows = db
+        .prepare(
+          `SELECT a.thread_id AS threadId, a.review_state AS reviewState,
+                  COALESCE(r.state, 'staged') AS routingState
+           FROM annotations a
+           LEFT JOIN annotation_routing r ON r.annotation_id = a.id
+           WHERE a.thread_id IN (${placeholders})`,
+        )
+        .all(...keys) as Array<{
+        threadId: string;
+        reviewState: string;
+        routingState: string;
+      }>;
+      const counts: Record<
+        string,
+        { open: number; ready: number; waitingInput: number; total: number }
+      > = {};
+      for (const row of rows) {
+        const review = reviewStateSchema.safeParse(row.reviewState);
+        const routing = routingStateSchema.safeParse(row.routingState);
+        if (!review.success || !routing.success) continue;
+        const wf = workflowStateFor(review.data, routing.data);
+        if (wf === "approved" || wf === "dismissed") continue;
+        const entry = (counts[row.threadId] ??= {
+          open: 0,
+          ready: 0,
+          waitingInput: 0,
+          total: 0,
+        });
+        if (wf === "open" || wf === "dispatched") entry.open += 1;
+        else if (wf === "ready") entry.ready += 1;
+        else if (wf === "waiting-input") entry.waitingInput += 1;
+        entry.total += 1;
+      }
+      return counts;
     },
   });
 

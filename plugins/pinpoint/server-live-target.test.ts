@@ -195,4 +195,52 @@ describe("Pinpoint live target lifecycle", () => {
       await harness.behavior.callRpc("liveTarget", { threadId: "thread-1" }),
     ).toEqual({ url: "https://live.example/" });
   });
+
+  it("serves PICKER_JS via pickerScript and counts non-resolved pins via threadCounts", async () => {
+    const harness = await makeHost();
+    const scriptRes = await harness.behavior.callRpc("pickerScript", null);
+    expect(scriptRes.protocol).toBeGreaterThanOrEqual(1);
+    expect(scriptRes.script).toContain("__pinpointDispatch");
+
+    const openCapture = await harness.behavior.callRpc("capture", {
+      threadId: "thread-a",
+      comment: "Fix button alignment",
+      url: "https://example.test/app",
+      clientId: "pp_open1",
+    });
+    const readyCapture = await harness.behavior.callRpc("capture", {
+      threadId: "thread-a",
+      comment: "Fix header spacing",
+      url: "https://example.test/app",
+      clientId: "pp_ready1",
+    });
+    const approvedCapture = await harness.behavior.callRpc("capture", {
+      threadId: "thread-b",
+      comment: "Already done",
+      url: "https://example.test/app",
+      clientId: "pp_done1",
+    });
+
+    await harness.behavior.callAgentTool("pinpoint_resolve", {
+      id: readyCapture.captureId,
+      outcome: "ready",
+      summary: "Adjusted spacing",
+    });
+    await harness.behavior.callAgentTool("pinpoint_resolve", {
+      id: approvedCapture.captureId,
+      outcome: "ready",
+      summary: "Done",
+    });
+    await harness.behavior.callRpc("update", {
+      id: approvedCapture.captureId,
+      action: "approve",
+    });
+
+    const counts = await harness.behavior.callRpc("threadCounts", {
+      keys: [openCapture ? "thread-a" : "thread-a", "thread-b", "thread-missing"],
+    });
+    expect(counts).toEqual({
+      "thread-a": { open: 1, ready: 1, waitingInput: 0, total: 2 },
+    });
+  });
 });
