@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { ActivityMotion } from "../activity-motion";
 import { Button } from "../button";
 import { EmptyStatePanel } from "../empty-state";
 import {
@@ -173,9 +174,12 @@ export function ResourceActionButton({
               onClick();
             }}
           >
-            <Icon
-              name={loading ? "Loading" : icon}
-              className={cn("size-4", loading && "animate-spin")}
+            <ActivityMotion
+              motion="spin"
+              active={loading}
+              icon={loading ? "Loading" : icon}
+              className="size-4"
+              aria-hidden
             />
           </Button>
         </TooltipTrigger>

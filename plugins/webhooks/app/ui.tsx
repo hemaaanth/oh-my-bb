@@ -1,5 +1,6 @@
 // Small helpers over BB's shared UI. Colors come from host theme tokens only.
 import { useId, type ReactNode } from "react";
+import { ActivityMotion } from "@/components/ui/activity-motion";
 import { Icon } from "@/components/ui/icon";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
@@ -84,7 +85,7 @@ export function Notice({ tone, children, className }: { tone: "warning" | "error
 }
 
 export const deliveryStatusVisuals: Record<DeliveryView["status"], { label: string; icon: string; className: string }> = {
-  processing: { label: "Processing", icon: "Loading", className: "animate-spin text-muted-foreground" },
+  processing: { label: "Processing", icon: "Loading", className: "text-muted-foreground" },
   succeeded: { label: "Succeeded", icon: "CircleCheck", className: "text-success" },
   failed: { label: "Failed", icon: "CircleX", className: "text-destructive" },
   rejected: { label: "Rejected", icon: "CircleX", className: "text-destructive" },
@@ -95,7 +96,11 @@ export function DeliveryStatusIcon({ status, className, tooltip }: { status: str
   if (!visual) return <Icon name={WEBHOOK_ICON} aria-hidden className={cn("size-3.5 text-muted-foreground", className)} />;
   const icon = (
     <span role="img" aria-label={visual.label} tabIndex={tooltip ? 0 : undefined} className="inline-flex shrink-0 outline-none focus-visible:ring-1 focus-visible:ring-ring">
-      <Icon name={visual.icon} aria-hidden className={cn("size-3.5", visual.className, className)} />
+      {status === "processing" ? (
+        <ActivityMotion motion="spin" icon={visual.icon} aria-hidden className={cn("size-3.5", visual.className, className)} />
+      ) : (
+        <Icon name={visual.icon} aria-hidden className={cn("size-3.5", visual.className, className)} />
+      )}
     </span>
   );
   return tooltip ? (

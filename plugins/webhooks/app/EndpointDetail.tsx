@@ -1,6 +1,7 @@
 // One endpoint: its URL, settings summary, test sender, secret rotation, and deliveries.
 import { useEffect, useState } from "react";
 import { experimental_copyToClipboard as copyToClipboard, useBbNavigate } from "@get-bb/plugin-sdk/app";
+import { ActivityMotion } from "@/components/ui/activity-motion";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Icon } from "@/components/ui/icon";
@@ -303,7 +304,7 @@ function TestSender({ endpoint }: { endpoint: EndpointView }) {
       </Field>
       <div>
         <Button variant="outline" size="sm" disabled={pending} onClick={send}>
-          <Icon name={pending ? "Loading" : "Sent"} aria-hidden className={pending ? "size-3.5 animate-spin" : "size-3.5"} />
+          <ActivityMotion motion="spin" active={pending} icon={pending ? "Loading" : "Sent"} aria-hidden className="size-3.5" />
           Send test
         </Button>
       </div>
