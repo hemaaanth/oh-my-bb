@@ -1,13 +1,22 @@
-// Subscription-only background inference for other plugins (Journal). One
+// Subscription-only background inference for authorized BB plugins. One
 // thread-free Responses call on the ChatGPT OAuth pool: no API keys, chains,
 // model routes, auto pick, priority tier or thread route.
-import type { ExperimentalPluginRpcHandlerContext } from "@get-bb/plugin-sdk";
+import type {
+  ExperimentalPluginRpcHandlerContext,
+  PluginAiServiceDeclaration,
+} from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { isRecord } from "./chain.js";
 import type { AccountPoolHub } from "./hub.js";
 
 // A Set, not a Record: pluginId is caller-supplied and must not hit prototype keys.
-export const INFERENCE_CALLERS: ReadonlySet<string> = new Set(["journal"]);
+export const INFERENCE_CALLERS: ReadonlySet<string> = new Set([
+  "journal",
+  "projects",
+  "inbox",
+  "prospecting",
+  "agent-profiles",
+]);
 export const INFERENCE_MODELS = ["gpt-6-luna", "gpt-5.6-luna"] as const;
 export const INFERENCE_MAX_CONCURRENT = 2;
 const DEFAULT_TIMEOUT_MS = 30_000;
@@ -96,8 +105,9 @@ export type InferenceCompleteInput = z.infer<typeof inferenceCompleteInputSchema
 export type InferenceCompleteOutput = z.infer<typeof inferenceCompleteOutputSchema>;
 type InferenceCode = z.infer<typeof inferenceCodeSchema>;
 
-const FORBIDDEN_MESSAGE = "Background inference is limited to the Journal plugin.";
+const FORBIDDEN_MESSAGE = "Background inference is limited to authorized BB plugins.";
 const NO_ACCOUNT_MESSAGE = "No enabled ChatGPT subscription account. Add one with `bb gateway account add`.";
+const AI_SERVICE_SYSTEM_PROMPT = "Answer the prompt directly and return plain text as-is.";
 
 function failure(code: InferenceCode, message: string, retryAt: number | null = null): InferenceCompleteOutput {
   return { ok: false, code, message: message.slice(0, MAX_MESSAGE_CHARS), retryAt };
@@ -277,10 +287,13 @@ function retryAtFrom(retryAfter: string | null, now: number): number | null {
   return Number.isFinite(seconds) && seconds >= 0 ? now + Math.ceil(seconds) * 1_000 : null;
 }
 
-export function createInferenceHandlers(hub: AccountPoolHub, now: () => number) {
+export function createInferenceService(hub: AccountPoolHub, now: () => number) {
   let inFlight = 0;
 
-  async function complete(input: InferenceCompleteInput): Promise<InferenceCompleteOutput> {
+  async function complete(
+    input: InferenceCompleteInput,
+    externalSignal?: AbortSignal,
+  ): Promise<InferenceCompleteOutput> {
     const model = input.model ?? INFERENCE_MODELS[0];
     const body = new TextEncoder().encode(JSON.stringify(backgroundRequestBody(input, model)));
     if (!hub.acceptingRequests) return failure("stopped", "Model Gateway is not accepting requests.", now() + STOPPED_RETRY_MS);
@@ -289,6 +302,9 @@ export function createInferenceHandlers(hub: AccountPoolHub, now: () => number) 
     // Count before the first await so concurrent calls cannot pass the limit together.
     inFlight += 1;
     const timeout = AbortSignal.timeout(input.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+    const signal = externalSignal ? AbortSignal.any([timeout, externalSignal]) : timeout;
+    const abortMessage = () =>
+      externalSignal?.aborted && !timeout.aborted ? "Background inference was cancelled." : "Background inference timed out.";
     try {
       const readiness = await hub.backgroundReadiness();
       if (readiness.configured === 0) return failure("unavailable", NO_ACCOUNT_MESSAGE);
@@ -296,8 +312,8 @@ export function createInferenceHandlers(hub: AccountPoolHub, now: () => number) 
         return readiness.retryAt === null
           ? failure("unavailable", "No ChatGPT subscription account can serve now.")
           : failure("rate_limited", "Every ChatGPT subscription account is rate limited.", readiness.retryAt);
-      const result = await hub.backgroundResponses(model, body, timeout);
-      if (result.kind === "aborted") return failure("timeout", "Background inference timed out.");
+      const result = await hub.backgroundResponses(model, body, signal);
+      if (result.kind === "aborted") return failure("timeout", abortMessage());
       if (result.kind === "stopped") return failure("stopped", "Model Gateway stopped.", now() + STOPPED_RETRY_MS);
       if (result.kind === "none") return failure("unavailable", "No ChatGPT subscription account can serve now.");
       if (result.kind === "failed") {
@@ -308,22 +324,22 @@ export function createInferenceHandlers(hub: AccountPoolHub, now: () => number) 
         return failure("upstream_error", `ChatGPT request failed (HTTP ${result.status}).`, retryAt);
       }
       const { response } = result;
-      const reading = AbortSignal.any([timeout, hub.stoppedSignal]);
+      const reading = AbortSignal.any([signal, hub.stoppedSignal]);
       if (!response.ok) {
         const detail = await errorDetail(response, reading);
-        if (timeout.aborted) return failure("timeout", "Background inference timed out.");
+        if (signal.aborted) return failure("timeout", abortMessage());
         if (!hub.acceptingRequests) return failure("stopped", "Model Gateway stopped.", now() + STOPPED_RETRY_MS);
         return failure("upstream_error", `ChatGPT returned HTTP ${response.status}.${detail}`);
       }
       if (response.body === null) return failure("upstream_error", "ChatGPT returned an empty response.");
       const parsed = await parseResponsesStream(response.body, reading);
-      if (timeout.aborted) return failure("timeout", "Background inference timed out.");
+      if (signal.aborted) return failure("timeout", abortMessage());
       if (!hub.acceptingRequests && parsed.kind === "error")
         return failure("stopped", "Model Gateway stopped.", now() + STOPPED_RETRY_MS);
       if (parsed.kind === "error") return failure(parsed.code, parsed.message);
       return { ok: true, text: parsed.text, model, billing: "subscription", usage: parsed.usage };
     } catch {
-      if (timeout.aborted) return failure("timeout", "Background inference timed out.");
+      if (signal.aborted) return failure("timeout", abortMessage());
       if (!hub.acceptingRequests) return failure("stopped", "Model Gateway stopped.", now() + STOPPED_RETRY_MS);
       // Never forward raw errors: they may name accounts or carry upstream text.
       return failure("upstream_error", "Background inference failed.");
@@ -332,21 +348,26 @@ export function createInferenceHandlers(hub: AccountPoolHub, now: () => number) 
     }
   }
 
-  return {
+  async function readinessStatus() {
+    const readiness = await hub.backgroundReadiness();
+    const reason = !readiness.accepting
+      ? "Model Gateway is not accepting requests."
+      : readiness.configured === 0
+        ? NO_ACCOUNT_MESSAGE
+        : readiness.ready.length === 0
+          ? "Every ChatGPT subscription account is rate limited or unavailable."
+          : null;
+    return { readiness, reason };
+  }
+
+  const handlers = {
     "inference.complete": (input: InferenceCompleteInput, context?: ExperimentalPluginRpcHandlerContext) =>
       allowed(context) ? complete(input) : failure("forbidden", FORBIDDEN_MESSAGE),
     "inference.status": async (_input: null, context?: ExperimentalPluginRpcHandlerContext) => {
       const base = { models: [...INFERENCE_MODELS], inFlight, maxConcurrent: INFERENCE_MAX_CONCURRENT };
       if (!allowed(context))
         return { ...base, available: false, usableAccounts: 0, retryAt: null, reason: FORBIDDEN_MESSAGE };
-      const readiness = await hub.backgroundReadiness();
-      const reason = !readiness.accepting
-        ? "Model Gateway is not accepting requests."
-        : readiness.configured === 0
-          ? NO_ACCOUNT_MESSAGE
-          : readiness.ready.length === 0
-            ? "Every ChatGPT subscription account is rate limited or unavailable."
-            : null;
+      const { readiness, reason } = await readinessStatus();
       return {
         ...base,
         available: reason === null,
@@ -356,4 +377,31 @@ export function createInferenceHandlers(hub: AccountPoolHub, now: () => number) 
       };
     },
   };
+
+  const aiService: PluginAiServiceDeclaration = {
+    id: "chatgpt-subscription",
+    displayName: "Model Gateway (ChatGPT)",
+    status: async () => {
+      const { reason } = await readinessStatus();
+      return reason === null ? { ready: true } : { ready: false, message: reason };
+    },
+    complete: async (prompt, options) => {
+      const trimmed = prompt.trim();
+      if (trimmed === "") throw new Error("Prompt must not be empty.");
+      const parsed = inferenceCompleteInputSchema.safeParse({
+        system: AI_SERVICE_SYSTEM_PROMPT,
+        input: trimmed.slice(0, 64_000),
+      });
+      if (!parsed.success) throw new Error(parsed.error.issues[0]?.message ?? "Invalid AI service prompt.");
+      const result = await complete(parsed.data, options.signal);
+      if (!result.ok) throw new Error(result.message);
+      return result.text;
+    },
+  };
+
+  return { handlers, aiService };
+}
+
+export function createInferenceHandlers(hub: AccountPoolHub, now: () => number) {
+  return createInferenceService(hub, now).handlers;
 }

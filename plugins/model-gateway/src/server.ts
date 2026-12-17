@@ -32,7 +32,7 @@ import { createCodexWebSocketHandlers } from "./upstreams/codex-websocket.js";
 import { createHub, TOKEN_QUERY } from "./hub.js";
 import { PoolOperations } from "./operations.js";
 import { accountPoolRpcContract, createRpcHandlers } from "./rpc.js";
-import { createInferenceHandlers } from "./inference.js";
+import { createInferenceService } from "./inference.js";
 import { createThreadRuntimeStatusHandlers } from "./thread-runtime-status.js";
 import { ClaudeOAuthLogin } from "./upstreams/oauth-login.js";
 import { CodexDeviceLogin } from "./upstreams/codex-device-login.js";
@@ -219,14 +219,16 @@ export function createAccountPoolPlugin(
     if ((await accounts.list()).every((account) => !account.enabled)) {
       bb.status.needsConfiguration(NEEDS_ACCOUNT_MESSAGE);
     }
+    const inference = createInferenceService(hub, now);
     bb.rpc.register(accountPoolRpcContract, {
       ...createRpcHandlers(operations, login, codexLogin, config, {
         accountPoolRouting: () => isAccountPoolRouting(bb),
         serverUrl: () => bb.server.loopbackBaseUrl,
       }),
-      ...createInferenceHandlers(hub, now),
+      ...inference.handlers,
       ...createThreadRuntimeStatusHandlers(routes, now),
     });
+    bb.experimental_aiServices.register(inference.aiService);
     registerPoolCli(
       bb,
       operations,
@@ -554,24 +556,40 @@ export function createAccountPoolPlugin(
     });
     bb.background.service("external-usage", {
       start: async (signal) => {
+        let warnedXUsage = false;
+        let warnedAntigravityUsage = false;
         while (!signal.aborted) {
           if (config.get().xUsageRefresh) {
             try {
               const snapshot = await readXUsage(signal);
-              if (!signal.aborted && config.get().xUsageRefresh)
+              if (!signal.aborted && config.get().xUsageRefresh) {
                 await operations.saveXUsageSnapshot(snapshot);
+                warnedXUsage = false;
+              }
             } catch {
-              if (!signal.aborted) bb.log.warn("Model Gateway could not refresh shared X usage from the local Grok CLI.");
+              if (!signal.aborted && !warnedXUsage) {
+                warnedXUsage = true;
+                bb.log.warn("Model Gateway could not refresh shared X usage from the local Grok CLI.");
+              }
             }
+          } else {
+            warnedXUsage = false;
           }
           if (config.get().antigravityUsageRefresh) {
             try {
               const snapshot = await readAntigravityUsage(signal);
-              if (!signal.aborted && config.get().antigravityUsageRefresh)
+              if (!signal.aborted && config.get().antigravityUsageRefresh) {
                 await operations.saveAntigravityUsageSnapshot(snapshot);
+                warnedAntigravityUsage = false;
+              }
             } catch {
-              if (!signal.aborted) bb.log.warn("Model Gateway could not refresh Antigravity quota from the local CLI.");
+              if (!signal.aborted && !warnedAntigravityUsage) {
+                warnedAntigravityUsage = true;
+                bb.log.warn("Model Gateway could not refresh Antigravity quota from the local CLI.");
+              }
             }
+          } else {
+            warnedAntigravityUsage = false;
           }
           await wait(5 * 60_000, undefined, { signal }).catch(() => {});
         }

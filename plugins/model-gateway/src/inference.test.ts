@@ -150,6 +150,7 @@ async function gateway(options: { codex?: boolean; keys?: boolean; twoCodex?: bo
     setReply: (next: typeof reply) => {
       reply = next;
     },
+    aiServices: host.harness.registrations.aiServiceRegistrations,
     complete: (input: object, context: object = JOURNAL) =>
       rpc("inference.complete", { system: "Summarize.", input: "Notes.", ...input }, context) as Promise<Record<string, any>>,
     status: (context: object = JOURNAL) => rpc("inference.status", null, context) as Promise<Record<string, any>>,
@@ -214,13 +215,37 @@ describe("inference.complete", () => {
     expect(gw.sent).toHaveLength(1);
   });
 
-  it("is forbidden to any caller but the Journal plugin", async () => {
+  it("allows authorized BB plugins and forbids unauthorized callers", async () => {
     const gw = await gateway();
+    for (const pluginId of ["journal", "projects", "inbox", "prospecting", "agent-profiles"]) {
+      const caller = { experimental_caller: { kind: "plugin", pluginId } };
+      expect(await gw.status(caller)).toMatchObject({ available: true });
+      expect(await gw.complete({}, caller)).toMatchObject({ ok: true });
+    }
     for (const context of [{}, { experimental_caller: { kind: "plugin", pluginId: "pages" } }]) {
       expect(await gw.complete({}, context)).toMatchObject({ ok: false, code: "forbidden", retryAt: null });
       expect(await gw.status(context)).toMatchObject({ available: false, usableAccounts: 0 });
     }
-    expect(gw.sent).toHaveLength(0);
+    expect(gw.sent).toHaveLength(5);
+  });
+
+  it("registers an experimental_aiServices entry backed by the ChatGPT subscription", async () => {
+    const missing = await gateway({ codex: false });
+    const missingService = missing.aiServices.find((entry) => entry.id === "chatgpt-subscription");
+    expect(missingService).toBeDefined();
+    expect(await missingService?.status?.()).toMatchObject({ ready: false });
+
+    const gw = await gateway();
+    const service = gw.aiServices.find((entry) => entry.id === "chatgpt-subscription");
+    expect(service).toBeDefined();
+    expect(await service?.status?.()).toEqual({ ready: true });
+    await expect(service?.complete?.("Write a short title.", { signal: new AbortController().signal })).resolves.toBe('{"ok":true}');
+
+    gw.setReply((signal) => hang(signal));
+    const controller = new AbortController();
+    const aborted = service!.complete!("Hang until cancelled.", { signal: controller.signal });
+    controller.abort();
+    await expect(aborted).rejects.toThrow(/cancelled/u);
   });
 
   it("reports no subscription account without falling back to API keys", async () => {
