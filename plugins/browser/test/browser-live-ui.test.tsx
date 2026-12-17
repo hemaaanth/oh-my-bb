@@ -106,3 +106,50 @@ it('switches a browser handoff card to refresh when the 15m link expires and res
  expect(refreshBrowserHandoff).toHaveBeenCalledWith({threadId:'thr_browser'});
  expect((slot.getByRole('link',{name:'Open session'}) as HTMLAnchorElement).href).toBe('https://local--4567.getbb.app/#grant-2');
 });
+
+it('docks the live browser into the thread side tab without duplicating the viewer iframe',async()=>{
+ const liveUrl='https://sandbox--1234.getbb.app/#grant';
+ const openTab=vi.fn(()=>true);
+ const inlineSlot=renderSlot(
+  app.messageDirectives.find(v=>v.id==='browser-live')!,
+  {attributes:{},message:{threadId:'thr_dock'},source:'::browser-live{}',openWorkspaceFile:null} as never,
+  {rpc:{getBrowserView:async()=>({kind:'watch',url:liveUrl})} as never,experimental_panel:{openTab}},
+ );
+ expect(await inlineSlot.findByTitle('Browser session')).toBeTruthy();
+ fireEvent.click(inlineSlot.getByRole('button',{name:'Dock in side panel'}));
+ expect(openTab).toHaveBeenCalledWith({
+  tab:{id:'live-browser',context:{kind:'thread'},availability:'action'},
+  title:'Live browser',
+ });
+
+ const liveTab=app.tabs.find(t=>t.id==='live-browser')!;
+ const openBrowserView=vi.fn(async()=>({kind:'watch',url:liveUrl}));
+ const tabSlot=renderSlot(
+  liveTab as never,
+  {threadId:'thr_dock',projectId:'proj_1',environment:null,params:null} as never,
+  {rpc:{getBrowserView:async()=>({kind:'watch',url:liveUrl}),openBrowserView} as never},
+ );
+ const tabFrame=await tabSlot.findByTitle('Browser session') as HTMLIFrameElement;
+ expect(tabFrame.style.height).toBe('100%');
+ expect(inlineSlot.container.querySelector('iframe')).toBeNull();
+ expect(document.querySelectorAll('iframe')).toHaveLength(1);
+ expect(inlineSlot.getByText('Docked in side panel')).toBeTruthy();
+
+ tabSlot.unmount();
+ await waitFor(()=>expect(inlineSlot.container.querySelector('iframe')).not.toBeNull());
+ expect(inlineSlot.queryByText('Docked in side panel')).toBeNull();
+});
+
+it('reopens a closed browser session from the Live browser side tab',async()=>{
+ const liveTab=app.tabs.find(t=>t.id==='live-browser')!;
+ const openBrowserView=vi.fn(async()=>({kind:'watch',url:'https://sandbox--1234.getbb.app/#grant'}));
+ const tabSlot=renderSlot(
+  liveTab as never,
+  {threadId:'thr_reopen',projectId:'proj_1',environment:null,params:null} as never,
+  {rpc:{getBrowserView:async()=>({kind:'closed'}),openBrowserView} as never},
+ );
+ const showButtons=await tabSlot.findAllByRole('button',{name:'Show live browser'});
+ fireEvent.click(showButtons[0]!);
+ await waitFor(()=>expect(openBrowserView).toHaveBeenCalledWith({threadId:'thr_reopen'}));
+ expect(await tabSlot.findByTitle('Browser session')).toBeTruthy();
+});

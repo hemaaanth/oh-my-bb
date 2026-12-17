@@ -64,9 +64,14 @@ export function registerBrowserHandoff(bb: BbPluginApi, idle?: { hold(hostId: st
   const changed=(id:string)=>bb.realtime.publish('browser-view:'+id,null);
   const state=(id:string):BrowserLiveState=>pending.has(id)?{kind:'handoff'}:live.has(id)?{kind:'watch',url:live.get(id)!.url}:{kind:'closed'};
   const stopLive=async(id:string)=>{
-    await opening.get(id)?.catch(()=>{});
-    await idle?.closeDesktop?.(id);
-    if(live.delete(id))changed(id);
+    try{
+      await opening.get(id)?.catch(()=>{});
+      await idle?.closeDesktop?.(id)?.catch((error)=>{
+        bb.log.warn(`Could not close live browser desktop for ${id}: ${String(error)}`);
+      });
+    }finally{
+      if(live.delete(id))changed(id);
+    }
   };
   const startLive=(id:string):Promise<BrowserLiveState>=>{
     if(pending.has(id)||live.has(id))return Promise.resolve(state(id));
@@ -116,8 +121,15 @@ export function registerBrowserHandoff(bb: BbPluginApi, idle?: { hold(hostId: st
     parameters:z.object({action:z.enum(['open','close']).default('open')}).strict(),
     execute:async({action},context)=>{
       if(action==='close'){await finishLive(context.threadId);return 'Live browser view closed.';}
-      const view=await startLive(context.threadId);
-      return view.kind==='local'?'Live view works only on sandbox hosts. This browser runs on the user\'s own computer. Continue without a live view. Use browser_handoff when the user must act in the browser; it offers page-only controls.':view.kind==='handoff'?'A browser handoff is already waiting in this chat.':'Live browser view opened. Automation can continue.\n::browser-live{}';
+      try{
+        const view=await startLive(context.threadId);
+        return view.kind==='local'?'Live view works only on sandbox hosts. This browser runs on the user\'s own computer. Continue without a live view. Use browser_handoff when the user must act in the browser; it offers page-only controls.':view.kind==='handoff'?'A browser handoff is already waiting in this chat.':'Live browser view opened. Automation can continue.\n::browser-live{}';
+      }catch(error){
+        if(error instanceof Error&&error.message==='This thread has no browser host'){
+          return 'This thread has no workspace or browser host attached. Open a workspace thread before starting a live browser view.';
+        }
+        throw error;
+      }
     },
   });
   bb.agents.registerTool({
@@ -128,7 +140,15 @@ export function registerBrowserHandoff(bb: BbPluginApi, idle?: { hold(hostId: st
     presentation: { label: { pending: "Browser needs your attention", completed: "Browser handoff answered" }, icon: { glyph: "Globe" } },
     execute: async (input, context) => {
       if (pending.has(context.threadId)) throw new Error("This thread already has a browser handoff");
-      const hostId = await hostForThread(context.threadId);
+      let hostId: string;
+      try {
+        hostId = await hostForThread(context.threadId);
+      } catch (error) {
+        if (error instanceof Error && error.message === "This thread has no browser host") {
+          return { content: [{ type: "text" as const, text: "This thread has no workspace or browser host attached. Open a workspace thread or ask the user directly in chat." }], isError: true };
+        }
+        throw error;
+      }
       if (pending.has(context.threadId)) throw new Error("This thread already has a browser handoff");
       pending.add(context.threadId);
       let completed = false;
@@ -216,7 +236,7 @@ export function registerBrowserHandoff(bb: BbPluginApi, idle?: { hold(hostId: st
       if (!(await control(thread.id, "close", controller.signal, hostId)).ok) bb.log.warn(`Browser cleanup failed for ${thread.id}`);
     } catch { if (!controller.signal.aborted) bb.log.warn(`Browser cleanup unavailable for ${thread.id}`); }
   };
-  async function finishLive(id:string){const existed=live.has(id)||opening.has(id);await stopLive(id);if(existed&&!active.has(id)){const thread=await bb.sdk.threads.get({threadId:id});if(!active.has(id))await clean({thread});}}
+  async function finishLive(id:string){const existed=live.has(id)||opening.has(id);await stopLive(id);if(existed&&!active.has(id)){try{const thread=await bb.sdk.threads.get({threadId:id});if(!active.has(id))await clean({thread});}catch{}}}
   for (const event of ["thread.idle", "thread.failed", "thread.archived", "thread.deleted"] as const) bb.events.on(event,async value=>{
     if(event==='thread.archived'||event==='thread.deleted')await stopLive(value.thread.id);
     await clean(value);

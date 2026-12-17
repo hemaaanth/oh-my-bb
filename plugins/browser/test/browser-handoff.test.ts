@@ -220,3 +220,25 @@ it("uses a 60-minute handoff timeout on sandbox hosts", async () => {
   harness.behavior.submitInteraction(harness.pendingInteractions[0].id, { done: true });
   await done;
 });
+
+it("handles environmentless threads and missing threads on close/finishLive cleanly", async () => {
+  const closeDesktop = vi.fn(async () => { throw new Error("desktop gone"); });
+  const openDesktop = vi.fn(async () => "https://sandbox--1234.getbb.app/#grant");
+  const { harness, thread, start } = setup({ openDesktop, closeDesktop }, true);
+  await harness.behavior.callAgentTool("browser_live", { action: "open" }, { threadId: thread.id });
+  // Closing still clears live state and ignores a missing thread lookup.
+  thread.environmentId = null;
+  const liveMsg = await harness.behavior.callAgentTool("browser_live", { action: "open" }, { threadId: "thr_no_env" });
+  // Simulate environmentless thread by spying threads.get for this id:
+  harness.sdk.stub("threads.get", async ({ threadId }) => {
+    if (threadId === "thr_missing") throw new Error("Thread not found");
+    return { ...thread, environmentId: null };
+  });
+  expect(await harness.behavior.callAgentTool("browser_live", { action: "open" }, { threadId: "thr_no_env" })).toContain("no workspace or browser host");
+  expect(await harness.behavior.callAgentTool("browser_handoff", { reason: "login", instructions: "Sign in" }, { threadId: "thr_no_env" })).toMatchObject({ isError: true });
+  // Even with closeDesktop throwing, closing live state succeeds cleanly.
+  await expect(harness.behavior.callRpc("closeBrowserView", { threadId: thread.id })).resolves.toBeNull();
+  expect(await harness.behavior.callRpc("getBrowserView", { threadId: thread.id })).toEqual({ kind: "closed" });
+  void liveMsg;
+  void start;
+});

@@ -1,6 +1,7 @@
 import {useCallback,useEffect,useRef,useState,type Ref} from 'react';
-import {experimental_Icon as Icon,useRealtime,useRpc,type PluginMessageDirectiveProps} from '@get-bb/plugin-sdk/app';
+import {experimental_Icon as Icon,experimental_useAppPanel,useRealtime,useRpc,type PluginMessageDirectiveProps} from '@get-bb/plugin-sdk/app';
 import type {browserHandoffRpcContract, BrowserLiveState} from '../src/browser-handoff-contract';
+import {useIsBrowserDocked} from './docked-view';
 import {useViewerPopout,embeddedViewerUrl} from './viewer-controls';
 
 const focusRing='focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring';
@@ -21,6 +22,8 @@ function IconButton({label,icon,onClick,disabled}:{label:string;icon:string;onCl
 
 export function BrowserLive({message}:PluginMessageDirectiveProps){
   const threadId=message.threadId,rpc=useRpc<typeof browserHandoffRpcContract>();
+  const panel=experimental_useAppPanel();
+  const docked=useIsBrowserDocked(threadId);
   const [view,setView]=useState<BrowserLiveState|null>(null),[busy,setBusy]=useState(false),[error,setError]=useState<string|null>(null);
   // Closing an idle thread's view also closes its browser, so there is nothing left to reopen.
   const [closedHere,setClosedHere]=useState(false);
@@ -32,26 +35,36 @@ export function BrowserLive({message}:PluginMessageDirectiveProps){
     try{if(open)setView(await rpc.call('openBrowserView',{threadId}));else{await rpc.call('closeBrowserView',{threadId});setView({kind:'closed'});setClosedHere(true);}}
     catch{setError(open?'The browser isn’t running. Ask the agent to open it again.':'Couldn’t close the view.');}finally{setBusy(false);}
   };
+  const openSideTab=()=>{
+    panel.openTab({
+      tab:{id:'live-browser',context:{kind:'thread'},availability:'action'},
+      title:'Live browser',
+    });
+  };
   const watching=view?.kind==='watch'&&view.url?view.url:null;
-  const popout=useViewerPopout(frame,watching);
+  const popout=useViewerPopout(frame,watching&&!docked?watching:null);
   const status=error?<span role="alert" className="min-w-0 truncate text-destructive" title={error}>{error}</span>
     :view===null?<span className="text-muted-foreground">Loading…</span>
-    :watching?<span className="text-muted-foreground">View only</span>
+    :watching?(docked?<span className="text-muted-foreground">Docked in side panel</span>:<span className="text-muted-foreground">View only</span>)
     :view.kind==='local'?<span className="min-w-0 text-muted-foreground">Live view works on sandbox hosts. On this computer, a browser handoff gives page controls.</span>
     :view.kind==='handoff'?<span className="min-w-0 truncate text-muted-foreground">Use the browser handoff in this chat.</span>
     :busy?<span className="text-muted-foreground">Opening…</span>:<span className="text-muted-foreground">Closed</span>;
-  const actions=watching?<>
+  const actions=watching?(docked?<>
+    <IconButton label="Focus side panel" icon="PanelRight" onClick={openSideTab}/>
+    <IconButton label="Close view" icon="X" disabled={busy} onClick={()=>void change(false)}/>
+  </>:<>
+    <IconButton label="Dock in side panel" icon="PanelRight" onClick={openSideTab}/>
     <IconButton label="Fullscreen" icon="Maximize2" onClick={()=>void frame.current?.requestFullscreen?.().catch(()=>{})}/>
     <IconButton label="Open in new tab" icon="ExternalLink" disabled={!popout.ready} onClick={()=>{try{popout.open();}catch(cause){setError(cause instanceof Error?cause.message:'Couldn’t open the session.');}}}/>
     <IconButton label="Close view" icon="X" disabled={busy} onClick={()=>void change(false)}/>
-  </>:view?.kind==='closed'&&!closedHere?<IconButton label="Show live browser" icon="Eye" disabled={busy} onClick={()=>void change(true)}/>:null;
+  </>):view?.kind==='closed'&&!closedHere?<IconButton label="Show live browser" icon="Eye" disabled={busy} onClick={()=>void change(true)}/>:null;
   return <div className="my-2 overflow-hidden rounded-lg border border-border bg-background text-sm">
-    <div className={`flex h-8 items-center gap-1.5 pl-3 pr-1 text-xs ${watching?'border-b border-border':''}`}>
+    <div className={`flex h-8 items-center gap-1.5 pl-3 pr-1 text-xs ${watching&&!docked?'border-b border-border':''}`}>
       <Icon name="Globe" aria-hidden className="size-3.5 shrink-0 text-muted-foreground"/>
       <span className="shrink-0 font-medium text-foreground">Live browser</span>
       <span className="flex min-w-0 flex-1 items-center">{status}</span>
       <span className="ml-1 flex shrink-0 items-center gap-0.5">{actions}</span>
     </div>
-    {watching?<BrowserFrame url={watching} frameRef={frame}/>:null}
+    {watching&&!docked?<BrowserFrame url={watching} frameRef={frame}/>:null}
   </div>;
 }
