@@ -7,6 +7,7 @@ import { addWorkDays, CATEGORIES, categoryLabels, DEFAULT_WORK_TIME_ZONE, localD
 import { addDays, CHANGE_CHANNEL, DEFAULT_MERGE_GAP_MINUTES, formatDuration, MERGE_GAP_MINUTES, startOfDay, startOfWeek, type MergeGapMinutes } from "./calendar";
 import { CalendarEmpty, CalendarLegend, CalendarStats, CalendarView, filterActivity, OTHER_COLOR, Segmented, Swatch, useColors, useRevealed, type CalendarFilters, type ColorMode, type Grouping } from "./calendar-view";
 import { TimesheetView } from "./timesheet-view";
+import { ActivityMotion } from "@/components/ui/activity-motion";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Input } from "@/components/ui/input";
@@ -147,7 +148,7 @@ export function PanelHeader() {
   const rpc = useRpc<typeof rpcContract>(); const [syncing, setSyncing] = useState(false);
   return <Button size="sm" variant="outline" className="size-8 px-0 sm:h-8 sm:w-auto sm:px-3" disabled={syncing} onClick={() => {
     setSyncing(true); rpc.call("journal_sync").then((result) => toast.success(`Synced ${result.threads} threads`), (error: unknown) => toast.error(error instanceof Error ? error.message : String(error))).finally(() => setSyncing(false));
-  }} aria-label="Sync journal"><Icon name="ArrowReloadHorizontal" className={syncing ? "size-4 animate-spin" : "size-4"} /><span className="hidden sm:inline">{syncing ? "Syncing…" : "Sync"}</span></Button>;
+  }} aria-label="Sync journal"><ActivityMotion motion="spin" active={syncing} icon="ArrowReloadHorizontal" className="size-4" aria-hidden /><span className="hidden sm:inline">{syncing ? "Syncing…" : "Sync"}</span></Button>;
 }
 
 // "What": the range, grouping, color and filters sit on top and apply to every view.

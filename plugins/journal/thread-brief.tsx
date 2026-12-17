@@ -9,6 +9,7 @@ import {
 } from "@get-bb/plugin-sdk/app";
 
 import type { rpcContract, ThreadBrief } from "./server";
+import { ActivityMotion } from "@/components/ui/activity-motion";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -116,7 +117,7 @@ function SavedBrief({ threadId, hideWhenEmpty = false }: { threadId: string; hid
   const age = data?.generatedAt ? ago(data.generatedAt, now) : null;
   return <SummaryFrame age={data?.brief ? age : null} title={data?.generatedAt ? `Generated ${new Date(data.generatedAt).toLocaleString()}${data.stale ? "; newer activity is not covered" : ""}` : undefined}><InfoSection label="Summary" trailing={
     <button className="inline-flex size-5 shrink-0 items-center justify-center rounded-md p-0 text-muted-foreground transition-colors hover:bg-state-hover/50 hover:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50" type="button" aria-label={data?.brief ? "Update summary" : "Generate summary"} disabled={generating || loading} onClick={generate}>
-      <span data-bb-demo-sensitive title={[data?.brief ? "Update summary" : "Generate summary", age ? `Updated ${age}${data?.stale ? "; newer activity is not covered" : ""}` : null, data?.automaticNotice].filter(Boolean).join(". ")}><Icon name="RotateCcw" className={generating ? "size-3 animate-spin" : "size-3"} aria-hidden /></span>
+      <span data-bb-demo-sensitive title={[data?.brief ? "Update summary" : "Generate summary", age ? `Updated ${age}${data?.stale ? "; newer activity is not covered" : ""}` : null, data?.automaticNotice].filter(Boolean).join(". ")}><ActivityMotion motion="spin" active={generating} icon="RotateCcw" className="size-3" aria-hidden /></span>
     </button>
   }>
     <div className="min-w-0 break-words text-sm leading-6 text-foreground" aria-busy={loading || generating}>

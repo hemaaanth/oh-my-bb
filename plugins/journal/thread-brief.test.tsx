@@ -57,11 +57,11 @@ describe("thread Summary section", () => {
     expect(body.innerHTML).toBe(before);
     expect(screen.getByTitle(/Updated 5m ago/)).toBe(refreshHint);
     expect(screen.queryByText(/Updating|Generating summary/)).toBeNull();
-    expect(document.querySelector(".animate-spin")).toBeTruthy();
+    expect(document.querySelector('[data-motion="spin"]')).toBeTruthy();
     await act(async () => { pending.resolve(saved({ generatedAt: Date.now() })); });
     expect(screen.getByTitle(/Updated now/)).toBe(refreshHint);
     expect(details.open).toBe(false);
-    expect(document.querySelector(".animate-spin")).toBeNull();
+    expect(document.querySelector('[data-motion="spin"]')).toBeNull();
     rendered.lifecycle.unmount();
   });
 
