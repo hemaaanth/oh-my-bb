@@ -248,4 +248,13 @@ describe("Webhooks panel", () => {
     await waitFor(() => expect(lastNavigation(slot)).toEqual({ method: "toPluginPanel", path: "webhooks", options: { subPath: "" } }));
     expect(((await host.harness.behavior.callRpc("webhooks_overview", null)) as { endpoints: unknown[] }).endpoints).toHaveLength(0);
   });
+
+  it("navigates to an endpoint from experimental_sidebar", async () => {
+    const { endpoint } = await createEndpoint(host, sendConfig({ name: "Billing alerts" }));
+    const rpc = Object.fromEntries(METHODS.map((method) => [method, (input: unknown) => host.harness.behavior.callRpc(method, input)]));
+    const sidebar = renderSlot({ component: panel.experimental_sidebar! }, { subPath: "" } as never, { rpc: rpc as never });
+    const item = await sidebar.findByRole("button", { name: /Billing alerts/ });
+    fireEvent.click(item);
+    expect(lastNavigation(sidebar as never)).toEqual({ method: "toPluginPanel", path: "webhooks", options: { subPath: endpoint.id } });
+  });
 });
