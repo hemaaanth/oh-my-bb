@@ -24,7 +24,7 @@ function referenceKey(reference: ArtifactReference) {
 function UnavailableArtifact() {
   return (
     <div className="my-2 flex items-center gap-2 rounded-lg border border-border bg-surface-recessed/70 px-3 py-2 text-xs text-muted-foreground">
-      <Icon name="FileWarning" className="size-4 shrink-0" />
+      <Icon name="AlertTriangle" className="size-4 shrink-0" />
       <span>Page unavailable</span>
     </div>
   );
@@ -34,7 +34,7 @@ function ArtifactCard({ summary }: { summary: ArtifactSummary | undefined }) {
   if (!summary) {
     return (
       <div className="my-2 flex items-center gap-2 rounded-lg border border-border bg-surface-recessed/70 px-3 py-2 text-xs text-muted-foreground" role="status">
-        <Icon name="Files" className="size-4 shrink-0" />
+        <Icon name="FileText" className="size-4 shrink-0" />
         <span>Loading page…</span>
       </div>
     );

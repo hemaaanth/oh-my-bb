@@ -6,7 +6,7 @@ export function hempiProviderDeclaration(): PluginProviderDeclaration {
     id: "hempi",
     displayName: "Hempi",
     family: "agents",
-    icon: "Users",
+    icon: "Bot",
     strings: {
       signInHint: "Run `pi` on the machine to sign in.",
       expiredHint: "Your Pi session expired. Run `pi`, then reload.",

@@ -113,7 +113,7 @@ export function registerAgentTools(bb: BbPluginApi, profiles: Profiles) {
         pending: "Updating persona",
         completed: "Updated persona",
       },
-      icon: { glyph: "Sparkles" },
+      icon: { glyph: "AiContentGenerator01" },
     },
     parameters: agentPersonaUpdateParametersSchema,
     async execute({ text, version }, context) {
