@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   experimental_THREAD_ACTION_GROUPS,
+  experimental_showErrorToast,
   useRealtime,
   useRpc,
   useSdk,
   type PluginThreadActionDataInput,
   type PluginThreadActionRegistration,
 } from "@get-bb/plugin-sdk/app";
-import { toast } from "sonner";
 import type { rpcContract } from "../../server/contract";
 import { HEMPI_PROVIDER_ID } from "../../server/provider-ids";
 
@@ -65,7 +65,7 @@ function useLongMemory({ threadIds }: PluginThreadActionDataInput): LongMemoryDa
       setStates((previous) => ({ ...previous, [threadId]: result }));
     } catch (error) {
       setStates((previous) => ({ ...previous, [threadId]: { enabled } }));
-      toast.error(error instanceof Error ? error.message : "Unable to change long memory.");
+      experimental_showErrorToast({ error, fallbackMessage: "Unable to change long memory." });
     } finally {
       pending.current.delete(threadId);
     }

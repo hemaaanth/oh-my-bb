@@ -1,5 +1,6 @@
 import { experimental_Icon as Icon, useBbNavigate } from "@get-bb/plugin-sdk/app";
 import type { ChannelAgent, Job } from "../../server/channels/contract";
+import { ActivityMotion } from "@/components/ui/activity-motion";
 import { Button } from "@/components/ui/button";
 import { channelWorkActivity } from "../shared/channel-work";
 
@@ -31,15 +32,15 @@ export function WorkList({
   const navigate = useBbNavigate();
   const statusVisual = (job: Job) => {
     if (activeStatuses[job.status]) {
-      return { icon: "Loading" as const, label: "Working", className: "animate-spin text-muted-foreground" };
+      return { icon: "Loading" as const, label: "Working", className: "text-muted-foreground", spinning: true };
     }
     if (job.status === "done") {
-      return { icon: "Check" as const, label: "Done", className: "text-success" };
+      return { icon: "Check" as const, label: "Done", className: "text-success", spinning: false };
     }
     if (job.status === "error") {
-      return { icon: "CircleX" as const, label: "Error", className: "text-destructive" };
+      return { icon: "CircleX" as const, label: "Error", className: "text-destructive", spinning: false };
     }
-    return { icon: "Circle" as const, label: "Cancelled", className: "text-subtle-foreground" };
+    return { icon: "Circle" as const, label: "Cancelled", className: "text-subtle-foreground", spinning: false };
   };
   return (
     <div className="divide-y divide-border/60">
@@ -60,7 +61,11 @@ export function WorkList({
               key={job.id}
             >
               <span role="img" aria-label={visual.label} className="mt-0.5 inline-flex shrink-0">
-                <Icon name={visual.icon} className={`size-3.5 ${visual.className}`} aria-hidden />
+                {visual.spinning ? (
+                  <ActivityMotion motion="spin" icon={visual.icon} className={`size-3.5 ${visual.className}`} aria-hidden />
+                ) : (
+                  <Icon name={visual.icon} className={`size-3.5 ${visual.className}`} aria-hidden />
+                )}
               </span>
               <div className="min-w-0 flex-1">
                 <div className="flex min-w-0 items-baseline gap-2">

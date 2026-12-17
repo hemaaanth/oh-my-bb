@@ -2,6 +2,7 @@ import { agentPreferencesContract } from "./server/preferences";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
   definePluginApp,
+  experimental_showErrorToast,
   Markdown,
   useBbNavigate,
   useComposer,
@@ -141,7 +142,7 @@ function JoinedAgentsBanner() {
     try {
       setMembers(await rpc.call("threadMembers", { threadId }));
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Unable to load joined agents.");
+      experimental_showErrorToast({ error, fallbackMessage: "Unable to load joined agents." });
     }
   }, [rpc, threadId]);
   useEffect(() => { void load(); }, [load]);
@@ -164,7 +165,7 @@ function JoinedAgentsBanner() {
           parentThreadId: threadId,
         });
       } catch (error) {
-        toast.error(error instanceof Error ? error.message : "Unable to promote delegated thread.");
+        experimental_showErrorToast({ error, fallbackMessage: "Unable to promote delegated thread." });
         setBusyProfileId(null);
         return;
       }
@@ -181,7 +182,7 @@ function JoinedAgentsBanner() {
       });
       await load();
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Unable to remove agent.");
+      experimental_showErrorToast({ error, fallbackMessage: "Unable to remove agent." });
     } finally {
       setBusyProfileId(null);
     }
@@ -244,7 +245,7 @@ function AgentsPreferences() {
   }, [rpc]);
 
   useEffect(() => {
-    void load().catch((error) => toast.error(error instanceof Error ? error.message : String(error)));
+    void load().catch((error) => experimental_showErrorToast({ error, fallbackMessage: "Unable to load agents." }));
   }, [load]);
   useRealtime("profiles-changed", () => { void load(); });
 
@@ -261,13 +262,13 @@ function AgentsPreferences() {
       await load();
       toast.success(`@${profile.slug} is now the default agent`);
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : String(error));
+      experimental_showErrorToast({ error, fallbackMessage: "Unable to update default agent." });
     } finally {
       setBusy(false);
     }
   };
 
-  const loadPreferences = useCallback(() => { void preferencesRpc.call("agentPreferences", null).then(value => setBehavior(value.responseBehavior), () => toast.error("Could not load channel preference")); }, [preferencesRpc]);
+  const loadPreferences = useCallback(() => { void preferencesRpc.call("agentPreferences", null).then(value => setBehavior(value.responseBehavior), (error) => experimental_showErrorToast({ error, fallbackMessage: "Could not load channel preference" })); }, [preferencesRpc]);
   useEffect(loadPreferences, [loadPreferences]);
   useRealtime("agent-preferences", loadPreferences);
   const selected = profiles.find((profile) => profile.isDefault)?.id ?? "";
@@ -283,7 +284,7 @@ function AgentsPreferences() {
     </div>
     <div className="flex min-w-0 flex-col gap-2 py-3 @md:flex-row @md:items-center @md:justify-between">
       <div className="min-w-0"><label htmlFor="channel-response-behavior" className="text-sm">New channel responses</label><p className="text-xs text-muted-foreground">Directed waits for mentions. Automatic chooses one agent.</p></div>
-      <Select disabled={busy || behavior === null} value={behavior ?? ""} onValueChange={value => { setBusy(true); void preferencesRpc.call("updateAgentPreferences", { responseBehavior: value as "directed" | "smart" }).then(next => setBehavior(next.responseBehavior), () => toast.error("Could not save channel preference")).finally(() => setBusy(false)); }}>
+      <Select disabled={busy || behavior === null} value={behavior ?? ""} onValueChange={value => { setBusy(true); void preferencesRpc.call("updateAgentPreferences", { responseBehavior: value as "directed" | "smart" }).then(next => setBehavior(next.responseBehavior), (error) => experimental_showErrorToast({ error, fallbackMessage: "Could not save channel preference" })).finally(() => setBusy(false)); }}>
         <SelectTrigger id="channel-response-behavior" className="w-full min-w-0 @md:w-72"><SelectValue placeholder="Loading…" /></SelectTrigger>
         <SelectContent><SelectItem value="directed">Directed</SelectItem><SelectItem value="smart">Automatic</SelectItem></SelectContent>
       </Select>

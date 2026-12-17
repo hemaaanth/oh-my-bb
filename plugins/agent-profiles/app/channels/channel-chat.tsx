@@ -6,6 +6,7 @@ import {
 } from "@get-bb/plugin-sdk/app";
 import type { ChannelAgent, Job, RoomMessage } from "../../server/channels/contract";
 import type { rpcContract } from "../../server/contract";
+import { ActivityMotion } from "@/components/ui/activity-motion";
 import { Button } from "@/components/ui/button";
 import { channelWork, channelWorkActivity } from "../shared/channel-work";
 import { ErrorMessage, message } from "../shared/ui";
@@ -89,7 +90,7 @@ function StatusBanner({
       {row.avatar ? (
         <span className="shrink-0 text-[11px] leading-none" aria-hidden>{row.avatar}</span>
       ) : (
-        <Icon name="Spinner" className="size-3.5 shrink-0 animate-spin text-muted-foreground" />
+        <ActivityMotion motion="spin" icon="Spinner" className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
       )}
       <span className="shrink-0 font-medium text-foreground/85">{row.name}</span>
       <span className="min-w-0 truncate text-muted-foreground">{row.detail}</span>

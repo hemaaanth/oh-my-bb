@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { experimental_Icon as Icon } from "@get-bb/plugin-sdk/app";
 import type { ChannelAgent, Job } from "../../server/channels/contract";
+import { ActivityMotion } from "@/components/ui/activity-motion";
 import { IconActionTooltip } from "../shared/channel-controls";
 
 export type QueuedMessageAction = "steer" | "fork" | "delete";
@@ -54,7 +55,7 @@ export function QueuedMessagesList({
           return (
             <li key={job.id} className="flex h-7 min-w-0 items-center gap-1.5 text-xs">
               {busy ? (
-                <Icon name="Spinner" className="size-3.5 shrink-0 animate-spin text-muted-foreground" />
+                <ActivityMotion motion="spin" icon="Spinner" className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
               ) : (
                 <Icon name="Clock" className="size-3.5 shrink-0 text-muted-foreground" />
               )}
