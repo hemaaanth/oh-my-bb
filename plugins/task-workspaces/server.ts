@@ -286,6 +286,19 @@ export const rpcContract = defineRpcContract({
       suggested: taskSchema.nullable(),
     }),
   },
+  threadTaskSummaries: {
+    input: z.object({ keys: z.array(z.string()).max(500) }).strict(),
+    output: z.record(
+      z.string(),
+      z.object({
+        taskId: z.string(),
+        key: z.string().nullable(),
+        title: z.string(),
+        status: statusSchema,
+        priority: z.enum(["urgent", "high", "medium", "low"]).nullable(),
+      }),
+    ),
+  },
   // Stop suggesting this task for this chat.
   declineThreadTask: {
     input: z.object({ threadId: z.string().min(1), taskId: z.string() }).strict(),
@@ -3832,13 +3845,23 @@ export default async function plugin(bb: BbPluginApi) {
     return taskDto(getDbTask(taskId));
   }
 
+  async function fetchEnvironmentPullRequests(environmentIds: readonly string[]) {
+    const out: Record<string, z.infer<typeof environmentPullRequestSchema>> = {};
+    const unique = [...new Set(environmentIds)];
+    for (let index = 0; index < unique.length; index += 50) {
+      const results = await bb.sdk.plugins.callRpc({
+        pluginId: "bb--github-pr-status",
+        method: "pullRequests",
+        input: { keys: unique.slice(index, index + 50) },
+        outputSchema: environmentPullRequestsSchema,
+      });
+      Object.assign(out, results);
+    }
+    return out;
+  }
+
   async function fetchEnvironmentPullRequest(environmentId: string) {
-    const results = await bb.sdk.plugins.callRpc({
-      pluginId: "bb--github-pr-status",
-      method: "pullRequests",
-      input: { keys: [environmentId] },
-      outputSchema: environmentPullRequestsSchema,
-    });
+    const results = await fetchEnvironmentPullRequests([environmentId]);
     return results[environmentId] ?? { outcome: "absent" as const };
   }
 
@@ -3939,12 +3962,20 @@ export default async function plugin(bb: BbPluginApi) {
       FROM task_threads AS link JOIN tasks ON tasks.id = link.task_id
       WHERE link.environment_id IS NOT NULL AND tasks.status IN ('doing', 'review')
       GROUP BY link.task_id, link.environment_id`).all() as Array<{ task_id: string; environment_id: string; thread_id: string }>;
+    if (!links.length) return;
+    let pullRequestsByEnv: Record<string, z.infer<typeof environmentPullRequestSchema>> = {};
+    try {
+      pullRequestsByEnv = await fetchEnvironmentPullRequests(links.map((link) => link.environment_id));
+    } catch (error) {
+      bb.log.warn(`PR batch check failed: ${errorMessage(error)}`);
+      return;
+    }
     for (const link of links) {
       // An earlier environment of the same task may have changed it.
       const task = getDbTask(link.task_id);
       if (task.status !== "doing" && task.status !== "review") continue;
       try {
-        const result = await fetchEnvironmentPullRequest(link.environment_id);
+        const result = pullRequestsByEnv[link.environment_id] ?? { outcome: "absent" as const };
         if (result.outcome !== "available") continue;
         const pr = result.pullRequest;
         if ((pr.state === "open" || pr.state === "draft") && task.status !== "review") {
@@ -4089,6 +4120,42 @@ export default async function plugin(bb: BbPluginApi) {
     printNow,
     setStatus: ({ taskId, status }) => setStatus(taskId, status),
     threadTask: ({ threadId }) => threadTaskState(threadId),
+    threadTaskSummaries({ keys }) {
+      const uniqueKeys = [...new Set(keys)].filter(Boolean);
+      if (!uniqueKeys.length) return {};
+      const placeholders = uniqueKeys.map(() => "?").join(",");
+      const rows = db.prepare(
+        `SELECT tt.thread_id AS attachedThreadId, t.*
+         FROM task_threads tt
+         JOIN tasks t ON t.id = tt.task_id
+         WHERE tt.thread_id IN (${placeholders})
+         ORDER BY CASE WHEN t.status IN ('done', 'cancelled') THEN 1 ELSE 0 END ASC,
+                  t.updated_at DESC,
+                  tt.attached_at DESC,
+                  tt.rowid DESC`,
+      ).all(...uniqueKeys) as Array<DbTask & { attachedThreadId: string }>;
+      const priorityOrder = ["urgent", "high", "medium", "low"] as const;
+      const out: Record<string, {
+        taskId: string;
+        key: string | null;
+        title: string;
+        status: z.infer<typeof statusSchema>;
+        priority: (typeof priorityOrder)[number] | null;
+      }> = {};
+      for (const row of rows) {
+        if (out[row.attachedThreadId]) continue;
+        const dto = taskDto(row);
+        const priority = priorityOrder.find((p) => dto.refs.some((ref) => ref.priority === p)) ?? null;
+        out[row.attachedThreadId] = {
+          taskId: dto.id,
+          key: dto.identifiers.find((id): id is string => Boolean(id)) ?? null,
+          title: dto.title,
+          status: dto.status,
+          priority,
+        };
+      }
+      return out;
+    },
     declineThreadTask: ({ threadId, taskId }) => declineThreadTask(threadId, taskId),
     detachTaskThread: ({ threadId, taskId }) => detachTaskThread(threadId, taskId),
     setPriority: ({ taskId, priority }) => setPriority(taskId, priority),

@@ -427,6 +427,11 @@ describe("task workflow", () => {
     const board = await harness.behavior.callRpc("boardTasks", null) as { tasks: Array<{ id: string; threadIds: string[] }>; linkedThreadIds: string[] };
     expect(board.tasks).toEqual(expect.arrayContaining([expect.objectContaining({ id: first.id, threadIds: ["thr_b", "thr_a"] })]));
     expect(board.linkedThreadIds).toEqual(["thr_a", "thr_b"]);
+    const summaries = await harness.behavior.callRpc("threadTaskSummaries", {
+      keys: ["thr_a", "thr_b", "thr_missing"],
+    }) as Record<string, { taskId: string; title: string; status: string }>;
+    expect(Object.keys(summaries).sort()).toEqual(["thr_a", "thr_b"]);
+    expect(summaries["thr_b"]).toMatchObject({ taskId: first.id, title: "First work" });
     // A task with several chats, and a chat shared by two tasks, keep their own titles, even on rename.
     await harness.behavior.callRpc("renameTask", { taskId: first.id, title: "First work v3" });
     expect(harness.inspection.sdk.callsTo("threads.update")).toHaveLength(3);
