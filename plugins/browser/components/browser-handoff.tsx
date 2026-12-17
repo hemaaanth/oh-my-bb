@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { experimental_Icon as Icon, experimental_useQuestionFormHost, useRpc, type PluginPendingInteractionProps } from "@get-bb/plugin-sdk/app";
 import type { browserHandoffRpcContract } from "../src/browser-handoff-contract";
 import { BrowserFrame } from "./browser-live";
+import { ActivityMotion } from "./ui/activity-motion";
 import { Button } from "./ui/button";
 import {useViewerPopout} from "./viewer-controls";
 
@@ -98,7 +99,7 @@ export function BrowserHandoff({ interaction, submit }: PluginPendingInteraction
       <p className="min-w-0 flex-[1_1_16rem] truncate py-1.5 leading-5" title={firstSentence}>{summary}</p>
       <div className="flex shrink-0 items-center gap-1">
         {viewerState.url && (viewerExpired
-          ? <button type="button" disabled={refreshingViewer || busy} className="grid size-8 place-items-center rounded-md text-muted-foreground hover:bg-state-hover disabled:opacity-50" aria-label="Refresh session link" title="Session link expired — refresh to reopen" onClick={() => void refreshViewer()}><Icon name="RefreshCw" aria-hidden className={refreshingViewer ? "size-4 animate-spin" : "size-4"} /></button>
+          ? <button type="button" disabled={refreshingViewer || busy} className="grid size-8 place-items-center rounded-md text-muted-foreground hover:bg-state-hover disabled:opacity-50" aria-label="Refresh session link" title="Session link expired — refresh to reopen" onClick={() => void refreshViewer()}><ActivityMotion motion="spin" active={refreshingViewer} icon="RefreshCw" aria-hidden className="size-4" /></button>
           : viewerState.inline
             ?<button type="button" disabled={!popout.ready} className="grid size-8 place-items-center rounded-md text-muted-foreground hover:bg-state-hover disabled:opacity-50" aria-label="Open session" title={popout.ready?"Open browser session":"Preparing session link; use View here if viewing elsewhere"} onClick={()=>{try{popout.open();}catch(cause){setViewerError(cause instanceof Error?cause.message:'Couldn’t open the session.');}}}><ActionIcon name="external"/></button>
             :<a className="grid size-8 place-items-center rounded-md text-muted-foreground hover:bg-state-hover" href={viewerState.url} target="_blank" rel="noreferrer" aria-label="Open session" title="Open browser session"><ActionIcon name="external" /></a>)}
