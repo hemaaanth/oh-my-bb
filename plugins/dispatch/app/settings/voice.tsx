@@ -16,11 +16,11 @@ import {
 } from "../../shared/constants.js";
 import type { Preferences, RpcContract, VoiceStyle } from "../../shared/contract.js";
 import { hasBundledSample } from "../../shared/voice-samples.js";
+import { ActivityMotion } from "../components/ui/activity-motion";
 import { Button } from "../components/ui/button";
 import { Icon } from "../components/ui/icon";
 import { Input } from "../components/ui/input";
 import { Textarea } from "../components/ui/textarea";
-import { cn } from "../lib/utils";
 import { errorText, useLatest } from "./data.js";
 import { Disclosure, Group, Note, Row, Segmented } from "./layout.js";
 
@@ -120,7 +120,7 @@ function PlayButton({ voice, label, player, canPlay }: { voice: string; label: s
       disabled={!canPlay}
       onClick={() => (mine ? player.stop() : player.play(voice, "default"))}
     >
-      <Icon name={mine && !mine.playing ? "Loading" : mine ? "Square" : "Play"} className={cn("size-3.5", mine && !mine.playing && "animate-spin motion-reduce:animate-none")} aria-hidden="true" />
+      <ActivityMotion motion="spin" active={Boolean(mine && !mine.playing)} icon={mine && !mine.playing ? "Loading" : mine ? "Square" : "Play"} className="size-3.5" aria-hidden="true" />
     </Button>
   );
 }

@@ -4,6 +4,7 @@
 import { useBbNavigate, type PluginNavPanelProps } from "@get-bb/plugin-sdk/app";
 import { useEffect, useState } from "react";
 import { NAV_PANEL } from "../ids.js";
+import { ActivityMotion } from "../components/ui/activity-motion";
 import { Icon } from "../components/ui/icon";
 import { usePreferences } from "../settings/data.js";
 import { SetupGuide } from "../settings/setup.js";
@@ -24,7 +25,7 @@ export function ConsoleSidebarAccessory() {
   const pending = badge.phase === "dialing" || badge.phase === "ringing" || badge.phase === "connecting";
   return (
     <span aria-label={badge.label} className="inline-flex items-center gap-1 whitespace-nowrap text-2xs tabular-nums text-muted-foreground">
-      {pending ? <Icon name="Loading" className="size-3 animate-spin motion-reduce:animate-none" aria-hidden="true" /> : <span className="size-1 rounded-full bg-current" aria-hidden="true" />}
+      {pending ? <ActivityMotion motion="spin" icon="Loading" className="size-3" aria-hidden="true" /> : <span className="size-1 rounded-full bg-current" aria-hidden="true" />}
       {badge.phase === "muted" ? <span>Muted</span> : null}
       {badge.text}
     </span>

@@ -2,20 +2,28 @@
 // sections and the console body belong to P4, and this file only calls into
 // them.
 import { definePluginApp, experimental_lazy } from "@get-bb/plugin-sdk/app";
-import { BindingsOverlay } from "@/voice/bindings-overlay.js";
 import { isCallActive, callStore } from "@/voice/call-store.js";
 import { deviceProfile } from "@/voice/device-profile.js";
-import { callMyPhone, toggleCall, toggleMute } from "@/voice/engine.js";
 import { matchesKeydown } from "@/voice/hotkeys.js";
 import { prefsStore } from "@/voice/preferences.js";
 import "./app.css";
 import { ComposerHook } from "./composer-hook.js";
 import { ConsoleStatusOverlay, useConsoleNavBadge } from "./console/presence.js";
 import { COMMANDS, COMPOSER, CONTENT_SCRIPTS, ICON, NAV_PANEL, OVERLAYS, SIDEBAR_FOOTER_PET, VIEWS_PANEL_ACTION, VIEWS_TAB } from "./ids.js";
-import { PET_ICON, PetIcon, FooterControls } from "./pet/pet.js";
-import { PointerGhostOverlay } from "./pointer-ghost/overlay.js";
+import { PET_ICON, PetIcon } from "./pet/pet.js";
 import { registerSettingsSections } from "./settings/index.js";
 
+const loadEngine = () => import("@/voice/engine.js");
+
+const LazyFooterControls = experimental_lazy(() =>
+  import("./pet/footer-controls.js").then((module) => ({ default: module.FooterControls })),
+);
+const LazyPointerGhostOverlay = experimental_lazy(() =>
+  import("./pointer-ghost/overlay.js").then((module) => ({ default: module.PointerGhostOverlay })),
+);
+const LazyBindingsOverlay = experimental_lazy(() =>
+  import("@/voice/bindings-overlay.js").then((module) => ({ default: module.BindingsOverlay })),
+);
 const LazyConsolePanel = experimental_lazy(() =>
   import("./console/index.js").then((module) => ({ default: module.ConsolePanel })),
 );
@@ -30,10 +38,10 @@ function onHotkey(event: KeyboardEvent) {
   const { platform } = deviceProfile();
   if (matchesKeydown(hotkeys.toggle, event, platform)) {
     event.preventDefault();
-    void toggleCall();
+    void loadEngine().then((engine) => engine.toggleCall());
   } else if (matchesKeydown(hotkeys.mute, event, platform) && isCallActive(callStore.get())) {
     event.preventDefault();
-    void toggleMute();
+    void loadEngine().then((engine) => engine.toggleMute());
   }
 }
 
@@ -45,12 +53,12 @@ export default definePluginApp((app) => {
     kind: "disclosure",
     label: "Dispatch",
     icon: PET_ICON,
-    component: FooterControls,
+    component: LazyFooterControls,
   });
 
   // Pointer ghost (SPEC §8) and the invisible fallback bindings (SPEC §6.3).
-  app.slots.experimental_appOverlay({ id: OVERLAYS.pointerGhost, component: PointerGhostOverlay });
-  app.slots.experimental_appOverlay({ id: OVERLAYS.bindings, component: BindingsOverlay });
+  app.slots.experimental_appOverlay({ id: OVERLAYS.pointerGhost, component: LazyPointerGhostOverlay });
+  app.slots.experimental_appOverlay({ id: OVERLAYS.bindings, component: LazyBindingsOverlay });
   app.slots.experimental_appOverlay({ id: OVERLAYS.callStatus, component: ConsoleStatusOverlay });
 
   // The composer hook: bindings for the call, no visible controls (SPEC §6.1).
@@ -86,14 +94,14 @@ export default definePluginApp((app) => {
   }
 
   // Palette commands (SPEC §6.5).
-  app.commands.register({ id: COMMANDS.toggleCall, title: "Dispatch: start or stop voice", run: () => toggleCall() });
+  app.commands.register({ id: COMMANDS.toggleCall, title: "Dispatch: start or stop voice", run: async () => (await loadEngine()).toggleCall() });
   app.commands.register({
     id: COMMANDS.toggleMute,
     title: "Dispatch: mute or unmute",
     isAvailable: () => isCallActive(callStore.get()),
-    run: () => toggleMute(),
+    run: async () => (await loadEngine()).toggleMute(),
   });
-  app.commands.register({ id: COMMANDS.callPhone, title: "Dispatch: call my phone", run: async () => void (await callMyPhone()) });
+  app.commands.register({ id: COMMANDS.callPhone, title: "Dispatch: call my phone", run: async () => void (await (await loadEngine()).callMyPhone()) });
 
   // Keyboard shortcuts (SPEC §6.6).
   app.contentScripts.register({

@@ -5,7 +5,7 @@
 import { podcastEngine } from "./podcast/controller.js";
 import type { PluginRpcClient } from "@get-bb/plugin-sdk/app";
 import type { RpcContract } from "@/shared/contract.js";
-import { registerStartCall } from "@/app/console/index.js";
+import { registerStartCall } from "@/app/console/actions.js";
 import { dialPhone } from "@/app/phone-dial.js";
 import { pointerGhost } from "@/app/pointer-ghost/model.js";
 import { readAudioChoice } from "./audio-devices.js";

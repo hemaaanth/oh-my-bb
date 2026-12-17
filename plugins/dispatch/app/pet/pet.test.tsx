@@ -14,7 +14,8 @@ import { DEFAULT_PET_LOOK } from "./look.js";
 const engine = vi.hoisted(() => ({ toggleCall: vi.fn(async () => undefined), callMyPhone: vi.fn(async () => null) }));
 vi.mock("@/voice/engine.js", () => engine);
 
-import { Pet, PetIcon, FooterControls, usePetFace } from "./pet.js";
+import { Pet, PetIcon, usePetFace } from "./pet.js";
+import { FooterControls } from "./footer-controls.js";
 
 type Avatar = HTMLElement & {
   _sleeping?: boolean;
@@ -116,6 +117,26 @@ describe("footer pet", () => {
       fireEvent.click(buttons[1]!);
       expect(engine.callMyPhone).toHaveBeenCalledTimes(1);
       expect(dismiss.mock.invocationCallOrder[1]).toBeLessThan(engine.callMyPhone.mock.invocationCallOrder[0]!);
+    } finally {
+      controls.unmount();
+    }
+  });
+
+  it("renders command shortcut hints when bound in BB", () => {
+    setupStore.set(setup(true));
+    const controls = renderSlot(
+      { component: FooterControls },
+      { dismiss: vi.fn() },
+      {
+        experimental_commandShortcuts: {
+          "toggle-call": { ariaKeyshortcuts: "Control+Shift+H", label: "⌃⇧H" },
+          "call-phone": { ariaKeyshortcuts: "Control+Shift+P", label: "⌃⇧P" },
+        },
+      },
+    );
+    try {
+      const hints = [...controls.container.querySelectorAll("kbd")].map((node) => node.textContent);
+      expect(hints).toEqual(["⌃⇧H", "⌃⇧P"]);
     } finally {
       controls.unmount();
     }

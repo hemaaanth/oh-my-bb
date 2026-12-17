@@ -3,6 +3,7 @@ import { useRpc } from "@get-bb/plugin-sdk/app";
 import { useState } from "react";
 import type { RpcContract } from "../../shared/contract.js";
 import { Button } from "../components/ui/button";
+import { ActivityMotion } from "../components/ui/activity-motion";
 import { Icon } from "../components/ui/icon";
 import { dialPhone } from "../phone-dial.js";
 import { ICON } from "../ids.js";
@@ -47,7 +48,7 @@ export function ConsoleHeader({ call, onViewTranscript }: { call: CallState; onV
           <div className="min-w-0 flex-1">
             <h1 className="truncate text-sm font-semibold text-foreground">{name}</h1>
             <div className="mt-0.5 flex min-w-0 items-center gap-2 whitespace-nowrap text-xs text-muted-foreground">
-              {connecting || dialing ? <Icon name="Loading" className="size-3 animate-spin motion-reduce:animate-none" aria-hidden="true" /> : call.live ? <span className="size-1.5 rounded-full bg-current" aria-hidden="true" /> : null}
+              {connecting || dialing ? <ActivityMotion motion="spin" icon="Loading" className="size-3" aria-hidden="true" /> : call.live ? <span className="size-1.5 rounded-full bg-current" aria-hidden="true" /> : null}
               <span className="truncate">{callStatusText(call)}</span>
               {call.live && call.startedAt !== null ? <span className="tabular-nums text-foreground" aria-label="Elapsed call time">{formatElapsed((call.now - call.startedAt) / 1000)}</span> : null}
             </div>

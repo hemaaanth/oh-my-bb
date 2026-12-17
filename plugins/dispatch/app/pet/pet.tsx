@@ -7,15 +7,11 @@
 import { useEffect, useRef, useState, type HTMLAttributes, type RefObject } from "react";
 import "agent-robot-avatar";
 import type { AgentRobotAvatar } from "agent-robot-avatar";
-import type { ExperimentalSidebarFooterDisclosureProps } from "@get-bb/plugin-sdk/app";
-import { Button } from "@/app/components/ui/button.js";
-import { Icon } from "@/app/components/ui/icon.js";
 import { cn } from "@/app/lib/utils.js";
 import { callStatusText, useConsoleCallState } from "@/app/console/presence.js";
 import { formatElapsed } from "@/app/console/format.js";
 import { useCall } from "@/voice/call-store.js";
-import { callMyPhone, toggleCall } from "@/voice/engine.js";
-import { useAgentName, usePrefs, useSetup } from "@/voice/preferences.js";
+import { useAgentName, usePrefs } from "@/voice/preferences.js";
 import { PET_MARKER } from "@/app/pointer-ghost/model.js";
 import { PET_THEME_COLOR, type PetLook, type PetStyle } from "./look.js";
 import { FACE_LABEL, nextFace, OUTCOME_MS, petFace, type PetFace, type ShownFace } from "./mood.js";
@@ -310,27 +306,5 @@ export function PetIcon({ className }: { className?: string }) {
     <span {...{ [PET_MARKER]: "" }} role="img" aria-label={label} title={label} className={cn("inline-flex shrink-0 items-center justify-center", className)}>
       <Pet face={shownFace} className="dispatch-pet-footer" />
     </span>
-  );
-}
-
-/** Two explicit actions. Opening or dismissing the disclosure never starts a call. */
-export function FooterControls({ dismiss }: ExperimentalSidebarFooterDisclosureProps) {
-  const { state } = useCall();
-  const call = useConsoleCallState();
-  const setup = useSetup();
-  const waiting = call.phase === "dialing" || call.phase === "ringing";
-  const phoneBlocked = setup !== null && !setup.phone.ready;
-  return (
-    <div role="group" aria-label="Dispatch call controls" className="dispatch-footer-controls grid gap-0.5 p-1">
-      <Button variant="ghost" className="h-9 w-full justify-start gap-2 px-2.5 text-xs" onClick={() => { dismiss(); void toggleCall(); }}>
-        <Icon name={state === "idle" ? "Mic" : "Square"} className="size-4 text-muted-foreground" aria-hidden="true" />
-        {state === "idle" ? "Talk in app" : "End call"}
-      </Button>
-      <Button variant="ghost" className="h-9 w-full justify-start gap-2 px-2.5 text-xs" disabled={phoneBlocked || waiting} onClick={() => { dismiss(); void callMyPhone(); }}>
-        <Icon name="Smartphone" className="size-4 text-muted-foreground" aria-hidden="true" />
-        {waiting ? "Calling…" : "Call my phone"}
-      </Button>
-      {phoneBlocked ? <p className="px-2.5 pb-1 text-xs text-muted-foreground">Phone calling needs setup.</p> : null}
-    </div>
   );
 }

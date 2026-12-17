@@ -99,12 +99,12 @@ describe("app registration", () => {
     };
     // jsdom reports a non-Apple platform, so Mod is Ctrl.
     expect(press({ key: "H", code: "KeyH", ctrlKey: true, shiftKey: true }).defaultPrevented).toBe(true);
-    expect(engine.toggleCall).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(engine.toggleCall).toHaveBeenCalledTimes(1));
     // Mute does nothing without a call, and lets the key through.
     expect(press({ key: "U", code: "KeyU", ctrlKey: true, shiftKey: true }).defaultPrevented).toBe(false);
     updateCall({ state: "live", owner: "self", startedAt: Date.now() });
     press({ key: "U", code: "KeyU", ctrlKey: true, shiftKey: true });
-    expect(engine.toggleMute).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(engine.toggleMute).toHaveBeenCalledTimes(1));
     // A handler that already took the key (the shortcut recorder) wins.
     const taken = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, key: "H", code: "KeyH", ctrlKey: true, shiftKey: true });
     taken.preventDefault();
@@ -113,9 +113,10 @@ describe("app registration", () => {
     // A changed shortcut applies at once.
     prefsStore.set({ ...defaultPreferences(), hotkeys: { toggle: "Mod+Shift+J", mute: "Mod+Shift+U" } });
     press({ key: "J", code: "KeyJ", ctrlKey: true, shiftKey: true });
-    expect(engine.toggleCall).toHaveBeenCalledTimes(2);
+    await vi.waitFor(() => expect(engine.toggleCall).toHaveBeenCalledTimes(2));
     await scripts.lifecycle.dispose();
     press({ key: "J", code: "KeyJ", ctrlKey: true, shiftKey: true });
+    await Promise.resolve();
     expect(engine.toggleCall).toHaveBeenCalledTimes(2);
   });
 
