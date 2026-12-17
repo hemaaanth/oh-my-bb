@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { experimental_InfoSection as InfoSection, useRealtime, useRealtimeConnectionState, useRpc } from "@get-bb/plugin-sdk/app";
+import {
+  experimental_InfoSection as InfoSection,
+  useRealtime,
+  useRealtimeConnectionState,
+  useRpc,
+  type ExperimentalThreadContextCardProps,
+} from "@get-bb/plugin-sdk/app";
 
 import type { rpcContract, ThreadBrief } from "./server";
 import { Button } from "@/components/ui/button";
@@ -42,7 +48,12 @@ export function ThreadBriefSection({ threadId }: { threadId: string }) {
   return <SavedBrief key={threadId} threadId={threadId} />;
 }
 
-function SavedBrief({ threadId }: { threadId: string }) {
+/** Compact summary section for the unified thread context card; hides empty threads. */
+export function ThreadBriefContextCardSection({ threadId }: ExperimentalThreadContextCardProps) {
+  return <SavedBrief key={threadId} threadId={threadId} hideWhenEmpty />;
+}
+
+function SavedBrief({ threadId, hideWhenEmpty = false }: { threadId: string; hideWhenEmpty?: boolean }) {
   const rpc = useRpc<typeof rpcContract>();
   const [data, setData] = useState<ThreadBrief | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -101,6 +112,7 @@ function SavedBrief({ threadId }: { threadId: string }) {
   // New activity and turn starts/ends change freshness and the live status; these reads are stored rows only.
   useRealtime(JOURNAL_CHANGED, load);
   useRealtime(CHANGE_CHANNEL, load);
+  if (hideWhenEmpty && (!data || !data.visible || !data.brief)) return null;
   const age = data?.generatedAt ? ago(data.generatedAt, now) : null;
   return <SummaryFrame age={data?.brief ? age : null} title={data?.generatedAt ? `Generated ${new Date(data.generatedAt).toLocaleString()}${data.stale ? "; newer activity is not covered" : ""}` : undefined}><InfoSection label="Summary" trailing={
     <button className="inline-flex size-5 shrink-0 items-center justify-center rounded-md p-0 text-muted-foreground transition-colors hover:bg-state-hover/50 hover:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50" type="button" aria-label={data?.brief ? "Update summary" : "Generate summary"} disabled={generating || loading} onClick={generate}>

@@ -605,6 +605,20 @@ export default async function plugin(bb: BbPluginApi) {
   const linkedParentSql = (alias: string) =>
     `CASE WHEN ${alias}.origin_plugin_id='side-chat' AND ${alias}.source_thread_id IS NOT NULL THEN ${alias}.source_thread_id ELSE ${alias}.parent_thread_id END`;
 
+  function isThreadNotFound(cause: unknown): boolean {
+    const status = (cause as { status?: unknown } | null)?.status;
+    if (status === 404) return true;
+    const text = cause instanceof Error ? cause.message : String(cause);
+    return /\b404\b|thread not found|\bnot found\b/iu.test(text);
+  }
+  function pruneMissingThread(threadId: string) {
+    db.prepare("UPDATE journal_threads SET archived_at = COALESCE(archived_at, ?) WHERE thread_id = ?").run(Date.now(), threadId);
+    db.prepare("DELETE FROM journal_pending_enrichment WHERE thread_id = ?").run(threadId);
+    db.prepare("DELETE FROM journal_thread_briefs WHERE thread_id = ?").run(threadId);
+    db.prepare("DELETE FROM journal_brief_pending WHERE thread_id = ?").run(threadId);
+    db.prepare("DELETE FROM journal_work_days_v2 WHERE thread_id = ?").run(threadId);
+  }
+
   let projects = new Map<string, string>();
   async function refreshProjects() {
     const rows = await bb.sdk.projects.list({ includePersonal: true });
@@ -829,6 +843,7 @@ export default async function plugin(bb: BbPluginApi) {
           }
           thread.recentConversation = recent.join("\n");
         } catch (cause) {
+          if (isThreadNotFound(cause)) { pruneMissingThread(thread.id); return; }
           bb.log.warn(`Journal catch-up could not read recent conversation for ${thread.id}: ${cause instanceof Error ? cause.message : String(cause)}`);
         }
       }));
@@ -1306,7 +1321,10 @@ export default async function plugin(bb: BbPluginApi) {
         const thread = await bb.sdk.threads.get({ threadId: row.threadId }) as ThreadLike;
         const result = await captureThreadActivity(thread, true, input.force);
         totals.days += result.days; totals.enriched += result.enriched; totals.skipped += result.skipped; totals.failed += result.failed;
-      } catch (cause) { totals.failed += 1; bb.log.warn(`Journal activity sync failed for ${row.threadId}: ${cause instanceof Error ? cause.message : String(cause)}`); }
+      } catch (cause) {
+        if (isThreadNotFound(cause)) { pruneMissingThread(row.threadId); continue; }
+        totals.failed += 1; bb.log.warn(`Journal activity sync failed for ${row.threadId}: ${cause instanceof Error ? cause.message : String(cause)}`);
+      }
     }
     if (totals.days > 0) bb.realtime.publish(JOURNAL_CHANGED, { activityDays: totals.days });
     return totals;
@@ -1545,7 +1563,11 @@ export default async function plugin(bb: BbPluginApi) {
       threads = [await bb.sdk.threads.get({ threadId: input.threadId }) as ThreadLike];
     } else {
       const candidates = db.prepare(`SELECT thread_id AS threadId FROM journal_threads WHERE ${linkedParentSql("journal_threads")} IS NULL AND visibility='visible' ${input.force ? "" : "AND enriched_at IS NULL"} ORDER BY updated_at DESC LIMIT ?`).all(input.limit) as Array<{ threadId: string }>;
-      threads = await Promise.all(candidates.map((row) => bb.sdk.threads.get({ threadId: row.threadId }) as Promise<ThreadLike>));
+      const fetched = await Promise.all(candidates.map(async (row) => {
+        try { return await bb.sdk.threads.get({ threadId: row.threadId }) as ThreadLike; }
+        catch (cause) { if (isThreadNotFound(cause)) { pruneMissingThread(row.threadId); return null; } throw cause; }
+      }));
+      threads = fetched.filter((entry): entry is ThreadLike => entry !== null);
     }
     const totals: Record<EnrichmentResult, number> = { enriched: 0, unchanged: 0, skipped: 0, failed: 0 };
     for (let index = 0; index < threads.length; index += 3) {
@@ -1595,6 +1617,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (activity.days > 0) bb.realtime.publish(JOURNAL_CHANGED, { threadId: thread.id, activityDays: activity.days });
       settlePending(row, canRetry && activity.failed > 0);
     } catch (cause) {
+      if (isThreadNotFound(cause)) { pruneMissingThread(row.threadId); return; }
       bb.log.warn(`Journal enrichment of ${row.threadId} failed: ${cause instanceof Error ? cause.message : String(cause)}`);
       settlePending(row, canRetry);
     }
@@ -1670,6 +1693,7 @@ export default async function plugin(bb: BbPluginApi) {
         if (result === "budget") break;
         if (result === "enriched") bb.realtime.publish(JOURNAL_CHANGED, { threadId: row.threadId, dayStart: row.dayStart });
       } catch (cause) {
+        if (isThreadNotFound(cause)) { pruneMissingThread(row.threadId); continue; }
         db.prepare("UPDATE journal_work_days_v2 SET finalize_attempt_at=?, ai_error=? WHERE thread_id=? AND day_timezone=? AND day_start=?").run(
           Date.now(), oneLine(cause instanceof Error ? cause.message : String(cause), 500),
           row.threadId, intelligenceSettings.workTimeZone, row.dayStart);
@@ -2560,7 +2584,10 @@ export default async function plugin(bb: BbPluginApi) {
       for (let index = 0; index < missing.length; index += 10) {
         await Promise.all(missing.slice(index, index + 10).map(async ({ threadId }) => {
           try { await upsertThread(await bb.sdk.threads.get({ threadId }) as ThreadLike); }
-          catch (cause) { bb.log.warn(`Journal could not link side chat ${threadId}: ${cause instanceof Error ? cause.message : String(cause)}`); }
+          catch (cause) {
+            if (isThreadNotFound(cause)) pruneMissingThread(threadId);
+            else bb.log.warn(`Journal could not link side chat ${threadId}: ${cause instanceof Error ? cause.message : String(cause)}`);
+          }
         }));
       }
     }

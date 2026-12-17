@@ -41,7 +41,7 @@ const errorText = (cause: unknown) => cause instanceof Error ? cause.message : S
 const clip = (value: string, max: number) => { const clean = value.replace(/\s+/gu, " ").trim(); return clean.length <= max ? clean : `${clean.slice(0, max - 1)}…`; };
 
 export async function completeWithGateway(plugins: Plugins, model: GatewayModel, request: AiRequest): Promise<AiResult> {
-  const timeoutMs = request.timeoutMs ?? 30_000;
+  const timeoutMs = request.timeoutMs ?? 55_000;
   const controller = new AbortController();
   // The gateway enforces timeoutMs; the extra 5 s only covers a gateway that never answers.
   const timer = setTimeout(() => controller.abort(), timeoutMs + 5_000);

@@ -143,6 +143,31 @@ describe("thread Summary section", () => {
     expect(rendered.inspection.rpcCalls.length).toBe(before + 1);
     rendered.lifecycle.unmount();
   });
+
+  it("registers threadContextCardSection and hides empty or untracked threads", async () => {
+    const cardSection = app.threadContextCardSections.find(({ id }) => id === "summary")!;
+    expect(cardSection.group).toBe("1_related");
+
+    const untracked = renderSlot(cardSection, props, {
+      rpc: { journal_thread_brief: () => saved({ visible: false, brief: null }) },
+    });
+    await act(async () => {});
+    expect(untracked.container.textContent).toBe("");
+    untracked.lifecycle.unmount();
+
+    const empty = renderSlot(cardSection, props, {
+      rpc: { journal_thread_brief: () => saved({ visible: true, brief: null }) },
+    });
+    await act(async () => {});
+    expect(empty.container.textContent).toBe("");
+    empty.lifecycle.unmount();
+
+    const populated = renderSlot(cardSection, props, {
+      rpc: { journal_thread_brief: () => saved() },
+    });
+    expect(await screen.findByTitle("Ship subscription briefings")).toBeTruthy();
+    populated.lifecycle.unmount();
+  });
 });
 
 

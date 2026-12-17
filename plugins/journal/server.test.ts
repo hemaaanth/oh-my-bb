@@ -716,4 +716,19 @@ describe("background enrichment", () => {
     expect(openRouter.filter((call) => call.kind === "journal_standup")).toHaveLength(1);
     await harness.lifecycle.dispose();
   });
+
+  it("prunes missing 404 threads from catch-up and pending tables without warning spam", async () => {
+    const { harness, bb, db } = await loadJournal([]);
+    db.prepare(`INSERT INTO journal_threads (thread_id, project_id, project_name, title, summary, category, provider_id, created_at, updated_at)
+      VALUES ('thr_gone', 'proj', 'Project', 'Deleted', 'Missing thread', 'feature', 'codex', ?, ?)`).run(start, start);
+    db.prepare("INSERT INTO journal_pending_enrichment (thread_id, pending_turns, last_idle_at, archived) VALUES ('thr_gone', 1, ?, 0)").run(start);
+    harness.sdk.stub("threads.get", async () => { throw Object.assign(new Error("Thread not found"), { status: 404 }); });
+    const result = await harness.behavior.callRpc("journal_activity_sync", { threadId: null, limit: 10, force: true }) as { failed: number };
+    expect(result.failed).toBe(0);
+    const row = db.prepare("SELECT archived_at AS archivedAt FROM journal_threads WHERE thread_id='thr_gone'").get() as { archivedAt: number | null };
+    expect(row.archivedAt).not.toBeNull();
+    expect(db.prepare("SELECT COUNT(*) AS count FROM journal_pending_enrichment WHERE thread_id='thr_gone'").get()).toEqual({ count: 0 });
+    expect(bb).toBeDefined();
+    await harness.lifecycle.dispose();
+  });
 });
