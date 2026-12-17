@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   definePluginApp,
   experimental_copyToClipboard,
+  experimental_showErrorToast,
   useRealtime,
   useRpc,
   type BbNavigate,
@@ -150,7 +151,7 @@ function useScripts({ threadIds, experimental_threads }: PluginThreadActionDataI
         }
       }
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : String(error));
+      experimental_showErrorToast({ error, fallbackMessage: "Could not run script." });
     } finally {
       pending.current.delete(threadId);
       if (mounted.current) setBusy(new Set(pending.current));
