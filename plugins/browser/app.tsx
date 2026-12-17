@@ -46,6 +46,6 @@ export default definePluginApp((app) => {
   });
   app.slots.pendingInteraction({ id: BROWSER_HANDOFF_RENDERER, component: LazyBrowserHandoff });
   app.slots.settingsSection({ id: "preferences", component: LazyBrowserPreferencesSettings });
-  app.slots.settingsSection({ id: "integrations", component: LazyBrowserIntegrationSettings });
   app.slots.settingsSection({ id: "more", component: LazyBrowserMoreSettings });
+  app.slots.settingsSection({ id: "integrations", component: LazyBrowserIntegrationSettings });
 });
