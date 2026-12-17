@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { useRpc, type PluginSidebarThread } from "@get-bb/plugin-sdk/app";
 import type { rpcContract } from "../server";
+import { ActivityMotion } from "./ui/activity-motion";
 import { Button } from "./ui/button";
 import {
   Dialog,
@@ -134,7 +135,7 @@ export function AttachTaskDialog({
                     ) : unavailable ? (
                       <span className="text-xs text-muted-foreground">Has chat</span>
                     ) : attachingId === itemId ? (
-                      <Icon className="size-4 animate-spin" name="Loading" aria-label="Attaching" />
+                      <ActivityMotion motion="spin" icon="Loading" className="size-4" aria-label="Attaching" />
                     ) : null}
                   </Button>
                 );
