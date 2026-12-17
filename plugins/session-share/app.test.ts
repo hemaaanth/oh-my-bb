@@ -185,4 +185,41 @@ describe("Session Share modal", () => {
     await advance();
     expect(slot.getByText("Another session")).toBeTruthy();
   });
+
+  it("renders sidebar row badge and context card row that opens Session Share", async () => {
+    const app = await loadPluginApp(() => import("./app"));
+    const meta = app.threadRowMetadata.find(({ id }) => id === "share")!;
+    const cardRow = app.threadContextCardRows.find(({ id }) => id === "share")!;
+    expect(cardRow.group).toBe("5_lifecycle");
+
+    const emptyBadge = renderSlot({ component: meta.component }, { thread: { id: "thread-none" } as never, data: {} });
+    expect(emptyBadge.container.textContent).toBe("");
+
+    const activeBadge = renderSlot(
+      { component: meta.component },
+      { thread: { id: "thread-1" } as never, data: { "thread-1": makeShare({ ready: true }) } },
+    );
+    expect(activeBadge.container.textContent).toContain("Shared");
+
+    const emptyCard = renderSlot(cardRow, { threadId: "thread-none", projectId: "proj-1", environment: null }, { rpc: { share: () => ({ share: null }) } });
+    await advance();
+    expect(emptyCard.container.textContent).toBe("");
+
+    const events: string[] = [];
+    const onOpen = (event: Event) => events.push((event as CustomEvent<{ threadId: string }>).detail.threadId);
+    window.addEventListener("session-share:open", onOpen);
+    try {
+      const activeCard = renderSlot(
+        cardRow,
+        { threadId: "thread-1", projectId: "proj-1", environment: null },
+        { rpc: { share: () => ({ share: makeShare({ ready: true, mode: "review" }) }) } },
+      );
+      await advance();
+      expect(activeCard.container.textContent).toContain("Pinpoint review");
+      fireEvent.click(activeCard.getByRole("button", { name: /Session share/ }));
+      expect(events).toEqual(["thread-1"]);
+    } finally {
+      window.removeEventListener("session-share:open", onOpen);
+    }
+  });
 });

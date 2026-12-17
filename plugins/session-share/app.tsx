@@ -1,16 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 import * as SelectPrimitive from "@radix-ui/react-select";
 import * as DialogPrimitive from "@radix-ui/react-dialog";
-import * as AlertDialogPrimitive from "@radix-ui/react-alert-dialog";
 import {
   definePluginApp,
+  experimental_THREAD_INFO_ROW_GROUPS,
   experimental_copyToClipboard,
+  experimental_lazy,
   experimental_usePluginId,
-  UrlLink,
   useBbContext,
   useBbNavigate,
-  useRealtime,
-  useRealtimeConnectionState,
   useRpc,
 } from "@get-bb/plugin-sdk/app";
 import { Button } from "@/components/ui/button";
@@ -22,60 +20,32 @@ import type {
   ShareStatus,
   TunnelMode,
 } from "./contract";
+import {
+  OPEN_SHARE,
+  PANEL_REFRESH_MS,
+  PREPARING_REFRESH_MS,
+  SETTINGS_REFRESH_MS,
+  RevokeConfirmation,
+  expiryLabel,
+  useShareSignals,
+  type OpenShareRequest,
+} from "./share-shared";
+import { ShareRowMetadataBadge, useShareRowMetadata } from "./thread-context";
 
-// Share state changes arrive as `session-share` realtime signals (see
-// server.ts), so surfaces refresh on those instead of polling. The timers
-// below only run while their surface is mounted: a slow refresh keeps expiry
-// labels and host settings current, and a faster fallback covers a share that
-// is still preparing in case its ready signal raced the start response.
-const SHARE_SIGNAL_CHANNEL = "session-share";
-const OPEN_SHARE = "session-share:open";
-export const PANEL_REFRESH_MS = 30_000;
-export const SETTINGS_REFRESH_MS = 60_000;
-export const PREPARING_REFRESH_MS = 15_000;
+export { PANEL_REFRESH_MS, PREPARING_REFRESH_MS, SETTINGS_REFRESH_MS };
 
-interface OpenShareRequest {
-  threadId: string;
-  returnFocusTo: HTMLElement | null;
-}
-
-/**
- * Calls `onChange` when the server signals a share change (optionally only for
- * one thread) and after the realtime connection recovers, since signals sent
- * while disconnected are lost.
- */
-function useShareSignals(onChange: () => void, threadId?: string) {
-  const latest = useRef(onChange);
-  latest.current = onChange;
-  useRealtime(SHARE_SIGNAL_CHANNEL, (payload) => {
-    if (
-      threadId !== undefined &&
-      (!payload ||
-        typeof payload !== "object" ||
-        !("threadId" in payload) ||
-        payload.threadId !== threadId)
-    ) {
-      return;
-    }
-    latest.current();
-  });
-  const connection = useRealtimeConnectionState();
-  const previousConnection = useRef(connection);
-  useEffect(() => {
-    const previous = previousConnection.current;
-    previousConnection.current = connection;
-    if (connection === "connected" && previous === "reconnecting") {
-      latest.current();
-    }
-  }, [connection]);
-}
+const LazyMoreSettings = experimental_lazy(() =>
+  import("./settings-section").then((module) => ({ default: module.MoreSettings })),
+);
+const LazyShareThreadContextCardRow = experimental_lazy(
+  () => import("./thread-context-row"),
+);
 
 interface ConfigurationState {
   customHostname: string;
   cloudflaredAvailable: boolean;
   customConfigured: boolean;
 }
-
 
 function ChoiceButton({
   active,
@@ -156,20 +126,6 @@ const DURATION_OPTIONS = [
   ["0", "Until revoked"],
 ] as const;
 
-function expiryLabel(expiresAt: number | null): string {
-  if (expiresAt === null) return "Until revoked";
-  const remainingMinutes = Math.max(
-    0,
-    Math.ceil((expiresAt - Date.now()) / 60_000),
-  );
-  if (remainingMinutes >= 24 * 60) {
-    return `${Math.ceil(remainingMinutes / (24 * 60))}d`;
-  }
-  return remainingMinutes >= 60
-    ? `${Math.ceil(remainingMinutes / 60)}h`
-    : `${remainingMinutes}m`;
-}
-
 function DurationSelect({
   value,
   onValueChange,
@@ -212,43 +168,6 @@ function DurationSelect({
       </SelectPrimitive.Content>
     </SelectPrimitive.Root>
   );
-}
-
-function RevokeConfirmation({ title, onConfirm, children }: {
-  title: string;
-  onConfirm(): Promise<void>;
-  children: React.ReactNode;
-}) {
-  const pluginId = experimental_usePluginId();
-  const [open, setOpen] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const confirmation = useRef({ title, onConfirm });
-  const scope = { "data-bb-plugin": pluginId, "data-bb-plugin-root": "", "data-bb-portaled-overlay": "" };
-  return <AlertDialogPrimitive.Root open={open} onOpenChange={(next) => {
-    if (next) confirmation.current = { title, onConfirm };
-    setOpen(next);
-  }}>
-    <AlertDialogPrimitive.Trigger asChild>{children}</AlertDialogPrimitive.Trigger>
-    <AlertDialogPrimitive.Portal>
-      <AlertDialogPrimitive.Overlay {...scope} className="fixed inset-0 z-[70] bg-black/40" />
-      <AlertDialogPrimitive.Content {...scope} className="fixed bottom-0 left-0 z-[71] w-full rounded-t-md border border-border bg-background p-4 text-foreground shadow-lg sm:bottom-auto sm:left-1/2 sm:top-1/2 sm:w-[calc(100%-2rem)] sm:max-w-sm sm:-translate-x-1/2 sm:-translate-y-1/2 sm:rounded-md">
-        <AlertDialogPrimitive.Title className="text-sm font-semibold">Revoke share?</AlertDialogPrimitive.Title>
-        <AlertDialogPrimitive.Description className="mt-2 break-words text-sm text-muted-foreground">
-          Guests will lose access to “{confirmation.current.title}”. This cannot be undone.
-        </AlertDialogPrimitive.Description>
-        {error && <p role="alert" className="mt-2 text-xs text-destructive">{error}</p>}
-        <div className="mt-4 flex justify-end gap-2">
-          <AlertDialogPrimitive.Cancel asChild><Button variant="outline" disabled={busy}>Cancel</Button></AlertDialogPrimitive.Cancel>
-          <Button disabled={busy} className="text-destructive" onClick={() => {
-            setBusy(true);
-            setError("");
-            void confirmation.current.onConfirm().then(() => setOpen(false), (failure) => setError(failure instanceof Error ? failure.message : "Could not revoke this share.")).finally(() => setBusy(false));
-          }}>Revoke</Button>
-        </div>
-      </AlertDialogPrimitive.Content>
-    </AlertDialogPrimitive.Portal>
-  </AlertDialogPrimitive.Root>;
 }
 
 function SessionSharePanel({ threadId }: { threadId: string }) {
@@ -555,142 +474,6 @@ function SessionSharePanel({ threadId }: { threadId: string }) {
   );
 }
 
-function SessionShareSettings() {
-  const rpc = useRpc<typeof rpcContract>();
-  const { openUrl } = useBbNavigate();
-  const [shares, setShares] = useState<ShareStatus[]>([]);
-  const [message, setMessage] = useState("");
-
-  async function refresh() {
-    setShares((await rpc.call("list", null)).shares);
-  }
-
-  useEffect(() => {
-    void refresh().catch(() => undefined);
-    const timer = window.setInterval(
-      () => void refresh().catch(() => undefined),
-      SETTINGS_REFRESH_MS,
-    );
-    return () => window.clearInterval(timer);
-  }, []);
-  useShareSignals(() => void refresh().catch(() => undefined));
-
-  async function revoke(shareId: string) {
-    await rpc.call("revoke", { shareId });
-    setMessage("Share revoked.");
-    await refresh();
-  }
-
-  function copy(value: string, label: string) {
-    void experimental_copyToClipboard({ text: value }).then((copied) =>
-      setMessage(copied ? `${label} copied.` : `Could not copy ${label.toLowerCase()}.`),
-    );
-  }
-
-  return (
-    <div className="space-y-4">
-      <details className="group overflow-hidden rounded-md border border-border bg-surface-recessed/70">
-        <summary className="flex cursor-pointer list-none items-center justify-between gap-2 border-border p-3 text-sm group-open:border-b [&::-webkit-details-marker]:hidden">
-          <span>Shared sessions</span>
-          <span className="flex shrink-0 items-center gap-2">
-            {shares.length > 0 && (
-              <span className="rounded-full bg-muted px-2 py-0.5 text-xs text-muted-foreground">
-                {shares.length}
-              </span>
-            )}
-            <Icon name="ChevronDown" className="size-4 transition-transform group-open:rotate-180" />
-          </span>
-        </summary>
-
-        {shares.length === 0 ? (
-          <p className="p-3 text-sm text-muted-foreground">
-            No active shares.
-          </p>
-        ) : (
-          <div className="divide-y divide-border">
-            {shares.map((share) => {
-              return (
-                <div className="space-y-3 p-3" key={share.id}>
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2">
-                        <span
-                          className={cn(
-                            "size-2 rounded-full",
-                            share.ready ? "bg-success" : "bg-muted-foreground/50",
-                          )}
-                        />
-                        <span className="truncate text-sm font-medium">
-                          {share.title}
-                        </span>
-                      </div>
-                      <p className="mt-1 text-xs text-muted-foreground">
-                        {share.mode === "review" ? "Pinpoint review" : "View only"}
-                        {" · "}
-                        {share.tunnelMode}
-                        {!share.ready && " · restoring"}
-                        {" · "}
-                        {expiryLabel(share.expiresAt)}
-                      </p>
-                    </div>
-                    <RevokeConfirmation title={share.title} onConfirm={() => revoke(share.id)}>
-                      <Button className="text-destructive hover:text-destructive" size="sm" type="button" variant="ghost">
-                        Revoke
-                      </Button>
-                    </RevokeConfirmation>
-                  </div>
-
-                  <div className="flex items-center gap-2 rounded-md bg-muted/40 p-2 pl-3">
-                    <code className="min-w-0 flex-1 truncate text-xs">
-                      {share.publicUrl}
-                    </code>
-                    <Button
-                      aria-label="Copy public link"
-                      className="size-7"
-                      onClick={() => copy(share.publicUrl, "Link")}
-                      size="icon"
-                      type="button"
-                      variant="ghost"
-                    >
-                      <Icon name="Copy" />
-                    </Button>
-                    <Button
-                      aria-label="Open public link"
-                      className="size-7"
-                      disabled={!share.ready}
-                      onClick={() => openUrl(share.publicUrl)}
-                      size="icon"
-                      type="button"
-                      variant="ghost"
-                    >
-                      <Icon name="ExternalLink" />
-                    </Button>
-                  </div>
-
-                  <div className="flex items-center justify-between gap-3 text-xs">
-                    <span className="text-muted-foreground">Access code</span>
-                    <button
-                      className="font-mono text-foreground hover:underline"
-                      onClick={() => copy(share.accessCode, "Access code")}
-                      type="button"
-                    >
-                      {share.accessCode}
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </details>
-      <p aria-live="polite" className={cn("text-xs text-muted-foreground", !message && "sr-only")}>
-        {message}
-      </p>
-    </div>
-  );
-}
-
-
 function SessionShareOverlay() {
   const pluginId = experimental_usePluginId();
   const context = useBbContext();
@@ -763,34 +546,21 @@ function SessionShareOverlay() {
   );
 }
 
-function SetupGuide() {
-  return <details className="group rounded-md border border-border bg-surface-recessed/70 p-3">
-    <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-sm [&::-webkit-details-marker]:hidden">
-      Setup guide<Icon name="ChevronDown" className="size-4 shrink-0 transition-transform group-open:rotate-180" />
-    </summary>
-    <div className="mt-3 space-y-3 border-t border-border pt-3 text-sm text-muted-foreground">
-      <p>Install cloudflared on the BB server machine. Session Share never downloads or installs it. Set its path in Configuration if it is not on PATH.</p>
-      <p>A configured custom hostname is used automatically. Otherwise, Session Share creates a temporary Cloudflare hostname. For a named tunnel, configure its token and route only the isolated viewer port, not BB.</p>
-      <p>Open Session Share beside Scripts in a thread&apos;s ⋯ menu. Choose what to share and a duration, then Start sharing. Send the link and access code privately. Stored shares restore after restart; temporary hostnames may change.</p>
-      <p>The dialog checks for an active Pinpoint preview and selects Review when one is available. Review requires a compatible Pinpoint installation and a site open in that thread. Session Share never installs or enables Pinpoint. <UrlLink href="/settings/plugins/pinpoint" className="underline">Pinpoint settings</UrlLink></p>
-      <p>Access codes remain in the local plugin database so owners can copy them again. Guest cookies expire after four hours or at the share expiry, whichever comes first. Until revoked links have no automatic share expiry.</p>
-    </div>
-  </details>;
-}
-
-function MoreSettings() {
-  return (
-    <section className="space-y-4">
-      <h2 className="text-sm font-medium">More</h2>
-      <SessionShareSettings />
-      <SetupGuide />
-    </section>
-  );
-}
-
 export default definePluginApp((app) => {
-  app.slots.settingsSection({ id: "more", component: MoreSettings });
+  app.slots.settingsSection({ id: "more", component: LazyMoreSettings });
   app.slots.experimental_appOverlay({ id: "session-share", component: SessionShareOverlay });
+  app.slots.experimental_threadContextCardRow({
+    id: "share",
+    group: experimental_THREAD_INFO_ROW_GROUPS.lifecycle,
+    order: 10,
+    component: LazyShareThreadContextCardRow,
+  });
+  app.slots.experimental_threadRowMetadata({
+    id: "share",
+    order: 30,
+    useData: useShareRowMetadata,
+    component: ShareRowMetadataBadge,
+  });
   app.slots.experimental_threadAction({
     id: "session-share",
     title: "Session Share",
