@@ -1,48 +1,55 @@
-import { useState } from "react";
-import { definePluginApp, type ExperimentalThreadActionTabProps } from "@get-bb/plugin-sdk/app";
-import { registerShareSlots } from "./app/share/SharePopover.js";
-import { UUID, relativeFile } from "./app/directives.js";
-import { PAGES_ICON, PagesSettings } from "./app/Settings.js";
-import { Library, LibraryPanel } from "./app/Library.js";
-import { PANEL_ACTION_ID, directiveComponent } from "./app/PageCard.js";
-import { LIBRARY_PATH, LiveFileView, PageView } from "./app/PageView.js";
-import { SPEC_LANGUAGES, SpecFence, SpecPanelView } from "./app/SpecFence.js";
-import { ASK_RENDERER_ID, AskPicker } from "./app/AskPicker.js";
-import { PinnedBar } from "./app/PinnedBar.js";
-import { AppFence } from "./app/AppFence.js";
-import { ReplyHeader } from "./app/ReplyHeader.js";
-import { APP_LANGUAGES, TSX_APP_LANGUAGES } from "./render/spec-baked.js";
+import { definePluginApp, experimental_lazy } from "@get-bb/plugin-sdk/app";
+import { APP_LANGUAGES, SPEC_LANGUAGES, TSX_APP_LANGUAGES } from "./render/spec-baked.js";
+
+const PAGES_ICON = "pages/pages";
+const PANEL_ACTION_ID = "page";
+const LIBRARY_PATH = "pages";
+const ASK_RENDERER_ID = "page-ask";
+/** Must match CONFIRM_RENDERER_ID in app/share/SharePopover.tsx and server/share/index.ts. */
+const CONFIRM_RENDERER_ID = "page-share-confirm";
+
+const LazyPageDirective = experimental_lazy(() =>
+  import("./app/PageCard.js").then((mod) => ({ default: mod.directiveComponent("page") })),
+);
+const LazyArtifactDirective = experimental_lazy(() =>
+  import("./app/PageCard.js").then((mod) => ({ default: mod.directiveComponent("artifact") })),
+);
+const LazyInlineVisDirective = experimental_lazy(() =>
+  import("./app/PageCard.js").then((mod) => ({ default: mod.directiveComponent("inline-vis") })),
+);
+const LazyThreadPanel = experimental_lazy(() =>
+  import("./app/ThreadPanel.js").then((mod) => ({ default: mod.ThreadPanel })),
+);
+const LazyLibraryPanel = experimental_lazy(() =>
+  import("./app/Library.js").then((mod) => ({ default: mod.LibraryPanel })),
+);
+const LazyShareConfirm = experimental_lazy(() =>
+  import("./app/share/SharePopover.js").then((mod) => ({ default: mod.ShareConfirm })),
+);
+const LazySpecFence = experimental_lazy(() =>
+  import("./app/SpecFence.js").then((mod) => ({ default: mod.SpecFence })),
+);
+const LazyAppFence = experimental_lazy(() =>
+  import("./app/AppFence.js").then((mod) => ({ default: mod.AppFence })),
+);
+const LazyAskPicker = experimental_lazy(() =>
+  import("./app/AskPicker.js").then((mod) => ({ default: mod.AskPicker })),
+);
+const LazyPinnedBar = experimental_lazy(() =>
+  import("./app/PinnedBar.js").then((mod) => ({ default: mod.PinnedBar })),
+);
+const LazyReplyHeader = experimental_lazy(() =>
+  import("./app/ReplyHeader.js").then((mod) => ({ default: mod.ReplyHeader })),
+);
+const LazyPagesSettings = experimental_lazy(() =>
+  import("./app/Settings.js").then((mod) => ({ default: mod.PagesSettings })),
+);
 
 function buildShowAsUiPrompt(snippet: string): string {
   const preview = snippet.replace(/\s+/g, " ").trim().slice(0, 180);
   return preview
     ? `Show this response as an interactive Pages openui-lang UI block instead of prose or Markdown tables.\n\n> ${preview}`
     : "Show your previous response as an interactive Pages openui-lang UI block instead of prose or Markdown tables.";
-}
-
-/** Panel params are untrusted: `{ pageId, versionId? }`, `{ threadId, source, file }`, `{ specCode, ... }`, or none for the library. */
-function ThreadPanel({ threadId: panelThreadId, params }: ExperimentalThreadActionTabProps) {
-  const [selected, setSelected] = useState<string | null>(null);
-  const values = params && typeof params === "object" && !Array.isArray(params) ? params : {};
-  const { pageId, versionId, threadId, source, file, specCode, specLanguage, specTitle, fenceKey } = values;
-  if (typeof pageId === "string" && UUID.test(pageId)) {
-    return <PageView pageId={pageId.toLowerCase()} versionId={typeof versionId === "string" && UUID.test(versionId) ? versionId.toLowerCase() : null} threadId={panelThreadId} />;
-  }
-  const liveFile = typeof file === "string" ? relativeFile(file) : null;
-  if (liveFile && typeof threadId === "string" && threadId && (source === "workspace" || source === "thread-storage")) {
-    return <LiveFileView threadId={threadId} file={liveFile} source={source} />;
-  }
-  if (typeof specCode === "string" && specCode.trim()) {
-    return <SpecPanelView
-      key={typeof fenceKey === "string" && fenceKey ? fenceKey : specCode}
-      code={specCode}
-      language={typeof specLanguage === "string" ? specLanguage : "openui-lang"}
-      threadId={typeof threadId === "string" && threadId ? threadId : panelThreadId}
-      fenceKey={typeof fenceKey === "string" ? fenceKey : undefined}
-      title={typeof specTitle === "string" ? specTitle : undefined}
-    />;
-  }
-  return <Library inPanel selectedId={selected} onSelect={setSelected} />;
 }
 
 /**
@@ -53,18 +60,18 @@ function ThreadPanel({ threadId: panelThreadId, params }: ExperimentalThreadActi
 export const REGISTER_LEGACY_ALIASES = true;
 
 export default definePluginApp((app) => {
-  app.slots.messageDirective({ id: "page", component: directiveComponent("page") });
+  app.slots.messageDirective({ id: "page", component: LazyPageDirective });
   if (REGISTER_LEGACY_ALIASES) {
-    app.slots.messageDirective({ id: "artifact", component: directiveComponent("artifact") });
-    app.slots.messageDirective({ id: "inline-vis", component: directiveComponent("inline-vis") });
+    app.slots.messageDirective({ id: "artifact", component: LazyArtifactDirective });
+    app.slots.messageDirective({ id: "inline-vis", component: LazyInlineVisDirective });
   }
-  app.slots.experimental_tab({ context: { kind: "thread" }, availability: "action", id: PANEL_ACTION_ID, title: "Pages", icon: PAGES_ICON, layout: "flush", component: ThreadPanel });
-  app.slots.navPanel({ id: "pages", title: "Pages", icon: PAGES_ICON, path: LIBRARY_PATH, component: LibraryPanel });
-  registerShareSlots(app);
-  app.slots.experimental_codeFenceRenderer({ id: "pages-spec", languages: SPEC_LANGUAGES, component: SpecFence });
-  app.slots.experimental_codeFenceRenderer({ id: "pages-app", languages: [...APP_LANGUAGES, ...TSX_APP_LANGUAGES], component: AppFence });
-  app.slots.pendingInteraction({ id: ASK_RENDERER_ID, component: AskPicker });
-  app.slots.experimental_threadHeaderRow({ id: "pages-pins", component: PinnedBar });
+  app.slots.experimental_tab({ context: { kind: "thread" }, availability: "action", id: PANEL_ACTION_ID, title: "Pages", icon: PAGES_ICON, layout: "flush", component: LazyThreadPanel });
+  app.slots.navPanel({ id: "pages", title: "Pages", icon: PAGES_ICON, path: LIBRARY_PATH, component: LazyLibraryPanel });
+  app.slots.pendingInteraction({ id: CONFIRM_RENDERER_ID, component: LazyShareConfirm });
+  app.slots.experimental_codeFenceRenderer({ id: "pages-spec", languages: SPEC_LANGUAGES, component: LazySpecFence });
+  app.slots.experimental_codeFenceRenderer({ id: "pages-app", languages: [...APP_LANGUAGES, ...TSX_APP_LANGUAGES], component: LazyAppFence });
+  app.slots.pendingInteraction({ id: ASK_RENDERER_ID, component: LazyAskPicker });
+  app.slots.experimental_threadHeaderRow({ id: "pages-pins", component: LazyPinnedBar });
   app.slots.messageAction({
     id: "pages-as-ui",
     title: "Show as Pages UI",
@@ -115,6 +122,6 @@ export default definePluginApp((app) => {
       });
     },
   });
-  app.slots.experimental_messageMetadata({ id: "reply", placement: "above", component: ReplyHeader });
-  app.slots.settingsSection({ id: "more", component: PagesSettings });
+  app.slots.experimental_messageMetadata({ id: "reply", placement: "above", component: LazyReplyHeader });
+  app.slots.settingsSection({ id: "more", component: LazyPagesSettings });
 });
