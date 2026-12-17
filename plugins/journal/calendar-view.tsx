@@ -479,7 +479,7 @@ function CallPill({ segment, color, hourPx, offset, active, onShow, onRelease }:
     onFocus={(event) => onShow(event.currentTarget, false)} onBlur={onRelease}
     className="absolute z-10 flex justify-center rounded-full border-0 p-0 pt-px text-white transition-[filter] hover:brightness-110 focus-visible:outline-2 focus-visible:outline-ring"
     style={{ left: 2, width: CALL_RAIL_WIDTH_PX, top: (segment.top / 60) * hourPx - offset + 1, height, backgroundColor: color, filter: active ? "brightness(1.15)" : undefined }}>
-    {height >= CALL_ICON_MIN_PX ? <Icon name="Call" className="size-[6px] shrink-0" /> : null}
+    {height >= CALL_ICON_MIN_PX ? <Icon name="Mic" className="size-[6px] shrink-0" /> : null}
     {segment.live ? <span className="absolute -bottom-1 left-1/2 -translate-x-1/2"><RunningDot /></span> : null}
   </button>;
 }

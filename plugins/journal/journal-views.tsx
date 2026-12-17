@@ -315,7 +315,7 @@ function JournalPanel() {
       <div className="ml-auto flex items-center gap-2">
         {active.isStale ? <span className="text-xs text-muted-foreground">Loading…</span> : null}
         {view === "calendar" ? <Button size="sm" variant="ghost" className="h-8 gap-1.5 px-2.5" aria-pressed={showCalls} aria-label="Show Dispatch calls" onClick={toggleCalls}>
-          <Icon name="Call" />Calls</Button> : null}
+          <Icon name="Mic" />Calls</Button> : null}
         {view === "calendar" || view === "timesheet" ? <Segmented label="Merge gap" title="Merge agent turns separated by at most this many idle minutes. Blocks round out to quarter hours; child threads and side chats count toward their root thread." value={gap} onChange={setGap}
           onHover={(next) => prefetchView(view, rangeKind, day, next)}
           options={MERGE_GAP_MINUTES.map((minutes) => ({ value: minutes, label: minutes < 60 ? `${minutes}m` : `${minutes / 60}h` }))} /> : null}
