@@ -1032,3 +1032,129 @@ it.each(["recent", "status"])("keeps Focus status order across shared worktrees 
   expect(within(current).getAllByRole("link").map((link) => link.getAttribute("aria-label")?.split(",")[0])).toEqual(["Draft", "Idle", "Busy"]);
   expect(within(current).queryByRole("group", { name: /same worktree/ })).toBeNull();
 });
+
+describe("inline ThreadRowMetadata", () => {
+  function assertInlineSlotOverrides(wrapper: Element | null) {
+    expect(wrapper).not.toBeNull();
+    const cls = wrapper!.getAttribute("class") ?? "";
+    expect(cls).toContain("contents");
+    expect(cls).toContain("[&>[data-thread-row-metadata]]:flex-none");
+    expect(cls).toContain("[&>[data-thread-row-metadata]]:shrink-0");
+    expect(cls).toContain("[&>[data-thread-row-metadata]]:flex-nowrap");
+    expect(cls).toContain("[&>[data-thread-row-metadata]]:h-4");
+  }
+
+  it("places ThreadRowMetadata inline in two-line focus rows and single-line focus/archived/nested rows without extra stacked rows", async () => {
+    const now = Date.now();
+    setView({ group: "focus", subgroup: null });
+    renderSidebar({
+      threads: [
+        thread({ id: "attn", title: "Attention row", isUnread: true, latestAttentionAt: now }),
+        thread({ id: "flight", title: "In flight row", indicator: "runtime", updatedAt: now, latestAttentionAt: now }),
+        thread({ id: "rec", title: "Recent row", updatedAt: now }),
+        thread({ id: "set", title: "Settled row", createdAt: 100, updatedAt: 100 }),
+        thread({ id: "sub", title: "Nested subthread", parentThreadId: "rec" }),
+        thread({ id: "arch", title: "Archived row", isArchived: true, archivedAt: now - 60_000 }),
+      ],
+    });
+
+    // 1. Needs you (two-line focus row)
+    const attention = await screen.findByRole("region", { name: "Needs you" });
+    const attnLink = within(attention).getByRole("link", { name: /Attention row/ });
+    const attnSurface = attnLink.parentElement!;
+    const attnCol = attnLink.nextElementSibling!;
+    expect(attnCol.className).toContain("flex-col");
+    expect(attnCol.children).toHaveLength(2);
+    const attnMeta = attnSurface.querySelector<HTMLElement>('[data-thread-row-metadata="attn"]')!;
+    const attnWrapper = attnMeta.closest("[data-inline-thread-row-metadata]");
+    assertInlineSlotOverrides(attnWrapper);
+    expect(attnWrapper!.parentElement).toBe(attnSurface.querySelector("[data-execution-metadata]")!.parentElement);
+
+    // 2. In flight (two-line focus row)
+    const current = screen.getByRole("region", { name: "In flight" });
+    fireEvent.click(within(current).getByRole("button"));
+    const flightLink = within(current).getByRole("link", { name: /In flight row/ });
+    const flightSurface = flightLink.parentElement!;
+    const flightCol = flightLink.nextElementSibling!;
+    expect(flightCol.className).toContain("flex-col");
+    expect(flightCol.children).toHaveLength(2);
+    const flightMeta = flightSurface.querySelector<HTMLElement>('[data-thread-row-metadata="flight"]')!;
+    const flightWrapper = flightMeta.closest("[data-inline-thread-row-metadata]");
+    assertInlineSlotOverrides(flightWrapper);
+    expect(flightWrapper!.parentElement).toBe(flightSurface.querySelector("[data-execution-metadata]")!.parentElement);
+
+    // 3. Recent (single-line focus row) + nested sub-agent row
+    const recent = screen.getByRole("region", { name: "Recent" });
+    fireEvent.click(within(recent).getByRole("button"));
+    const recLink = within(recent).getByRole("link", { name: /^Recent row/ });
+    const recContent = recLink.nextElementSibling!;
+    expect(recContent.className).not.toContain("flex-col");
+    const recMeta = recContent.querySelector<HTMLElement>('[data-thread-row-metadata="rec"]')!;
+    const recWrapper = recMeta.closest("[data-inline-thread-row-metadata]");
+    assertInlineSlotOverrides(recWrapper);
+    expect(recWrapper!.parentElement).toBe(recContent);
+
+    fireEvent.click(within(recent).getByRole("button", { name: "Expand sub-agents for Recent row" }));
+    const attached = await within(recent).findByRole("group", { name: "Attached agents" });
+    const subLink = within(attached).getByRole("link", { name: /Nested subthread/ });
+    const subContent = subLink.nextElementSibling!;
+    expect(subContent.className).not.toContain("flex-col");
+    const subMeta = subContent.querySelector<HTMLElement>('[data-thread-row-metadata="sub"]')!;
+    const subWrapper = subMeta.closest("[data-inline-thread-row-metadata]");
+    assertInlineSlotOverrides(subWrapper);
+    expect(subWrapper!.parentElement).toBe(subContent);
+
+    // 4. Settled (single-line focus row)
+    const settled = screen.getByRole("region", { name: "Settled" });
+    fireEvent.click(within(settled).getByRole("button"));
+    const setLink = within(settled).getByRole("link", { name: /^Settled row/ });
+    const setContent = setLink.nextElementSibling!;
+    expect(setContent.className).not.toContain("flex-col");
+    const setMeta = setContent.querySelector<HTMLElement>('[data-thread-row-metadata="set"]')!;
+    assertInlineSlotOverrides(setMeta.closest("[data-inline-thread-row-metadata]"));
+    expect(setMeta.closest("[data-inline-thread-row-metadata]")!.parentElement).toBe(setContent);
+
+    // 5. Archived (single-line row)
+    const archived = screen.getByRole("region", { name: "Archived" });
+    fireEvent.click(within(archived).getByRole("button"));
+    const archLink = within(archived).getByRole("link", { name: /^Archived row/ });
+    const archContent = archLink.nextElementSibling!;
+    expect(archContent.className).not.toContain("flex-col");
+    const archMeta = archContent.querySelector<HTMLElement>('[data-thread-row-metadata="arch"]')!;
+    assertInlineSlotOverrides(archMeta.closest("[data-inline-thread-row-metadata]"));
+    expect(archMeta.closest("[data-inline-thread-row-metadata]")!.parentElement).toBe(archContent);
+  });
+
+  it("places ThreadRowMetadata inline in standard status rows, forwards clicks to open the thread, and hides while renaming", async () => {
+    setView({ group: "status", subgroup: null });
+    let navigated = 0;
+    const mounted = renderSidebar({
+      threads: [thread({ id: "std", title: "Standard row" })],
+      onNavigate: () => {
+        navigated += 1;
+      },
+    });
+    const link = await screen.findByRole("link", { name: "Standard row" });
+    const content = link.nextElementSibling!;
+    expect(content.className).not.toContain("flex-col");
+
+    const meta = content.querySelector<HTMLElement>('[data-thread-row-metadata="std"]')!;
+    const wrapper = meta.closest("[data-inline-thread-row-metadata]")!;
+    assertInlineSlotOverrides(wrapper);
+    expect(wrapper.parentElement).toBe(content);
+
+    fireEvent.click(meta);
+    await waitFor(() => {
+      expect(navigated).toBe(1);
+      expect(mounted.inspection.navigateCalls).toContainEqual({
+        method: "toThread",
+        threadId: "std",
+        options: { split: false },
+      });
+    });
+
+    fireEvent.doubleClick(link);
+    await screen.findByRole("textbox", { name: "Thread name" });
+    expect(content.querySelector("[data-inline-thread-row-metadata]")).toBeNull();
+  });
+});

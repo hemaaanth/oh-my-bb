@@ -242,6 +242,21 @@ export const ThreadRow = memo(function ThreadRow({
       )}
     </span>
   );
+  const inlineRowMetadata = !editing ? (
+    <span
+      data-inline-thread-row-metadata=""
+      onClick={(event) => {
+        if (event.defaultPrevented || event.button !== 0 || event.shiftKey || event.altKey) return;
+        const target = event.target instanceof Element ? event.target : null;
+        if (target?.closest("a, button")) return;
+        event.preventDefault();
+        actions.open(thread.id, event.metaKey || event.ctrlKey);
+      }}
+      className="contents [&>[data-thread-row-metadata]]:h-4 [&>[data-thread-row-metadata]]:max-w-36 [&>[data-thread-row-metadata]]:flex-none [&>[data-thread-row-metadata]]:shrink-0 [&>[data-thread-row-metadata]]:flex-nowrap [&>[data-thread-row-metadata]]:gap-1 [&>[data-thread-row-metadata]]:whitespace-nowrap [&>[data-thread-row-metadata]]:text-[10px] [&>[data-thread-row-metadata]]:leading-none"
+    >
+      <ThreadRowMetadata thread={thread} />
+    </span>
+  ) : null;
 
   return (
     <>
@@ -304,43 +319,37 @@ export const ThreadRow = memo(function ThreadRow({
           >
 
           {nested ? (
-            <span className="pointer-events-none relative flex min-w-0 flex-1 flex-col">
-              <span className="flex min-w-0 items-center gap-1.5">
-                {editing ? (
-                  <input
-                    ref={inputRef}
-                    defaultValue={title}
-                    aria-label="Thread name"
-                    onClick={(event) => event.stopPropagation()}
-                    onBlur={() => void finishRename()}
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter") void finishRename();
-                      if (event.key === "Escape") setEditing(false);
-                    }}
-                    className="pointer-events-auto h-6 min-w-0 flex-1 rounded-md border border-input bg-background px-1.5 text-xs text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                  />
-                ) : (
-                  <span
-                    className={cn(
-                      "min-w-0 flex-1 truncate text-xs text-sidebar-foreground",
-                      thread.isUnread && "font-semibold",
-                    )}
-                    title={title}
-                  >
-                    {title}
-                  </span>
-                )}
-                {projectMetadata}
-                {subagentBadge}
-                {machineMetadata}
-                {thread.indicatorLabel ? (
-                  <span className="sr-only">{thread.indicatorLabel}</span>
-                ) : null}
-              </span>
-              {!editing ? (
-                <span className="flex min-w-0 empty:hidden">
-                  <ThreadRowMetadata thread={thread} />
+            <span className="pointer-events-none relative flex min-w-0 flex-1 items-center gap-1.5">
+              {editing ? (
+                <input
+                  ref={inputRef}
+                  defaultValue={title}
+                  aria-label="Thread name"
+                  onClick={(event) => event.stopPropagation()}
+                  onBlur={() => void finishRename()}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") void finishRename();
+                    if (event.key === "Escape") setEditing(false);
+                  }}
+                  className="pointer-events-auto h-6 min-w-0 flex-1 rounded-md border border-input bg-background px-1.5 text-xs text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                />
+              ) : (
+                <span
+                  className={cn(
+                    "min-w-0 flex-1 truncate text-xs text-sidebar-foreground",
+                    thread.isUnread && "font-semibold",
+                  )}
+                  title={title}
+                >
+                  {title}
                 </span>
+              )}
+              {inlineRowMetadata}
+              {projectMetadata}
+              {subagentBadge}
+              {machineMetadata}
+              {thread.indicatorLabel ? (
+                <span className="sr-only">{thread.indicatorLabel}</span>
               ) : null}
             </span>
           ) : focusHasMetaLine ? (
@@ -417,6 +426,7 @@ export const ThreadRow = memo(function ThreadRow({
                   {settledBadge}
                 </span>
                 <span className="flex shrink-0 items-center gap-1.5 text-muted-foreground">
+                  {inlineRowMetadata}
                   {subagentBadge}
                   {machineMetadata}
                   {thread.indicatorLabel ? (
@@ -424,56 +434,45 @@ export const ThreadRow = memo(function ThreadRow({
                   ) : null}
                 </span>
               </span>
-              {!editing ? (
-                <span className="flex min-w-0 ps-5 empty:hidden">
-                  <ThreadRowMetadata thread={thread} />
-                </span>
-              ) : null}
             </span>
           ) : (
-          <span className="pointer-events-none relative flex min-w-0 flex-1 flex-col">
-            <span className="flex min-w-0 items-center gap-1.5">
-              {leadingGlyph}
-              {editing ? (
-                <input
-                  ref={inputRef}
-                  defaultValue={title}
-                  aria-label="Thread name"
-                  onClick={(event) => event.stopPropagation()}
-                  onBlur={() => void finishRename()}
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter") void finishRename();
-                    if (event.key === "Escape") setEditing(false);
-                  }}
-                  className="pointer-events-auto h-6 min-w-0 flex-1 rounded-md border border-input bg-background px-1.5 text-xs text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                />
-              ) : (
-                <span
-                  className={cn(
-                    "min-w-0 flex-1 truncate text-xs text-sidebar-foreground",
-                    thread.isUnread && "font-semibold",
-                  )}
-                  title={title}
-                >
-                  {title}
-                </span>
-              )}
-              {settledBadge}
-              {focusView ? null : focusMarker}
-              {projectMetadata}
-              {subagentBadge}
-              <span className="flex shrink-0 items-center gap-1 text-muted-foreground">
-                {machineMetadata}
-                {thread.indicatorLabel ? (
-                  <span className="sr-only">{thread.indicatorLabel}</span>
-                ) : null}
+          <span className="pointer-events-none relative flex min-w-0 flex-1 items-center gap-1.5">
+            {leadingGlyph}
+            {editing ? (
+              <input
+                ref={inputRef}
+                defaultValue={title}
+                aria-label="Thread name"
+                onClick={(event) => event.stopPropagation()}
+                onBlur={() => void finishRename()}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") void finishRename();
+                  if (event.key === "Escape") setEditing(false);
+                }}
+                className="pointer-events-auto h-6 min-w-0 flex-1 rounded-md border border-input bg-background px-1.5 text-xs text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              />
+            ) : (
+              <span
+                className={cn(
+                  "min-w-0 flex-1 truncate text-xs text-sidebar-foreground",
+                  thread.isUnread && "font-semibold",
+                )}
+                title={title}
+              >
+                {title}
               </span>
+            )}
+            {settledBadge}
+            {focusView ? null : focusMarker}
+            {inlineRowMetadata}
+            {projectMetadata}
+            {subagentBadge}
+            <span className="flex shrink-0 items-center gap-1 text-muted-foreground">
+              {machineMetadata}
+              {thread.indicatorLabel ? (
+                <span className="sr-only">{thread.indicatorLabel}</span>
+              ) : null}
             </span>
-            {!editing ? (
-              <span className={cn("flex min-w-0 empty:hidden", leadingGlyph && "ps-5")}>
-                <ThreadRowMetadata thread={thread} />
-              </span>
-            ) : null}
           </span>
           )}
 
