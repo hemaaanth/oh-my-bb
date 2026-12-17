@@ -221,9 +221,9 @@ function SandboxInfo({ threadId }: { threadId: string }) {
     <div className="space-y-3 text-sm">
       <DetailRow label="Status" icon={view.state === "unavailable" || view.state === "destroyed" ? "AlertTriangle" : "Laptop"}>{stateLabel}</DetailRow>
       {view.provider ? <DetailRow label="Provider" icon="Cloud">{providerLabel(view.provider)}</DetailRow> : null}
-      <DetailRow label="CPU" icon="Cpu"><span className="tabular-nums">{cpuText}</span></DetailRow>
-      <DetailRow label="RAM" icon="Memory"><span className="tabular-nums">{formatGib(sample?.memoryUsageBytes ?? null)} / {formatGib(memoryTotal)} GiB</span></DetailRow>
-      <DetailRow label="Disk" icon="HardDrive"><span className="tabular-nums">{formatGib(sample?.diskUsageBytes ?? null)} / {formatGib(diskTotal)} GiB</span></DetailRow>
+      <DetailRow label="CPU" icon="sandboxes/cpu"><span className="tabular-nums">{cpuText}</span></DetailRow>
+      <DetailRow label="RAM" icon="sandboxes/memory"><span className="tabular-nums">{formatGib(sample?.memoryUsageBytes ?? null)} / {formatGib(memoryTotal)} GiB</span></DetailRow>
+      <DetailRow label="Disk" icon="sandboxes/hard-drive"><span className="tabular-nums">{formatGib(sample?.diskUsageBytes ?? null)} / {formatGib(diskTotal)} GiB</span></DetailRow>
     </div>
     {view.stale && view.state === "live" ? <p role="status" className="mt-2 text-xs text-muted-foreground">Resource measurements are stale.</p> : null}
     {view.sampleError ? <p data-bb-demo-sensitive role="status" className="mt-2 text-xs text-muted-foreground">Resource measurements unavailable: {view.sampleError}</p> : null}
