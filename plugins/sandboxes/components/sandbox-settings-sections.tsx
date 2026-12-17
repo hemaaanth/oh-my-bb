@@ -14,6 +14,7 @@ import type {
 import type { SandboxImageRecord } from "../src/store.js";
 import { ImagePackageTags } from "./image-package-tags.js";
 import { SettingsDialog } from "./settings-dialog.js";
+import { ActivityMotion } from "./ui/activity-motion";
 import { Button } from "./ui/button";
 import { Icon } from "./ui/icon";
 import { Input } from "./ui/input";
@@ -212,7 +213,7 @@ function ProviderSettingsCard({ provider }: { provider: SandboxProvider }) {
         role="status"
         className="flex items-center gap-2 text-sm text-muted-foreground"
       >
-        {error ? <span role="alert">{error}</span> : <><Icon name="Spinner" className="size-4 animate-spin" />Loading {providerLabel(provider)} settings</>}
+        {error ? <span role="alert">{error}</span> : <><ActivityMotion motion="spin" icon="Spinner" className="size-4" aria-hidden />Loading {providerLabel(provider)} settings</>}
       </div>
     );
   }
@@ -713,7 +714,7 @@ function SandboxUpgradesCard() {
     return (
       <section className="overflow-hidden rounded-lg border border-border bg-card">
         <div className="flex items-center gap-2 px-4 py-3 text-sm text-muted-foreground">
-          <Icon name="Spinner" className="size-4 animate-spin" />
+          <ActivityMotion motion="spin" icon="Spinner" className="size-4" aria-hidden />
           {error ?? "Checking sandbox versions"}
         </div>
       </section>
@@ -753,7 +754,7 @@ function SandboxUpgradesCard() {
         >
           {updating ? (
             <>
-              <Icon name="Spinner" className="size-4 animate-spin" />
+              <ActivityMotion motion="spin" icon="Spinner" className="size-4" aria-hidden />
               Updating…
             </>
           ) : (
