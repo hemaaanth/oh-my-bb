@@ -33,6 +33,7 @@ import {
 } from "@get-bb/plugin-sdk/app";
 import { GatewayAntigravityIcon, GatewayChatGPTIcon, GatewayClaudeIcon, GatewayGrokIcon } from "./provider-icons";
 import { GatewaySetup } from "./gateway-setup.js";
+import { ActivityMotion } from "@/components/ui/activity-motion";
 import { Button } from "@/components/ui/button";
 import {
   Collapsible,
@@ -747,7 +748,7 @@ export function GatewayUsageFooter({ dismiss }: { dismiss: () => void }) {
         <h2 className="text-xs font-semibold">Gateway usage</h2>
         <div className="flex items-center gap-1">
           <Button size="sm" variant="ghost" onClick={() => void refresh()} disabled={refreshing || accounts === null || (accounts.length === 0 && !hasExternalUsage)} aria-label="Refresh Gateway usage">
-            <Icon name="RotateCcw" className={cn("size-4", refreshing && "animate-spin")} />
+            <ActivityMotion motion="spin" active={refreshing} icon="RotateCcw" className="size-4" aria-hidden />
           </Button>
           <Button size="sm" variant="ghost" onClick={dismiss} aria-label="Close Gateway usage">
             <Icon name="X" className="size-4" />
