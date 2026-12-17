@@ -5,6 +5,7 @@ import * as Popover from "@radix-ui/react-popover";
 import { experimental_Icon as Icon, UrlLink, useRpc, type PluginAppBuilder, type PluginPendingInteractionProps } from "@get-bb/plugin-sdk/app";
 import type { Access, PageDetail, PagesRpc, Share } from "../../contract.js";
 import type { ShareConfirmPayload, ShareStatus } from "../../server/share/service.js";
+import { ActivityMotion } from "../activity-motion.js";
 import { pageTag, refreshCached, useCachedQuery, usePageDetail } from "../data.js";
 import { focusRing, messageOf } from "../ui.js";
 
@@ -320,7 +321,7 @@ export function SharePopover({ detail }: { detail: PageDetail }) {
   } else if (!configured) {
     footer = <p role="status" className="text-xs text-muted-foreground">Here.now key not set.{" "}<UrlLink href="/plugins/pages/pages/setup" className={`text-foreground underline underline-offset-2 ${focusRing}`}>Open setup guide</UrlLink></p>;
   } else if (busy || share?.status === "publishing") {
-    footer = <p role="status" className="flex items-center gap-1.5 text-xs text-muted-foreground"><Icon name="Spinner" aria-hidden className="size-3 animate-spin" />{busy ?? "Publishing…"}</p>;
+    footer = <p role="status" className="flex items-center gap-1.5 text-xs text-muted-foreground"><ActivityMotion motion="spin" icon="Spinner" aria-hidden className="size-3" />{busy ?? "Publishing…"}</p>;
   } else if (notice) {
     footer = <p role={notice.tone === "error" ? "alert" : "status"} className={`text-xs ${notice.tone === "error" ? "text-destructive" : "text-muted-foreground"}`}>{notice.text}</p>;
   } else if (share?.status === "error") {

@@ -110,6 +110,7 @@ Query("file", {path: "..."}, {data: null, text: ""}) returns .data for JSON and 
 - code → FileCode(path, from?, to?) reads actual source; Snippet(text, label?) only copies supplied text. Diff(patch, file) needs a unified diff.
 - project state → Query("threads") / Query("environments"), then Threads(data.threads) / Environments(data.environments).
 - live shared KV state → Query("kv_get"|"kv_list", {key, scope?}, defaults, refreshSec>=5?); Mutation("kv_set"|"kv_delete", {key, value?, scope?}).
+- optional fleet/plugin data → Query("hosts"|"tasks"|"journal"|"trace"|"gateway", {}, defaults) (read-only; sibling plugins are optional).
 These are expressions to place in a complete root program, not zero-argument project components. Never use GenUI's Load or its different component signatures.
 Illustrative example:
 \`\`\`openui-lang

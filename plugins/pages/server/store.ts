@@ -174,6 +174,25 @@ export function createPageStore(db: Database.Database) {
     sentForms: (threadId: string, subject: string): SentForm[] => db.prepare<[string, string], { form_key: string; action: string | null; answers_json: string; sent_at: string }>(
       "SELECT form_key, action, answers_json, sent_at FROM page_form_sends WHERE thread_id = ? AND subject = ? ORDER BY sent_at",
     ).all(threadId, subject).map((row) => ({ formKey: row.form_key, action: row.action, answers: JSON.parse(row.answers_json) as FormAnswer[], sentAt: row.sent_at })),
+
+    /** Distinct live page counts keyed by `thread_id` across page versions. */
+    countPagesByThreads: (threadIds: readonly string[]): Record<string, number> => {
+      const counts: Record<string, number> = {};
+      const clean = [...new Set(threadIds.filter((id) => typeof id === "string" && id.trim().length > 0))].slice(0, 500);
+      for (let i = 0; i < clean.length; i += 200) {
+        const batch = clean.slice(i, i + 200);
+        const placeholders = batch.map(() => "?").join(", ");
+        const rows = db.prepare<string[], { thread_id: string; count: number }>(
+          `SELECT v.thread_id AS thread_id, COUNT(DISTINCT p.id) AS count
+           FROM page_versions v
+           JOIN pages p ON p.id = v.page_id
+           WHERE p.deleted_at IS NULL AND v.thread_id IS NOT NULL AND v.thread_id IN (${placeholders})
+           GROUP BY v.thread_id`,
+        ).all(...batch);
+        for (const row of rows) counts[row.thread_id] = row.count;
+      }
+      return counts;
+    },
   };
 }
 

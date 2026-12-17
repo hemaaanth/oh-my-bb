@@ -95,6 +95,111 @@ const githubPullRequestsSchema = z.record(
   ]),
 );
 
+const gatewayStatusSchema = z.object({
+  accepting: z.boolean(),
+  enabledAccountCount: z.number(),
+  inFlight: z.number(),
+  capacityCooldowns: z.array(z.object({
+    provider: z.string(),
+    model: z.string(),
+    failures: z.number().optional(),
+    retryAt: z.number().optional(),
+  }).loose()).optional(),
+  routing: z.object({ claude: z.boolean(), codex: z.boolean() }).loose().nullable().optional(),
+  accounts: z.array(z.object({
+    id: z.string(),
+    provider: z.string(),
+    label: z.string().nullable().optional(),
+    enabled: z.boolean().optional(),
+    priority: z.number().nullable().optional(),
+    status: z.string().nullable().optional(),
+    state: z.string().nullable().optional(),
+  }).loose()),
+}).loose();
+
+const tasksListSchema = z.object({
+  tasks: z.array(z.object({
+    id: z.string(),
+    identifier: z.string(),
+    title: z.string(),
+    status: z.string(),
+    projectId: z.string().nullable(),
+    threadId: z.string().nullable(),
+    owner: z.object({ name: z.string() }).loose().nullable().optional(),
+    mergePending: z.boolean().optional(),
+  }).loose()),
+  total: z.number(),
+  hasMore: z.boolean(),
+}).loose();
+
+const journalListSchema = z.object({
+  entries: z.array(z.object({
+    threadId: z.string(),
+    projectName: z.string(),
+    title: z.string(),
+    summary: z.string(),
+    category: z.string(),
+    outcome: z.string().nullable().optional(),
+    workStatus: z.string().nullable().optional(),
+    activeMs: z.number().nullable().optional(),
+    turnCount: z.number().nullable().optional(),
+    occurredAt: z.number().optional(),
+    lastActivityAt: z.number().optional(),
+  }).loose()),
+  total: z.number(),
+}).loose();
+
+const traceSpanSchema = z.object({
+  id: z.string(),
+  kind: z.string(),
+  name: z.string(),
+  durationMs: z.number().nullable(),
+  status: z.string(),
+  error: z.string().nullable(),
+  start: z.number(),
+  end: z.number().nullable(),
+  children: z.array(z.unknown()).default([]),
+}).loose();
+
+const traceResultSchema = z.object({
+  tree: traceSpanSchema,
+  summary: z.object({
+    elapsedMs: z.number(),
+    activeMs: z.number(),
+    counts: z.record(z.string(), z.number()),
+    timeMs: z.record(z.string(), z.number()),
+    slowest: z.array(z.unknown()).optional(),
+    errors: z.array(z.unknown()).optional(),
+  }).loose(),
+  eventCount: z.number(),
+}).loose();
+
+type SafeTraceSpan = { id: string; kind: string; name: string; durationMs: number | null; status: string; error: string | null; start: number; end: number | null };
+
+function flattenTraceSpans(rawNode: unknown, out: SafeTraceSpan[] = [], max = 50): SafeTraceSpan[] {
+  if (!rawNode || typeof rawNode !== "object" || out.length >= max) return out;
+  const node = rawNode as Record<string, unknown>;
+  if (typeof node.id === "string" && typeof node.kind === "string" && typeof node.name === "string") {
+    out.push({
+      id: node.id,
+      kind: node.kind,
+      name: node.name,
+      durationMs: typeof node.durationMs === "number" ? node.durationMs : null,
+      status: typeof node.status === "string" ? node.status : "unknown",
+      error: typeof node.error === "string" ? node.error : null,
+      start: typeof node.start === "number" ? node.start : 0,
+      end: typeof node.end === "number" ? node.end : null,
+    });
+  }
+  if (Array.isArray(node.children)) {
+    for (const child of node.children) {
+      if (out.length >= max) break;
+      flattenTraceSpans(child, out, max);
+    }
+  }
+  return out;
+}
+
 async function kvTarget(bb: BbPluginApi, threadId: string, rawScope: unknown): Promise<{ scope: KvScope; scopeId: string }> {
   if (rawScope === undefined || rawScope === "thread") return { scope: "thread", scopeId: threadId };
   if (rawScope === "project") {
@@ -175,6 +280,167 @@ const TOOLS: Record<string, (bb: BbPluginApi, threadId: string, args: Record<str
     const deleted = createLiveStore(bb.storage.database()).kvDelete(scope, scopeId, args.key);
     if (deleted.deleted) bb.realtime?.publish(REALTIME_CHANNEL, { kind: "kv", scope, scopeId, key: deleted.key });
     return deleted;
+  },
+  hosts: async (bb) => {
+    const rows = await bb.sdk.hosts.list();
+    return {
+      hosts: rows.map((h) => ({
+        id: h.id,
+        name: h.name,
+        status: h.status,
+        type: h.type,
+        kind: h.kind ?? h.detectedKind ?? null,
+        os: h.os?.name ?? h.os?.family ?? null,
+        phase: h.lifecycle?.phase ?? null,
+        machineProviderId: h.machineProviderId ?? null,
+        ephemeral: h.type === "ephemeral",
+        lastSeenAt: h.lastSeenAt ? iso(h.lastSeenAt) : null,
+      })),
+    };
+  },
+  tasks: async (bb, threadId, args) => {
+    try {
+      const { projectId } = await bb.sdk.threads.get({ threadId });
+      const res = await bb.sdk.plugins.callRpc({
+        pluginId: "task-workspaces",
+        method: "read.list",
+        input: {
+          projectId: args.allProjects === true ? null : projectId,
+          status: typeof args.status === "string" && args.status ? args.status : null,
+          priority: typeof args.priority === "string" && args.priority ? args.priority : null,
+          provider: typeof args.provider === "string" && args.provider ? args.provider : null,
+          owner: typeof args.owner === "string" && args.owner ? args.owner : null,
+          query: typeof args.query === "string" ? args.query : "",
+          limit: limitOf(args.limit, 25, 100),
+          offset: 0,
+        },
+        outputSchema: tasksListSchema,
+      });
+      return {
+        available: true,
+        message: "",
+        total: res.total,
+        hasMore: res.hasMore,
+        tasks: res.tasks.map((t) => ({
+          id: t.id,
+          identifier: t.identifier,
+          title: t.title,
+          status: t.status,
+          owner: t.owner?.name ?? null,
+          projectId: t.projectId,
+          threadId: t.threadId,
+          mergePending: Boolean(t.mergePending),
+        })),
+      };
+    } catch {
+      return { available: false, message: "Tasks plugin is not available.", total: 0, hasMore: false, tasks: [] };
+    }
+  },
+  journal: async (bb, threadId, args) => {
+    try {
+      const { projectId } = await bb.sdk.threads.get({ threadId });
+      const res = await bb.sdk.plugins.callRpc({
+        pluginId: "journal",
+        method: "read.list",
+        input: {
+          from: typeof args.from === "string" && args.from ? args.from : null,
+          to: typeof args.to === "string" && args.to ? args.to : null,
+          lifecycle: Boolean(args.lifecycle),
+          category: typeof args.category === "string" && args.category ? args.category : null,
+          projectId: args.allProjects === true ? null : projectId,
+          includeChildren: false,
+          limit: limitOf(args.limit, 25, 100),
+          offset: 0,
+        },
+        outputSchema: journalListSchema,
+      });
+      return {
+        available: true,
+        message: "",
+        total: res.total,
+        entries: res.entries.map((e) => ({
+          threadId: e.threadId,
+          projectName: e.projectName,
+          title: e.title,
+          summary: e.summary,
+          category: e.category,
+          outcome: e.outcome ?? null,
+          workStatus: e.workStatus ?? null,
+          activeMs: typeof e.activeMs === "number" ? e.activeMs : null,
+          turnCount: typeof e.turnCount === "number" ? e.turnCount : null,
+          occurredAt: typeof e.occurredAt === "number"
+            ? iso(e.occurredAt)
+            : typeof e.lastActivityAt === "number"
+              ? iso(e.lastActivityAt)
+              : null,
+        })),
+      };
+    } catch {
+      return { available: false, message: "Journal plugin is not available.", total: 0, entries: [] };
+    }
+  },
+  trace: async (bb, threadId, args) => {
+    const targetThreadId = typeof args.threadId === "string" && args.threadId.trim() ? args.threadId.trim() : threadId;
+    try {
+      const res = await bb.sdk.plugins.callRpc({
+        pluginId: "traces",
+        method: "traces_thread",
+        input: {
+          threadId: targetThreadId,
+          includeChildren: Boolean(args.includeChildren),
+          reveal: false,
+        },
+        outputSchema: traceResultSchema,
+      });
+      return {
+        available: true,
+        message: "",
+        eventCount: res.eventCount,
+        summary: {
+          elapsedMs: res.summary.elapsedMs,
+          activeMs: res.summary.activeMs,
+          counts: res.summary.counts,
+          timeMs: res.summary.timeMs,
+        },
+        spans: flattenTraceSpans(res.tree, [], 50),
+      };
+    } catch {
+      return { available: false, message: "Traces plugin is not available.", eventCount: 0, summary: null, spans: [] };
+    }
+  },
+  gateway: async (bb) => {
+    try {
+      const res = await bb.sdk.plugins.callRpc({
+        pluginId: "model-gateway",
+        method: "status.get",
+        input: null,
+        outputSchema: gatewayStatusSchema,
+      });
+      return {
+        available: true,
+        message: "",
+        accepting: res.accepting,
+        enabledAccountCount: res.enabledAccountCount,
+        inFlight: res.inFlight,
+        routing: res.routing ?? null,
+        capacityCooldowns: (res.capacityCooldowns ?? []).map((c) => ({
+          provider: c.provider,
+          model: c.model,
+          failures: c.failures ?? 0,
+          retryAt: c.retryAt ?? null,
+        })),
+        accounts: res.accounts.map((a) => ({
+          id: a.id,
+          provider: a.provider,
+          label: a.label ?? null,
+          enabled: Boolean(a.enabled),
+          priority: typeof a.priority === "number" ? a.priority : null,
+          status: typeof a.status === "string" ? a.status : (typeof a.error === "string" && a.error ? "error" : a.enabled ? (typeof a.fiveHourStatus === "string" && a.fiveHourStatus ? a.fiveHourStatus : "ready") : "disabled"),
+        })),
+      };
+    } catch {
+      return { available: false, message: "Model Gateway plugin is not available.", accepting: false, enabledAccountCount: 0, inFlight: 0, routing: null, capacityCooldowns: [], accounts: [] };
+    }
   },
 };
 

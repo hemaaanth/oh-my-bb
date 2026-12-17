@@ -1,4 +1,5 @@
 import path from "node:path";
+import { mergeStatements } from "@openuidev/lang-core";
 import { cliCommand, PluginCliError, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import type { PagesCliCommands } from "../../cli.js";
@@ -9,7 +10,7 @@ import { runTool } from "./data.js";
 import { createLiveStore } from "./live-store.js";
 
 export const PIN_INSTRUCTIONS = `# Using page_pin
-Use page_pin to pin, update, or remove sticky interactive openui-lang cards at the top of the current thread (up to 5 pins per thread). Updating an existing \`pinKey\` replaces its card in place without adding a duplicate.
+Use page_pin to pin, patch, unpin, or list sticky interactive openui-lang cards at the top of the current thread (up to 5 pins per thread). Use \`action: "patch"\` with \`pinKey\` and \`patch\` statements to update only what changed via \`mergeStatements\` while keeping untouched queries and \`$variables\` intact.
 
 Use \`Query("kv_get"|"kv_list", ...)\` with a \`refreshInterval\` of at least 5 seconds and \`Mutation("kv_set"|"kv_delete", ...)\` with \`Action([@Run(...)])\` for live shared boards. Programs are validated with \`page_check\` before pinning.
 
@@ -25,10 +26,11 @@ root = Card([Text(note.found ? note.value : "No note yet."), controls], "Project
 const pinKeySchema = z.string().trim().regex(/^[A-Za-z0-9._:-]{1,120}$/u);
 
 const pinParamsSchema = z.object({
-  action: z.enum(["pin", "unpin", "list"]).default("pin"),
+  action: z.enum(["pin", "patch", "unpin", "list"]).default("pin"),
   pinKey: pinKeySchema.optional(),
   title: titleSchema.optional(),
   code: z.string().min(1).max(MAX_SPEC_CHARS).optional(),
+  patch: z.string().min(1).max(MAX_SPEC_CHARS).optional(),
   language: z.enum(["openui-lang", "openui"]).default("openui-lang"),
 }).strict();
 
@@ -74,14 +76,14 @@ export function registerPin(bb: BbPluginApi): PagesCliCommands {
 
   bb.agents.registerTool({
     name: "page_pin",
-    description: "Pin, update, unpin, or list sticky openui-lang cards above this thread's timeline (up to 5 per thread). Validates UI with page_check before pinning.",
+    description: "Pin, patch (merge changed statements), unpin, or list sticky openui-lang cards above this thread's timeline (up to 5 per thread). Validates UI with page_check before pinning.",
     instructions: PIN_INSTRUCTIONS,
     presentation: {
       label: { pending: "Updating pinned card", completed: "Updated pinned card" },
       icon: { glyph: "Pin" },
     },
     parameters: pinParamsSchema,
-    async execute({ action, pinKey, title, code, language }, ctx) {
+    async execute({ action, pinKey, title, code, patch, language }, ctx) {
       if (action === "list") {
         const pins = live().listPins(ctx.threadId).map((pin) => ({
           pinKey: pin.pinKey,
@@ -94,11 +96,38 @@ export function registerPin(bb: BbPluginApi): PagesCliCommands {
       }
 
       if (!pinKey) {
-        return JSON.stringify({ outcome: "invalid", report: "pinKey is required for pin and unpin actions." });
+        return JSON.stringify({ outcome: "invalid", report: "pinKey is required for pin, patch, and unpin actions." });
       }
 
       if (action === "unpin") {
         return JSON.stringify({ ok: true, removed: unpinCard(ctx.threadId, pinKey) });
+      }
+
+      if (action === "patch") {
+        const patchSource = patch ?? code;
+        if (!patchSource) {
+          return JSON.stringify({ outcome: "invalid", report: "patch (or code) is required when patching a pinned card." });
+        }
+        const existing = live().getPin(ctx.threadId, pinKey);
+        if (!existing) {
+          return JSON.stringify({ outcome: "invalid", report: `No pinned card named ${JSON.stringify(pinKey)} in this thread.` });
+        }
+        const merged = mergeStatements(existing.code, patchSource);
+        const result = await pinValidCard({
+          threadId: ctx.threadId,
+          pinKey,
+          title: title ?? existing.title,
+          code: merged,
+          language: existing.language,
+        });
+        if (!result.ok) {
+          return JSON.stringify({
+            outcome: "invalid",
+            report: result.report,
+            ...(result.issues ? { issues: result.issues } : {}),
+          });
+        }
+        return JSON.stringify({ outcome: "patched", pin: result.pin });
       }
 
       if (!title || !code) {
@@ -119,11 +148,12 @@ export function registerPin(bb: BbPluginApi): PagesCliCommands {
 
   return {
     pin: cliCommand({
-      summary: "Pin or update a live openui-lang card above this thread's timeline",
+      summary: "Pin, replace, or patch a live openui-lang card above this thread's timeline",
       positionals: [{ name: "path", required: true, description: "An OpenUI source file in the workspace, thread storage, or /tmp" }],
       options: {
         key: { type: "string", required: true, description: "Stable pin key (1–120 letters, digits, ., _, :, -)", placeholder: "KEY" },
-        title: { type: "string", required: true, description: "Short chip title shown in the pinned header bar", placeholder: "TEXT" },
+        title: { type: "string", description: "Short chip title shown in the pinned header bar (required for new pins)", placeholder: "TEXT" },
+        patch: { type: "boolean", description: "Merge the file into an existing pinned card by statement name" },
         language: { type: "enum", values: ["openui-lang", "openui"] as const, description: "Fence language (default: openui-lang)" },
         json: { type: "boolean", description: "Emit machine-readable JSON" },
       },
@@ -133,9 +163,13 @@ export function registerPin(bb: BbPluginApi): PagesCliCommands {
         if (!keyParsed.success) {
           throw new PluginCliError("Pin key must be 1–120 characters of letters, digits, ., _, :, or -.", { code: "invalid_input" });
         }
-        const titleParsed = titleSchema.safeParse(options.title);
-        if (!titleParsed.success) {
-          throw new PluginCliError("Title must be 1–180 non-empty characters.", { code: "invalid_input" });
+        let nextTitle: string | undefined;
+        if (options.title !== undefined) {
+          const titleParsed = titleSchema.safeParse(options.title);
+          if (!titleParsed.success) {
+            throw new PluginCliError("Title must be 1–180 non-empty characters.", { code: "invalid_input" });
+          }
+          nextTitle = titleParsed.data;
         }
         const file = ctx.cwd ? path.posix.resolve(ctx.cwd, positionals.path) : positionals.path;
         let raw: unknown;
@@ -151,19 +185,36 @@ export function registerPin(bb: BbPluginApi): PagesCliCommands {
         if (code.length > MAX_SPEC_CHARS) {
           throw new PluginCliError(`OpenUI source exceeds the ${MAX_SPEC_CHARS} character limit.`, { code: "invalid_input" });
         }
+
+        let resolvedTitle = nextTitle;
+        let resolvedCode = code;
+        let resolvedLanguage: "openui-lang" | "openui" = options.language ?? "openui-lang";
+
+        if (options.patch) {
+          const existing = live().getPin(threadId, keyParsed.data);
+          if (!existing) {
+            throw new PluginCliError(`No pinned card named ${keyParsed.data} in this thread.`, { code: "not_found" });
+          }
+          resolvedTitle = nextTitle ?? existing.title;
+          resolvedLanguage = options.language ?? existing.language;
+          resolvedCode = mergeStatements(existing.code, code);
+        } else if (!resolvedTitle) {
+          throw new PluginCliError("--title is required when creating or replacing a pin.", { code: "invalid_input" });
+        }
+
         const result = await pinValidCard({
           threadId,
           pinKey: keyParsed.data,
-          title: titleParsed.data,
-          code,
-          language: options.language ?? "openui-lang",
+          title: resolvedTitle,
+          code: resolvedCode,
+          language: resolvedLanguage,
         });
         if (!result.ok) {
           throw new PluginCliError(result.report, { code: result.code });
         }
         return {
           exitCode: 0,
-          stdout: options.json ? JSON.stringify(result.pin, null, 2) : `Pinned ${result.pin.pinKey}: ${result.pin.title}`,
+          stdout: options.json ? JSON.stringify(result.pin, null, 2) : `${options.patch ? "Patched" : "Pinned"} ${result.pin.pinKey}: ${result.pin.title}`,
         };
       },
     }),

@@ -1,5 +1,5 @@
 import { evaluate, type ASTNode, type ElementNode, type EvaluationContext, type ParseResult, type QueryStatementInfo } from "@openuidev/lang-core";
-import { mathRuntimeFunctions } from "../../app/spec/math.js";
+import { specRuntimeFunctions } from "../../app/spec/math.js";
 
 export type ResolveQuery = (tool: string, args: Record<string, unknown>, id: string) => unknown;
 
@@ -9,7 +9,7 @@ export function evalToolName(
   queries: ReadonlyMap<string, unknown>,
 ): string | null {
   const ctx: EvaluationContext = {
-    functions: mathRuntimeFunctions,
+    functions: specRuntimeFunctions,
     getState: () => { throw new Error("Dynamic state."); },
     resolveRef: (name) => {
       if (queries.has(name)) return queries.get(name);
@@ -28,7 +28,7 @@ export function evalToolName(
 export function evalRefreshSeconds(query: Pick<QueryStatementInfo, "refreshAST">): number | null {
   if (!query.refreshAST) return null;
   const ctx: EvaluationContext = {
-    functions: mathRuntimeFunctions,
+    functions: specRuntimeFunctions,
     getState: () => undefined,
     resolveRef: () => undefined,
   };
@@ -47,7 +47,7 @@ export function evalQueryCall(
   queries: ReadonlyMap<string, unknown>,
 ): { tool: string; args: Record<string, unknown> } | null {
   const ctx: EvaluationContext = {
-    functions: mathRuntimeFunctions,
+    functions: specRuntimeFunctions,
     getState: (name) => { throw new Error(`Dynamic state ${name}.`); },
     resolveRef: (name) => {
       if (queries.has(name)) return queries.get(name);
@@ -97,7 +97,7 @@ export function evaluateSpec(result: ParseResult, queries: ReadonlyMap<string, u
   const resolvingQueries = new Set<string>();
   const defaults = new Map<string, unknown>();
   const ctx: EvaluationContext = {
-    functions: mathRuntimeFunctions,
+    functions: specRuntimeFunctions,
     reportError: (message) => { if (errors.length < 16) errors.push(message); },
     getState: (name) => {
       if (reading.has(name)) throw new Error(`Circular state default ${name}.`);

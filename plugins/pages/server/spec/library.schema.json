@@ -1783,13 +1783,36 @@
     },
     "value": {
      "type": "string"
+    },
+    "rules": {
+     "anyOf": [
+      {
+       "type": "object",
+       "propertyNames": {
+        "type": "string"
+       },
+       "additionalProperties": {
+        "type": [
+         "boolean",
+         "number",
+         "string"
+        ]
+       }
+      },
+      {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      }
+     ]
     }
    },
    "required": [
     "name"
    ],
    "additionalProperties": false,
-   "description": "A one-line text field. Bind value to a $variable to use it elsewhere."
+   "description": "A one-line text field. Bind value to a $variable to use it elsewhere. rules validates on Form submit ({required: true, minLength: 3, email: true, min: 1, max: 100, pattern: \"...\"} or [\"required\", ...])."
   },
   "TextArea": {
    "type": "object",
@@ -1805,13 +1828,36 @@
     },
     "value": {
      "type": "string"
+    },
+    "rules": {
+     "anyOf": [
+      {
+       "type": "object",
+       "propertyNames": {
+        "type": "string"
+       },
+       "additionalProperties": {
+        "type": [
+         "boolean",
+         "number",
+         "string"
+        ]
+       }
+      },
+      {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      }
+     ]
     }
    },
    "required": [
     "name"
    ],
    "additionalProperties": false,
-   "description": "A text field for a few lines or more. The reader can drag it taller."
+   "description": "A text field for a few lines or more. The reader can drag it taller. rules validates on Form submit ({required: true, minLength: 3, email: true, min: 1, max: 100, pattern: \"...\"} or [\"required\", ...])."
   },
   "Slider": {
    "type": "object",
@@ -1863,13 +1909,36 @@
     },
     "value": {
      "type": "number"
+    },
+    "rules": {
+     "anyOf": [
+      {
+       "type": "object",
+       "propertyNames": {
+        "type": "string"
+       },
+       "additionalProperties": {
+        "type": [
+         "boolean",
+         "number",
+         "string"
+        ]
+       }
+      },
+      {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      }
+     ]
     }
    },
    "required": [
     "name"
    ],
    "additionalProperties": false,
-   "description": "A whole or decimal number with - and + buttons, for counts and small amounts. step defaults to 1; it starts at value, else min, else 0. Arrow keys step, Page Up/Down step by 10."
+   "description": "A whole or decimal number with - and + buttons, for counts and small amounts. step defaults to 1; it starts at value, else min, else 0. Arrow keys step, Page Up/Down step by 10. rules validates on Form submit ({required: true, minLength: 3, email: true, min: 1, max: 100, pattern: \"...\"} or [\"required\", ...])."
   },
   "DateInput": {
    "type": "object",
@@ -1888,13 +1957,36 @@
     },
     "value": {
      "type": "string"
+    },
+    "rules": {
+     "anyOf": [
+      {
+       "type": "object",
+       "propertyNames": {
+        "type": "string"
+       },
+       "additionalProperties": {
+        "type": [
+         "boolean",
+         "number",
+         "string"
+        ]
+       }
+      },
+      {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      }
+     ]
     }
    },
    "required": [
     "name"
    ],
    "additionalProperties": false,
-   "description": "A date picker. value, min, and max are yyyy-mm-dd dates, and the answer is sent the same way."
+   "description": "A date picker. value, min, and max are yyyy-mm-dd dates, and the answer is sent the same way. rules validates on Form submit ({required: true, minLength: 3, email: true, min: 1, max: 100, pattern: \"...\"} or [\"required\", ...])."
   },
   "Rating": {
    "type": "object",
@@ -1990,6 +2082,29 @@
        }
       }
      ]
+    },
+    "rules": {
+     "anyOf": [
+      {
+       "type": "object",
+       "propertyNames": {
+        "type": "string"
+       },
+       "additionalProperties": {
+        "type": [
+         "boolean",
+         "number",
+         "string"
+        ]
+       }
+      },
+      {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      }
+     ]
     }
    },
    "required": [
@@ -1997,7 +2112,7 @@
     "options"
    ],
    "additionalProperties": false,
-   "description": "Pick one option, or several with multiple true. Shown as pills, so keep options short; options are strings or {label, value?, detail?}; value defaults to label and is what is sent. For options that need a line of detail use Radio or CheckBoxGroup; for a long list use Select."
+   "description": "Pick one option, or several with multiple true. Shown as pills, so keep options short; options are strings or {label, value?, detail?}; value defaults to label and is what is sent. For options that need a line of detail use Radio or CheckBoxGroup; for a long list use Select. rules validates on Form submit ({required: true, minLength: 3, email: true, min: 1, max: 100, pattern: \"...\"} or [\"required\", ...])."
   },
   "Radio": {
    "type": "object",
@@ -2038,6 +2153,29 @@
     },
     "value": {
      "type": "string"
+    },
+    "rules": {
+     "anyOf": [
+      {
+       "type": "object",
+       "propertyNames": {
+        "type": "string"
+       },
+       "additionalProperties": {
+        "type": [
+         "boolean",
+         "number",
+         "string"
+        ]
+       }
+      },
+      {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      }
+     ]
     }
    },
    "required": [
@@ -2045,7 +2183,7 @@
     "options"
    ],
    "additionalProperties": false,
-   "description": "Pick exactly one option from a short column of radio buttons; options are strings or {label, value?, detail?}; value defaults to label and is what is sent, and detail shows under the option. Arrow keys move the pick."
+   "description": "Pick exactly one option from a short column of radio buttons; options are strings or {label, value?, detail?}; value defaults to label and is what is sent, and detail shows under the option. Arrow keys move the pick. rules validates on Form submit ({required: true, minLength: 3, email: true, min: 1, max: 100, pattern: \"...\"} or [\"required\", ...])."
   },
   "CheckBoxGroup": {
    "type": "object",
@@ -2191,6 +2329,29 @@
     },
     "value": {
      "type": "string"
+    },
+    "rules": {
+     "anyOf": [
+      {
+       "type": "object",
+       "propertyNames": {
+        "type": "string"
+       },
+       "additionalProperties": {
+        "type": [
+         "boolean",
+         "number",
+         "string"
+        ]
+       }
+      },
+      {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      }
+     ]
     }
    },
    "required": [
@@ -2198,7 +2359,7 @@
     "options"
    ],
    "additionalProperties": false,
-   "description": "Pick one option from a dropdown, good for long lists; options are strings or {label, value?, detail?}; value defaults to label and is what is sent. placeholder shows until a pick, default \"Choose…\"."
+   "description": "Pick one option from a dropdown, good for long lists; options are strings or {label, value?, detail?}; value defaults to label and is what is sent. placeholder shows until a pick, default \"Choose…\". rules validates on Form submit ({required: true, minLength: 3, email: true, min: 1, max: 100, pattern: \"...\"} or [\"required\", ...])."
   },
   "OptionCards": {
    "type": "object",
@@ -5028,6 +5189,134 @@
     ],
     "additionalProperties": false
    }
+  },
+  "FormatBytes": {
+   "description": "Format byte count into human units such as B, KB, MB, or GB.",
+   "params": {
+    "type": "object",
+    "properties": {
+     "bytes": {
+      "type": "number"
+     }
+    },
+    "required": [
+     "bytes"
+    ],
+    "additionalProperties": false
+   },
+   "returns": {
+    "type": "string"
+   }
+  },
+  "FormatDuration": {
+   "description": "Format milliseconds into human durations such as ms, s, m s, or h m.",
+   "params": {
+    "type": "object",
+    "properties": {
+     "ms": {
+      "type": "number"
+     }
+    },
+    "required": [
+     "ms"
+    ],
+    "additionalProperties": false
+   },
+   "returns": {
+    "type": "string"
+   }
+  },
+  "Percent": {
+   "description": "Format part/total as a percentage string, with optional decimal places (0-4, default 1).",
+   "params": {
+    "type": "object",
+    "properties": {
+     "part": {
+      "type": "number"
+     },
+     "total": {
+      "type": "number"
+     },
+     "decimals": {
+      "type": "number"
+     }
+    },
+    "required": [
+     "part",
+     "total"
+    ],
+    "additionalProperties": false
+   },
+   "returns": {
+    "type": "string"
+   }
+  },
+  "FormatNumber": {
+   "description": "Format a number with thousands separators and optional fixed decimal places.",
+   "params": {
+    "type": "object",
+    "properties": {
+     "value": {
+      "type": "number"
+     },
+     "decimals": {
+      "type": "number"
+     }
+    },
+    "required": [
+     "value"
+    ],
+    "additionalProperties": false
+   },
+   "returns": {
+    "type": "string"
+   }
+  },
+  "RelativeTime": {
+   "description": "Format an ISO timestamp or epoch ms relative to now (or optional reference epoch ms).",
+   "params": {
+    "type": "object",
+    "properties": {
+     "timestamp": {
+      "type": [
+       "string",
+       "number"
+      ]
+     },
+     "now": {
+      "type": "number"
+     }
+    },
+    "required": [
+     "timestamp"
+    ],
+    "additionalProperties": false
+   },
+   "returns": {
+    "type": "string"
+   }
+  },
+  "Join": {
+   "description": "Join an array into a string with an optional separator (default \", \").",
+   "params": {
+    "type": "object",
+    "properties": {
+     "items": {
+      "type": "array",
+      "items": {}
+     },
+     "separator": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "items"
+    ],
+    "additionalProperties": false
+   },
+   "returns": {
+    "type": "string"
+   }
   }
  },
  "actions": {
@@ -5053,6 +5342,69 @@
     "required": [
      "path"
     ],
+    "additionalProperties": false
+   }
+  },
+  "CopyText": {
+   "description": "Copy a string to the user's clipboard.",
+   "params": {
+    "type": "object",
+    "properties": {
+     "text": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "text"
+    ],
+    "additionalProperties": false
+   }
+  },
+  "OpenPage": {
+   "description": "Open a published BB page in the Pages viewer, optionally at a version ID.",
+   "params": {
+    "type": "object",
+    "properties": {
+     "pageId": {
+      "type": "string"
+     },
+     "versionId": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "pageId"
+    ],
+    "additionalProperties": false
+   }
+  },
+  "OpenThread": {
+   "description": "Navigate to another BB thread by thread ID, optionally in a split pane.",
+   "params": {
+    "type": "object",
+    "properties": {
+     "threadId": {
+      "type": "string"
+     },
+     "split": {
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "threadId"
+    ],
+    "additionalProperties": false
+   }
+  },
+  "PinCard": {
+   "description": "Pin the current interactive OpenUI card to the thread header.",
+   "params": {
+    "type": "object",
+    "properties": {
+     "title": {
+      "type": "string"
+     }
+    },
     "additionalProperties": false
    }
   }

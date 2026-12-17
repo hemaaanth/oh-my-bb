@@ -1,6 +1,6 @@
 // Inputs: fields, buttons, and the Form that sends answers to the thread.
-import { useContext, useEffect, useId, useState, type KeyboardEvent, type ReactNode } from "react";
-import { FormNameContext, action, defineComponent, reactive, useFormName, useGetFieldValue, useIsStreaming, useSetFieldValue, useStateField, useTriggerAction, type ActionPlan } from "@openuidev/react-lang";
+import { useContext, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { ACTION_STEPS, BuiltinActionType, FormNameContext, FormValidationContext, action, defineComponent, parseRules, parseStructuredRules, reactive, useCreateFormValidation, useFormName, useFormValidation, useGetFieldValue, useIsStreaming, useSetFieldValue, useStateField, useTriggerAction, type ActionPlan } from "@openuidev/react-lang";
 import {
   ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Bell, Bookmark, Bug, Calendar, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, CircleHelp, Clock, Code, Copy, Download, Ellipsis, ExternalLink, Eye, File, Filter,
   Folder, GitBranch, Heart, House, Info, Lightbulb, Link, Lock, Mail, Minus, Pause, Pencil, Play, Plus, RefreshCw, Rocket, Search, Send, Settings, Share, Sparkles, Star, ThumbsDown, ThumbsUp, Trash2, TriangleAlert, Upload, User, X, Zap,
@@ -31,6 +31,54 @@ function useField<V>(name: string, value: V, shown?: unknown) {
 const text = (value: unknown): string | undefined => (typeof value === "string" && value.trim() !== "" ? value.trim() : typeof value === "number" ? String(value) : undefined);
 const finite = (value: unknown): number | null => (typeof value === "number" && Number.isFinite(value) ? value : null);
 
+const rulesSchema = z.union([
+  z.record(z.string(), z.union([z.boolean(), z.number(), z.string()])),
+  z.array(z.string()),
+]).optional();
+type RulesInput = z.infer<typeof rulesSchema>;
+const RULES_HELP = 'rules validates on Form submit ({required: true, minLength: 3, email: true, min: 1, max: 100, pattern: "..."} or ["required", ...]).';
+
+/** Registers optional validation rules on the enclosing Form and clears/updates field errors live. */
+function useValidatedField(name: string, currentValue: unknown, rawRules?: RulesInput) {
+  const validation = useFormValidation();
+  const parsedRules = useMemo(() => (
+    Array.isArray(rawRules) ? parseRules(rawRules)
+      : rawRules && typeof rawRules === "object" ? parseStructuredRules(rawRules as Record<string, unknown>)
+      : []
+  ), [rawRules]);
+  const valueRef = useRef(currentValue);
+  valueRef.current = currentValue;
+
+  const registerField = validation?.registerField;
+  const unregisterField = validation?.unregisterField;
+  const clearFieldError = validation?.clearFieldError;
+
+  useEffect(() => {
+    if (!registerField || !unregisterField || !clearFieldError || parsedRules.length === 0) return;
+    registerField(name, parsedRules, () => valueRef.current);
+    return () => {
+      unregisterField(name);
+      clearFieldError(name);
+    };
+  }, [registerField, unregisterField, clearFieldError, name, parsedRules]);
+
+  const error = validation?.errors[name];
+  const onBlur = () => {
+    if (validation && parsedRules.length > 0) validation.validateField(name, valueRef.current, parsedRules);
+  };
+  const onChangeValidate = (nextValue: unknown) => {
+    if (validation && parsedRules.length > 0 && validation.errors[name]) {
+      validation.validateField(name, nextValue, parsedRules);
+    }
+  };
+  return { error, onBlur, onChangeValidate };
+}
+
+function FieldError({ error }: { error?: string }) {
+  if (!error) return null;
+  return <p role="alert" className="m-0 text-xs text-destructive">{error}</p>;
+}
+
 export type Option = { value: string; label: string; detail?: string; icon?: string; image?: string };
 
 /** Options as strings or `{label, value?, detail?, icon?, image?}`. Half-written or repeated entries are skipped. */
@@ -52,17 +100,23 @@ const options = z.array(option);
 const optionsHelp = "options are strings or {label, value?, detail?}; value defaults to label and is what is sent";
 
 /** Pick one option, or several in option order. */
-function usePick<V>(name: string, list: Option[], multiple: boolean | undefined, value: V) {
+function usePick<V>(name: string, list: Option[], multiple: boolean | undefined, value: V, onPickValue?: (nextValue: string | string[]) => void) {
   const state = useField(name, value);
   const current: unknown = state.value;
   const chosen = new Set<string>(Array.isArray(current) ? current : typeof current === "string" && current ? [current] : []);
   const pick = (picked: string) => {
-    if (!multiple) return state.setValue(picked as never);
+    if (!multiple) {
+      state.setValue(picked as never);
+      onPickValue?.(picked);
+      return;
+    }
     const next = new Set(chosen);
     if (next.has(picked)) next.delete(picked); else next.add(picked);
-    state.setValue(list.map((o) => o.value).filter((v) => next.has(v)) as never);
+    const ordered = list.map((o) => o.value).filter((v) => next.has(v));
+    state.setValue(ordered as never);
+    onPickValue?.(ordered);
   };
-  return { chosen, pick, locked: useLocked() };
+  return { chosen, pick, current, locked: useLocked() };
 }
 
 /** A labelled group of controls. A <label> would forward clicks to its first button. */
@@ -85,21 +139,31 @@ const iconFor = (name: string | undefined): IconComponent | undefined => (name ?
 
 const Input = defineComponent({
   name: "Input",
-  props: z.object({ name: z.string(), label: z.string().optional(), placeholder: z.string().optional(), value: reactive(z.string().optional()) }),
-  description: "A one-line text field. Bind value to a $variable to use it elsewhere.",
+  props: z.object({ name: z.string(), label: z.string().optional(), placeholder: z.string().optional(), value: reactive(z.string().optional()), rules: rulesSchema }),
+  description: `A one-line text field. Bind value to a $variable to use it elsewhere. ${RULES_HELP}`,
   component: ({ props }) => {
     const state = useField(props.name, props.value);
-    return <Label text={props.label}><input className={field} name={state.name} placeholder={props.placeholder} value={state.value ?? ""} disabled={useLocked()} onChange={(event) => state.setValue(event.target.value)} /></Label>;
+    const val = useValidatedField(props.name, state.value ?? "", props.rules);
+    const invalidCls = val.error ? "border-destructive" : "";
+    return <div className="flex min-w-0 flex-col gap-1">
+      <Label text={props.label}><input className={`${field} ${invalidCls}`} aria-invalid={val.error ? true : undefined} name={state.name} placeholder={props.placeholder} value={state.value ?? ""} disabled={useLocked()} onBlur={val.onBlur} onChange={(event) => { state.setValue(event.target.value); val.onChangeValidate(event.target.value); }} /></Label>
+      <FieldError error={val.error} />
+    </div>;
   },
 });
 
 const TextArea = defineComponent({
   name: "TextArea",
-  props: z.object({ name: z.string(), label: z.string().optional(), placeholder: z.string().optional(), value: reactive(z.string().optional()) }),
-  description: "A text field for a few lines or more. The reader can drag it taller.",
+  props: z.object({ name: z.string(), label: z.string().optional(), placeholder: z.string().optional(), value: reactive(z.string().optional()), rules: rulesSchema }),
+  description: `A text field for a few lines or more. The reader can drag it taller. ${RULES_HELP}`,
   component: ({ props }) => {
     const state = useField(props.name, props.value);
-    return <Label text={props.label}><textarea className={`${field} min-h-16 resize-y`} rows={3} name={state.name} placeholder={props.placeholder} value={state.value ?? ""} disabled={useLocked()} onChange={(event) => state.setValue(event.target.value)} /></Label>;
+    const val = useValidatedField(props.name, state.value ?? "", props.rules);
+    const invalidCls = val.error ? "border-destructive" : "";
+    return <div className="flex min-w-0 flex-col gap-1">
+      <Label text={props.label}><textarea className={`${field} min-h-16 resize-y ${invalidCls}`} aria-invalid={val.error ? true : undefined} rows={3} name={state.name} placeholder={props.placeholder} value={state.value ?? ""} disabled={useLocked()} onBlur={val.onBlur} onChange={(event) => { state.setValue(event.target.value); val.onChangeValidate(event.target.value); }} /></Label>
+      <FieldError error={val.error} />
+    </div>;
   },
 });
 
@@ -151,14 +215,19 @@ const Slider = defineComponent({
 
 const Stepper = defineComponent({
   name: "Stepper",
-  props: z.object({ name: z.string(), label: z.string().optional(), min: z.number().optional(), max: z.number().optional(), step: z.number().optional(), value: reactive(z.number().optional()) }),
-  description: "A whole or decimal number with - and + buttons, for counts and small amounts. step defaults to 1; it starts at value, else min, else 0. Arrow keys step, Page Up/Down step by 10.",
+  props: z.object({ name: z.string(), label: z.string().optional(), min: z.number().optional(), max: z.number().optional(), step: z.number().optional(), value: reactive(z.number().optional()), rules: rulesSchema }),
+  description: `A whole or decimal number with - and + buttons, for counts and small amounts. step defaults to 1; it starts at value, else min, else 0. Arrow keys step, Page Up/Down step by 10. ${RULES_HELP}`,
   component: ({ props }) => {
     const range = stepRange(props.min, props.max, props.step);
     const state = useField(props.name, props.value, stepperValue(undefined, range));
     const value = stepperValue(state.value, range);
+    const val = useValidatedField(props.name, value, props.rules);
     const locked = useLocked();
-    const move = (count: number) => state.setValue(stepBy(value, count, range));
+    const move = (count: number) => {
+      const next = stepBy(value, count, range);
+      state.setValue(next);
+      val.onChangeValidate(next);
+    };
     const onKey = (event: KeyboardEvent) => {
       const count = STEP_KEYS[event.key];
       if (count === undefined || locked) return;
@@ -167,11 +236,12 @@ const Stepper = defineComponent({
     };
     const button = `inline-flex w-8 cursor-pointer items-center justify-center text-muted-foreground hover:bg-state-hover hover:text-foreground disabled:cursor-default disabled:opacity-40 ${focusRing}`;
     return <Titled label={props.label} name={props.name}>
-      <span className="inline-flex w-fit items-stretch rounded-md border border-input bg-background">
+      <span className={`inline-flex w-fit items-stretch rounded-md border bg-background ${val.error ? "border-destructive" : "border-input"}`}>
         <button type="button" aria-label="Decrease" disabled={locked || value <= (range.min ?? -Infinity)} onClick={() => move(-1)} className={`${button} rounded-l-md`}><Minus className="size-3.5" aria-hidden /></button>
-        <span role="spinbutton" tabIndex={locked ? -1 : 0} aria-label={props.label ?? props.name} aria-valuenow={value} aria-valuemin={range.min ?? undefined} aria-valuemax={range.max ?? undefined} aria-disabled={locked || undefined} onKeyDown={onKey} className={`min-w-12 border-x border-input px-2 py-1.5 text-center tabular-nums text-foreground ${focusRing}`}>{value}</span>
+        <span role="spinbutton" tabIndex={locked ? -1 : 0} aria-label={props.label ?? props.name} aria-valuenow={value} aria-valuemin={range.min ?? undefined} aria-valuemax={range.max ?? undefined} aria-disabled={locked || undefined} aria-invalid={val.error ? true : undefined} onKeyDown={onKey} onBlur={val.onBlur} className={`min-w-12 border-x border-input px-2 py-1.5 text-center tabular-nums text-foreground ${focusRing}`}>{value}</span>
         <button type="button" aria-label="Increase" disabled={locked || value >= (range.max ?? Infinity)} onClick={() => move(1)} className={`${button} rounded-r-md`}><Plus className="size-3.5" aria-hidden /></button>
       </span>
+      <FieldError error={val.error} />
     </Titled>;
   },
 });
@@ -187,11 +257,15 @@ export function isoDate(value: unknown): string | null {
 
 const DateInput = defineComponent({
   name: "DateInput",
-  props: z.object({ name: z.string(), label: z.string().optional(), min: z.string().optional(), max: z.string().optional(), value: reactive(z.string().optional()) }),
-  description: "A date picker. value, min, and max are yyyy-mm-dd dates, and the answer is sent the same way.",
+  props: z.object({ name: z.string(), label: z.string().optional(), min: z.string().optional(), max: z.string().optional(), value: reactive(z.string().optional()), rules: rulesSchema }),
+  description: `A date picker. value, min, and max are yyyy-mm-dd dates, and the answer is sent the same way. ${RULES_HELP}`,
   component: ({ props }) => {
     const state = useField(props.name, props.value);
-    return <Label text={props.label}><input type="date" className={`${field} w-fit`} name={state.name} min={isoDate(props.min) ?? undefined} max={isoDate(props.max) ?? undefined} value={isoDate(state.value) ?? ""} disabled={useLocked()} onChange={(event) => state.setValue(event.target.value)} /></Label>;
+    const val = useValidatedField(props.name, isoDate(state.value) ?? "", props.rules);
+    return <div className="flex min-w-0 flex-col gap-1">
+      <Label text={props.label}><input type="date" className={`${field} w-fit ${val.error ? "border-destructive" : ""}`} aria-invalid={val.error ? true : undefined} name={state.name} min={isoDate(props.min) ?? undefined} max={isoDate(props.max) ?? undefined} value={isoDate(state.value) ?? ""} disabled={useLocked()} onBlur={val.onBlur} onChange={(event) => { state.setValue(event.target.value); val.onChangeValidate(event.target.value); }} /></Label>
+      <FieldError error={val.error} />
+    </div>;
   },
 });
 
@@ -234,21 +308,24 @@ const Toggle = defineComponent({
 
 const Choice = defineComponent({
   name: "Choice",
-  props: z.object({ name: z.string(), options, label: z.string().optional(), multiple: z.boolean().optional(), value: reactive(z.union([z.string(), z.array(z.string())]).optional()) }),
-  description: `Pick one option, or several with multiple true. Shown as pills, so keep options short; ${optionsHelp}. For options that need a line of detail use Radio or CheckBoxGroup; for a long list use Select.`,
+  props: z.object({ name: z.string(), options, label: z.string().optional(), multiple: z.boolean().optional(), value: reactive(z.union([z.string(), z.array(z.string())]).optional()), rules: rulesSchema }),
+  description: `Pick one option, or several with multiple true. Shown as pills, so keep options short; ${optionsHelp}. For options that need a line of detail use Radio or CheckBoxGroup; for a long list use Select. ${RULES_HELP}`,
   component: ({ props }) => {
     const list = optionsOf(props.options);
-    const { chosen, pick, locked } = usePick(props.name, list, props.multiple, props.value);
+    const { chosen, pick, current, locked } = usePick(props.name, list, props.multiple, props.value, (next) => val.onChangeValidate(next));
+    const val = useValidatedField(props.name, current, props.rules);
     return <Titled label={props.label} name={props.name}>
       <div className="flex flex-wrap gap-1.5">{list.map((o) => <button key={o.value} type="button" title={o.detail} aria-pressed={chosen.has(o.value)} disabled={locked} onClick={() => pick(o.value)} className={`cursor-pointer rounded-md border px-2.5 py-1 disabled:opacity-60 ${focusRing} ${chosen.has(o.value) ? "border-primary bg-primary text-primary-foreground" : "border-input text-foreground hover:bg-state-hover"}`}>{o.label}</button>)}</div>
+      <FieldError error={val.error} />
     </Titled>;
   },
 });
 
 /** Radio buttons or checkboxes in a column, each with an optional line of detail. */
-function OptionList({ name, label, items, multiple, value, checklist }: { name: string; label?: string; items: unknown; multiple?: boolean; value: unknown; checklist?: boolean }) {
+function OptionList({ name, label, items, multiple, value, checklist, rules }: { name: string; label?: string; items: unknown; multiple?: boolean; value: unknown; checklist?: boolean; rules?: RulesInput }) {
   const list = optionsOf(items);
-  const { chosen, pick, locked } = usePick(name, list, multiple, value);
+  const { chosen, pick, current, locked } = usePick(name, list, multiple, value, (next) => val.onChangeValidate(next));
+  const val = useValidatedField(name, current, rules);
   const group = useId();
   const done = list.filter((o) => chosen.has(o.value)).length;
   return <Titled label={label} name={name} role={multiple ? "group" : "radiogroup"} aside={checklist && list.length ? <span className="tabular-nums">{done} of {list.length} done</span> : null}>
@@ -258,14 +335,15 @@ function OptionList({ name, label, items, multiple, value, checklist }: { name: 
         <span className="flex min-w-0 flex-col"><span className={checklist && chosen.has(o.value) ? "text-muted-foreground line-through" : ""}>{o.label}</span>{o.detail ? <span className="text-muted-foreground">{o.detail}</span> : null}</span>
       </label>
     ))}</div>
+    <FieldError error={val.error} />
   </Titled>;
 }
 
 const Radio = defineComponent({
   name: "Radio",
-  props: z.object({ name: z.string(), options, label: z.string().optional(), value: reactive(z.string().optional()) }),
-  description: `Pick exactly one option from a short column of radio buttons; ${optionsHelp}, and detail shows under the option. Arrow keys move the pick.`,
-  component: ({ props }) => <OptionList name={props.name} label={props.label} items={props.options} value={props.value} />,
+  props: z.object({ name: z.string(), options, label: z.string().optional(), value: reactive(z.string().optional()), rules: rulesSchema }),
+  description: `Pick exactly one option from a short column of radio buttons; ${optionsHelp}, and detail shows under the option. Arrow keys move the pick. ${RULES_HELP}`,
+  component: ({ props }) => <OptionList name={props.name} label={props.label} items={props.options} value={props.value} rules={props.rules} />,
 });
 
 const CheckBoxGroup = defineComponent({
@@ -284,18 +362,22 @@ const Checklist = defineComponent({
 
 const Select = defineComponent({
   name: "Select",
-  props: z.object({ name: z.string(), options, label: z.string().optional(), placeholder: z.string().optional(), value: reactive(z.string().optional()) }),
-  description: `Pick one option from a dropdown, good for long lists; ${optionsHelp}. placeholder shows until a pick, default "Choose…".`,
+  props: z.object({ name: z.string(), options, label: z.string().optional(), placeholder: z.string().optional(), value: reactive(z.string().optional()), rules: rulesSchema }),
+  description: `Pick one option from a dropdown, good for long lists; ${optionsHelp}. placeholder shows until a pick, default "Choose…". ${RULES_HELP}`,
   component: ({ props }) => {
     const state = useField(props.name, props.value);
     const list = optionsOf(props.options);
     const value = typeof state.value === "string" && list.some((o) => o.value === state.value) ? state.value : "";
-    return <Label text={props.label}>
-      <select className={`${field} w-fit max-w-full`} name={state.name} value={value} disabled={useLocked()} onChange={(event) => state.setValue(event.target.value)}>
-        <option value="" disabled>{props.placeholder ?? "Choose…"}</option>
-        {list.map((o) => <option key={o.value} value={o.value}>{o.detail ? `${o.label} - ${o.detail}` : o.label}</option>)}
-      </select>
-    </Label>;
+    const val = useValidatedField(props.name, value, props.rules);
+    return <div className="flex min-w-0 flex-col gap-1">
+      <Label text={props.label}>
+        <select className={`${field} w-fit max-w-full ${val.error ? "border-destructive" : ""}`} aria-invalid={val.error ? true : undefined} name={state.name} value={value} disabled={useLocked()} onBlur={val.onBlur} onChange={(event) => { state.setValue(event.target.value); val.onChangeValidate(event.target.value); }}>
+          <option value="" disabled>{props.placeholder ?? "Choose…"}</option>
+          {list.map((o) => <option key={o.value} value={o.value}>{o.detail ? `${o.label} - ${o.detail}` : o.label}</option>)}
+        </select>
+      </Label>
+      <FieldError error={val.error} />
+    </div>;
   },
 });
 
@@ -535,14 +617,21 @@ const EditableTable = defineComponent({
  * Sends `label` (and the Form's answers) to the thread. The clicked control stays solid once sent; its siblings dim.
  * Where nothing can be sent, only a control with its own action stays live.
  */
-function useSend(label: string, own?: boolean, hasAction?: boolean) {
+function useSend(label: string, own?: boolean, hasAction?: boolean, variant?: string) {
   const trigger = useTriggerAction();
   const form = useFormName();
+  const validation = useFormValidation();
   const key = own ? undefined : form;
   const sentLabel = useContext(SentContext).sent[key ?? ""];
   const readOnly = useReadOnly() && !hasAction;
   const disabled = useIsStreaming() || sentLabel !== undefined || readOnly;
-  return { chosen: sentLabel === label, sent: sentLabel !== undefined, disabled, send: (plan?: ActionPlan) => void trigger(label, key, plan) };
+  const send = (plan?: ActionPlan) => {
+    const steps = (plan as { steps?: Array<{ type?: string }> } | undefined)?.steps;
+    const skipsValidation = own || form === undefined || variant === "ghost" || (Array.isArray(steps) && steps.length > 0 && steps.every((s) => s.type === ACTION_STEPS.Reset || s.type === ACTION_STEPS.Set || s.type === BuiltinActionType.OpenUrl || s.type === "custom_action"));
+    if (!skipsValidation && validation && !validation.validateForm()) return;
+    void trigger(label, key, plan);
+  };
+  return { chosen: sentLabel === label, sent: sentLabel !== undefined, disabled, send };
 }
 
 const buttonStyle = {
@@ -560,8 +649,9 @@ const Button = defineComponent({
   props: z.object({ label: z.string(), action: action().optional(), variant: z.enum(["primary", "secondary"]).optional() }),
   description: 'A button. With no action it sends its label (and its Form answers) to the assistant, then locks. variant "primary" (default) or "secondary".',
   component: ({ props }) => {
-    const { chosen, sent, disabled, send } = useSend(props.label, false, props.action !== undefined);
-    return <button type="button" aria-pressed={sent ? chosen : undefined} disabled={disabled} onClick={() => send(props.action as ActionPlan | undefined)} className={`inline-flex w-fit items-center gap-1.5 rounded-md px-3 py-1.5 font-medium ${focusRing} ${sendButton(props.variant ?? "primary", sent, chosen)}`}>{sent && chosen ? <Check aria-hidden className="size-3.5 text-success" /> : null}{props.label}</button>;
+    const variant = props.variant ?? "primary";
+    const { chosen, sent, disabled, send } = useSend(props.label, false, props.action !== undefined, variant);
+    return <button type="button" aria-pressed={sent ? chosen : undefined} disabled={disabled} onClick={() => send(props.action as ActionPlan | undefined)} className={`inline-flex w-fit items-center gap-1.5 rounded-md px-3 py-1.5 font-medium ${focusRing} ${sendButton(variant, sent, chosen)}`}>{sent && chosen ? <Check aria-hidden className="size-3.5 text-success" /> : null}{props.label}</button>;
   },
 });
 
@@ -570,10 +660,11 @@ const IconButton = defineComponent({
   props: z.object({ label: z.string(), icon: z.string(), action: action().optional(), variant: z.enum(["primary", "secondary", "ghost"]).optional() }),
   description: `A square button that shows only an icon; label is its tooltip and screen reader name, and is what it sends, like Button. variant "secondary" (default, hairline frame), "primary" (solid), or "ghost" (no frame). icon is one of: ${ICON_NAMES}. An unknown icon shows the label instead.`,
   component: ({ props }) => {
-    const { chosen, sent, disabled, send } = useSend(props.label, false, props.action !== undefined);
+    const variant = props.variant ?? "secondary";
+    const { chosen, sent, disabled, send } = useSend(props.label, false, props.action !== undefined, variant);
     const Icon = iconFor(props.icon);
     return <button type="button" aria-label={props.label} title={props.label} aria-pressed={sent ? chosen : undefined} disabled={disabled} onClick={() => send(props.action as ActionPlan | undefined)}
-      className={`inline-flex h-8 min-w-8 w-fit items-center justify-center rounded-md ${Icon ? "" : "px-2"} ${focusRing} ${sendButton(props.variant ?? "secondary", sent, chosen)}`}>{Icon ? <Icon className="size-4" aria-hidden /> : props.label}</button>;
+      className={`inline-flex h-8 min-w-8 w-fit items-center justify-center rounded-md ${Icon ? "" : "px-2"} ${focusRing} ${sendButton(variant, sent, chosen)}`}>{Icon ? <Icon className="size-4" aria-hidden /> : props.label}</button>;
   },
 });
 
@@ -669,9 +760,14 @@ const Form = defineComponent({
   name: "Form",
   props: z.object({ name: z.string(), fields: z.array(z.any()), buttons: z.array(z.union([Button.ref, IconButton.ref])) }),
   description: "Groups fields so a Button sends all their answers to the assistant in one message. A sent Form locks until the reader picks Edit answers.",
-  component: ({ props, renderNode }) => <FormNameContext.Provider value={props.name}>
-    <div role="form" aria-label={props.name} className="flex flex-col gap-3">{renderNode(props.fields)}<div className="flex flex-wrap items-center gap-2">{renderNode(props.buttons)}</div><SentLine form={props.name} /></div>
-  </FormNameContext.Provider>,
+  component: ({ props, renderNode }) => {
+    const validation = useCreateFormValidation();
+    return <FormNameContext.Provider value={props.name}>
+      <FormValidationContext.Provider value={validation}>
+        <div role="form" aria-label={props.name} className="flex flex-col gap-3">{renderNode(props.fields)}<div className="flex flex-wrap items-center gap-2">{renderNode(props.buttons)}</div><SentLine form={props.name} /></div>
+      </FormValidationContext.Provider>
+    </FormNameContext.Provider>;
+  },
 });
 
 export const group: Group = {

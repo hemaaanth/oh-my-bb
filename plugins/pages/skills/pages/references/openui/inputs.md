@@ -8,9 +8,9 @@ Choice for a few short options, Radio or CheckBoxGroup when options need detail,
 
 ## Input
 
-`Input(name: string, label?: string, placeholder?: string, value?: $binding<string>)`
+`Input(name: string, label?: string, placeholder?: string, value?: $binding<string>, rules?: Record<string, boolean | number | string> | string[])`
 
-A one-line text field. Bind value to a $variable to use it elsewhere.
+A one-line text field. Bind value to a $variable to use it elsewhere. rules validates on Form submit ({required: true, minLength: 3, email: true, min: 1, max: 100, pattern: "..."} or ["required", ...]).
 
 With label:
 
@@ -27,9 +27,9 @@ root = Stack([Input("name", "Name", null, $name), Text("Hello, " + $name, "muted
 
 ## TextArea
 
-`TextArea(name: string, label?: string, placeholder?: string, value?: $binding<string>)`
+`TextArea(name: string, label?: string, placeholder?: string, value?: $binding<string>, rules?: Record<string, boolean | number | string> | string[])`
 
-A text field for a few lines or more. The reader can drag it taller.
+A text field for a few lines or more. The reader can drag it taller. rules validates on Form submit ({required: true, minLength: 3, email: true, min: 1, max: 100, pattern: "..."} or ["required", ...]).
 
 Notes:
 
@@ -58,9 +58,9 @@ root = Stack([Slider("budget", 0, 100, 5, "Budget", $budget), Text("Budget: " + 
 
 ## Stepper
 
-`Stepper(name: string, label?: string, min?: number, max?: number, step?: number, value?: $binding<number>)`
+`Stepper(name: string, label?: string, min?: number, max?: number, step?: number, value?: $binding<number>, rules?: Record<string, boolean | number | string> | string[])`
 
-A whole or decimal number with - and + buttons, for counts and small amounts. step defaults to 1; it starts at value, else min, else 0. Arrow keys step, Page Up/Down step by 10.
+A whole or decimal number with - and + buttons, for counts and small amounts. step defaults to 1; it starts at value, else min, else 0. Arrow keys step, Page Up/Down step by 10. rules validates on Form submit ({required: true, minLength: 3, email: true, min: 1, max: 100, pattern: "..."} or ["required", ...]).
 
 Count:
 
@@ -83,9 +83,9 @@ root = Stepper("offset", "Offset")
 
 ## DateInput
 
-`DateInput(name: string, label?: string, min?: string, max?: string, value?: $binding<string>)`
+`DateInput(name: string, label?: string, min?: string, max?: string, value?: $binding<string>, rules?: Record<string, boolean | number | string> | string[])`
 
-A date picker. value, min, and max are yyyy-mm-dd dates, and the answer is sent the same way.
+A date picker. value, min, and max are yyyy-mm-dd dates, and the answer is sent the same way. rules validates on Form submit ({required: true, minLength: 3, email: true, min: 1, max: 100, pattern: "..."} or ["required", ...]).
 
 Range:
 
@@ -131,9 +131,9 @@ root = Toggle("notify", "Notify me")
 
 ## Choice
 
-`Choice(name: string, options: (string | {label: string, value?: string, detail?: string})[], label?: string, multiple?: boolean, value?: $binding<string | string[]>)`
+`Choice(name: string, options: (string | {label: string, value?: string, detail?: string})[], label?: string, multiple?: boolean, value?: $binding<string | string[]>, rules?: Record<string, boolean | number | string> | string[])`
 
-Pick one option, or several with multiple true. Shown as pills, so keep options short; options are strings or {label, value?, detail?}; value defaults to label and is what is sent. For options that need a line of detail use Radio or CheckBoxGroup; for a long list use Select.
+Pick one option, or several with multiple true. Shown as pills, so keep options short; options are strings or {label, value?, detail?}; value defaults to label and is what is sent. For options that need a line of detail use Radio or CheckBoxGroup; for a long list use Select. rules validates on Form submit ({required: true, minLength: 3, email: true, min: 1, max: 100, pattern: "..."} or ["required", ...]).
 
 One:
 
@@ -149,9 +149,9 @@ root = Choice("days", ["Mon", "Tue", "Wed", "Thu", "Fri"], "Days", true, ["Mon",
 
 ## Radio
 
-`Radio(name: string, options: (string | {label: string, value?: string, detail?: string})[], label?: string, value?: $binding<string>)`
+`Radio(name: string, options: (string | {label: string, value?: string, detail?: string})[], label?: string, value?: $binding<string>, rules?: Record<string, boolean | number | string> | string[])`
 
-Pick exactly one option from a short column of radio buttons; options are strings or {label, value?, detail?}; value defaults to label and is what is sent, and detail shows under the option. Arrow keys move the pick.
+Pick exactly one option from a short column of radio buttons; options are strings or {label, value?, detail?}; value defaults to label and is what is sent, and detail shows under the option. Arrow keys move the pick. rules validates on Form submit ({required: true, minLength: 3, email: true, min: 1, max: 100, pattern: "..."} or ["required", ...]).
 
 With detail:
 
@@ -197,9 +197,9 @@ root = Checklist("todo", [], "Nothing to do")
 
 ## Select
 
-`Select(name: string, options: (string | {label: string, value?: string, detail?: string})[], label?: string, placeholder?: string, value?: $binding<string>)`
+`Select(name: string, options: (string | {label: string, value?: string, detail?: string})[], label?: string, placeholder?: string, value?: $binding<string>, rules?: Record<string, boolean | number | string> | string[])`
 
-Pick one option from a dropdown, good for long lists; options are strings or {label, value?, detail?}; value defaults to label and is what is sent. placeholder shows until a pick, default "Choose…".
+Pick one option from a dropdown, good for long lists; options are strings or {label, value?, detail?}; value defaults to label and is what is sent. placeholder shows until a pick, default "Choose…". rules validates on Form submit ({required: true, minLength: 3, email: true, min: 1, max: 100, pattern: "..."} or ["required", ...]).
 
 Region:
 

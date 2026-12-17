@@ -206,4 +206,152 @@ describe("runTool", () => {
     callRpc.mockResolvedValueOnce({ "env-1": { outcome: "unavailable", message: "gh not authenticated" } });
     await expect(runTool(fakeBb, { threadId: "t1", tool: "pull_request", args: {} })).rejects.toThrow("gh not authenticated");
   });
+
+  it("reads hosts and optional sibling plugin connectors with graceful fallback and redaction", async () => {
+    const hosts = await runTool({
+      sdk: {
+        hosts: {
+          list: async () => [{
+            id: "h1",
+            name: "workstation",
+            status: "connected",
+            type: "persistent",
+            kind: "desktop",
+            detectedKind: "desktop",
+            os: { family: "linux", id: "arch", idLike: ["arch"], name: "Omarchy", version: "1.0" },
+            lifecycle: { phase: "active", message: null, pendingLog: "", suspendedAt: null, teardown: null },
+            machineProviderId: null,
+            lastSeenAt: 1_700_000_000_000,
+          }],
+        },
+      },
+    } as never, { threadId: "t1", tool: "hosts", args: {} });
+    expect(hosts).toEqual({
+      hosts: [{
+        id: "h1",
+        name: "workstation",
+        status: "connected",
+        type: "persistent",
+        kind: "desktop",
+        os: "Omarchy",
+        phase: "active",
+        machineProviderId: null,
+        ephemeral: false,
+        lastSeenAt: "2023-11-14T22:13:20.000Z",
+      }],
+    });
+
+    const callRpc = vi.fn(async ({ pluginId, method, input, outputSchema }: { pluginId: string; method: string; input: unknown; outputSchema: { parse: (v: unknown) => unknown } }) => {
+      if (pluginId === "task-workspaces" && method === "read.list") {
+        return outputSchema.parse({
+          tasks: [{ id: "task_1", identifier: "ENG-42", title: "Ship Wave 5", status: "started", projectId: "proj_1", threadId: "t1", owner: { name: "Ada" }, mergePending: false }],
+          total: 1,
+          limit: 25,
+          offset: 0,
+          hasMore: false,
+        });
+      }
+      if (pluginId === "journal" && method === "read.list") {
+        return outputSchema.parse({
+          entries: [{ threadId: "t1", projectName: "oh-my-bb", title: "Wave 5", summary: "Built live connectors", category: "coding", outcome: "done", workStatus: "active", activeMs: 120_000, turnCount: 4, occurredAt: 1_700_000_000_000 }],
+          total: 1,
+          limit: 25,
+          offset: 0,
+          hasMore: false,
+          timeZone: "UTC",
+        });
+      }
+      if (pluginId === "traces" && method === "traces_thread") {
+        expect(input).toMatchObject({ threadId: "t_other", includeChildren: true, reveal: false });
+        return outputSchema.parse({
+          eventCount: 12,
+          summary: { elapsedMs: 500, activeMs: 420, counts: { tool: 2 }, timeMs: { model: 300, tool: 120 } },
+          tree: {
+            id: "root",
+            kind: "thread",
+            name: "Thread",
+            durationMs: 500,
+            status: "completed",
+            error: null,
+            start: 100,
+            end: 600,
+            input: "RAW_SECRET_INPUT",
+            children: [
+              { id: "c1", kind: "toolCall", name: "page_publish", durationMs: 80, status: "completed", error: null, start: 120, end: 200, output: "RAW_OUTPUT", children: [] },
+            ],
+          },
+        });
+      }
+      if (pluginId === "model-gateway" && method === "status.get") {
+        return outputSchema.parse({
+          accepting: true,
+          enabledAccountCount: 2,
+          inFlight: 1,
+          routing: { claude: true, codex: true },
+          capacityCooldowns: [{ provider: "claude", model: "opus", failures: 1, retryAt: 1_700_000_100_000 }],
+          hosts: [{ hubToken: "SHOULD_NOT_LEAK", id: "hub1" }],
+          accounts: [{ id: "acc1", provider: "claude", label: "Work Max", enabled: true, priority: 1, status: "ready", apiKey: "SECRET_KEY" }],
+        });
+      }
+      throw new Error(`Unexpected RPC ${pluginId}:${method}`);
+    });
+
+    const connectedBb = {
+      sdk: {
+        threads: { get: async () => ({ id: "t1", projectId: "proj_1" }) },
+        plugins: { callRpc },
+      },
+    } as never;
+
+    expect(await runTool(connectedBb, { threadId: "t1", tool: "tasks", args: {} })).toEqual({
+      available: true,
+      message: "",
+      total: 1,
+      hasMore: false,
+      tasks: [{ id: "task_1", identifier: "ENG-42", title: "Ship Wave 5", status: "started", owner: "Ada", projectId: "proj_1", threadId: "t1", mergePending: false }],
+    });
+
+    expect(await runTool(connectedBb, { threadId: "t1", tool: "journal", args: { limit: 10 } })).toEqual({
+      available: true,
+      message: "",
+      total: 1,
+      entries: [{ threadId: "t1", projectName: "oh-my-bb", title: "Wave 5", summary: "Built live connectors", category: "coding", outcome: "done", workStatus: "active", activeMs: 120_000, turnCount: 4, occurredAt: "2023-11-14T22:13:20.000Z" }],
+    });
+
+    const traceOut = await runTool(connectedBb, { threadId: "t1", tool: "trace", args: { threadId: "t_other", includeChildren: true } }) as Record<string, unknown>;
+    expect(traceOut).toMatchObject({
+      available: true,
+      eventCount: 12,
+      spans: [
+        { id: "root", kind: "thread", name: "Thread", durationMs: 500 },
+        { id: "c1", kind: "toolCall", name: "page_publish", durationMs: 80 },
+      ],
+    });
+    expect(JSON.stringify(traceOut)).not.toContain("RAW_SECRET_INPUT");
+    expect(JSON.stringify(traceOut)).not.toContain("RAW_OUTPUT");
+
+    const gatewayOut = await runTool(connectedBb, { threadId: "t1", tool: "gateway", args: {} }) as Record<string, unknown>;
+    expect(gatewayOut).toEqual({
+      available: true,
+      message: "",
+      accepting: true,
+      enabledAccountCount: 2,
+      inFlight: 1,
+      routing: { claude: true, codex: true },
+      capacityCooldowns: [{ provider: "claude", model: "opus", failures: 1, retryAt: 1_700_000_100_000 }],
+      accounts: [{ id: "acc1", provider: "claude", label: "Work Max", enabled: true, priority: 1, status: "ready" }],
+    });
+    expect(JSON.stringify(gatewayOut)).not.toContain("SHOULD_NOT_LEAK");
+    expect(JSON.stringify(gatewayOut)).not.toContain("SECRET_KEY");
+
+    const unavailableBb = {
+      sdk: {
+        threads: { get: async () => ({ id: "t1", projectId: "proj_1" }) },
+        plugins: { callRpc: async () => { throw new Error("Plugin not installed"); } },
+      },
+    } as never;
+    for (const tool of ["tasks", "journal", "trace", "gateway"] as const) {
+      expect(await runTool(unavailableBb, { threadId: "t1", tool, args: {} })).toMatchObject({ available: false });
+    }
+  });
 });

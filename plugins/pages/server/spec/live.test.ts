@@ -69,6 +69,8 @@ describe("createLiveStore", () => {
       expect(() => store.upsertPin({ threadId: "thr_1", pinKey: "pin-6", title: "Pin 6", code: 'root = Text("x")', pinnedBy: "user" })).toThrow(/At most 5/);
       expect(store.removePin("thr_1", "pin-1")).toBe(true);
       expect(store.listPins("thr_1")).toHaveLength(MAX_PINS_PER_THREAD - 1);
+      expect(store.getPin("thr_1", "pin-2")?.title).toBe("Pin 2");
+      expect(store.countPinsByThreads(["thr_1", "thr_empty"])).toEqual({ thr_1: MAX_PINS_PER_THREAD - 1 });
     } finally {
       db.close();
     }
@@ -149,6 +151,33 @@ describe("live RPCs, KV tools, and page_pin", () => {
       await harness.behavior.callRpc("pinCard", { threadId: "thr_a", pinKey: "board-2", title: "Second", code: 'root = Text("Two")' });
       const agentList = await harness.behavior.callAgentTool("page_pin", { action: "list" }, { threadId: "thr_a", projectId: "proj_test" });
       expect(JSON.parse(String(agentList)).pins).toHaveLength(2);
+
+      // Patch an existing card via mergeStatements while preserving untouched statements
+      await harness.behavior.callAgentTool("page_pin", {
+        action: "pin",
+        pinKey: "patchable",
+        title: "Patchable",
+        code: 'hdr = Heading("Keep me")\nbody = Text("v1")\nroot = Stack([hdr, body])',
+      }, { threadId: "thr_a", projectId: "proj_test" });
+      const patched = await harness.behavior.callAgentTool("page_pin", {
+        action: "patch",
+        pinKey: "patchable",
+        patch: 'body = Text("v2")',
+      }, { threadId: "thr_a", projectId: "proj_test" });
+      const patchedJson = JSON.parse(String(patched));
+      expect(patchedJson).toMatchObject({ outcome: "patched", pin: { pinKey: "patchable", title: "Patchable" } });
+      expect(patchedJson.pin.code).toContain('Heading("Keep me")');
+      expect(patchedJson.pin.code).toContain('Text("v2")');
+      expect(patchedJson.pin.code).not.toContain('Text("v1")');
+
+      const missingPatch = await harness.behavior.callAgentTool("page_pin", {
+        action: "patch",
+        pinKey: "missing-key",
+        patch: 'root = Text("nope")',
+      }, { threadId: "thr_a", projectId: "proj_test" });
+      expect(JSON.parse(String(missingPatch))).toMatchObject({ outcome: "invalid" });
+
+      await harness.behavior.callAgentTool("page_pin", { action: "unpin", pinKey: "patchable" }, { threadId: "thr_a", projectId: "proj_test" });
 
       await harness.behavior.callRpc("unpinCard", { threadId: "thr_a", pinKey: "board-2" });
       const afterUnpin = await harness.behavior.callAgentTool("page_pin", { action: "unpin", pinKey: "board" }, { threadId: "thr_a", projectId: "proj_test" });

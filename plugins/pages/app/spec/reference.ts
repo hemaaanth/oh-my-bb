@@ -4,7 +4,7 @@
 //   references/openui/<group>.md    exact signatures and examples for one group, read only when used
 import { GROUPS, specLibrary } from "./catalog.js";
 import { specTools } from "./tools.js";
-import { mathFunctions } from "./math.js";
+import { formatFunctions, mathFunctions } from "./math.js";
 
 const intro = `# Live UI in a reply (openui-lang)
 
@@ -51,11 +51,15 @@ Use one step directly, or Action([...]) for several steps in order:
 - @ToAssistant(message: string, context?: any) — send a message to the assistant.
 - @OpenUrl(url: string) — open an HTTP(S) link.
 - @OpenFile(path: string, startLine?: number, endLine?: number) — open a workspace file in BB's file preview (chat only).
+- @CopyText(text: string) — copy text to the user's clipboard (chat only).
+- @OpenPage(pageId: string, versionId?: string) — open a published BB page in the Pages viewer (chat only).
+- @OpenThread(threadId: string, split?: boolean) — navigate to another BB thread, optionally in a split pane (chat only).
+- @PinCard(title?: string) — pin this card to the thread header (chat only).
 - @Run(ref) — run a declared Query (re-fetch) or Mutation (\`kv_set\` / \`kv_delete\`).
 - @Set($variable, value) — update local UI state.
 - @Reset($variable) — restore local UI state to its declared default.
 
-Example: Button("Refresh", @Run(data)) where data is a declared Query, Button("Save", Action([@Run(save), @Run(data)])), or Button("Inspect", @OpenFile("src/app.ts", 42)).
+Example: Button("Refresh", @Run(data)) where data is a declared Query, Button("Save", Action([@Run(save), @Run(data)])), Button("Copy", @CopyText("text")), or Button("Inspect", @OpenFile("src/app.ts", 42)).
 KV mutations (\`kv_set\`, \`kv_delete\`) write thread or project KV inside BB only (64 KB max per value). Local state changes do not write to files.
 `;
     return section
@@ -68,7 +72,7 @@ KV mutations (\`kv_set\`, \`kv_delete\`) write thread or project KV inside BB on
   const groups = GROUPS.filter((group) => group.entries.length > 0);
   const index = groups.map((group) => `### ${group.name} (references/openui/${group.id}.md)\n\n${group.entries.map((entry) => `- ${entry.component.name}: ${entry.summary}`).join("\n")}`);
   const files: Record<string, string> = {
-    "openui.md": `${intro}\n${kept.join("\n").trim()}\n\n## Math functions\n\n${mathFunctions.map((fn) => `- \`@${fn.name}(${Object.keys(fn.params.shape).join(", ")})\`: ${fn.description}`).join("\n")}\n\n## Components\n\n${signatureNotes}\n\n${index.join("\n\n")}\n`,
+    "openui.md": `${intro}\n${kept.join("\n").trim()}\n\n## Formatting functions\n\n${formatFunctions.map((fn) => `- \`@${fn.name}(${Object.keys(fn.params.shape).join(", ")})\`: ${fn.description}`).join("\n")}\n\n## Math functions\n\n${mathFunctions.map((fn) => `- \`@${fn.name}(${Object.keys(fn.params.shape).join(", ")})\`: ${fn.description}`).join("\n")}\n\n## Components\n\n${signatureNotes}\n\n${index.join("\n\n")}\n`,
   };
   const components = specLibrary.toSpec().components;
   for (const group of groups) {

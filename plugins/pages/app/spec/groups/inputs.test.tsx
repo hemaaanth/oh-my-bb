@@ -141,4 +141,24 @@ describe("Form", () => {
     expect(boxes.map((box) => [(box as HTMLInputElement).checked, box.hasAttribute("disabled")])).toEqual([[true, true], [false, true], [true, true]]);
     expect(screen.getByRole("button", { name: "Sent" }).hasAttribute("disabled")).toBe(true);
   });
+
+  it("blocks Form submission when built-in rules fail and submits once corrected", async () => {
+    const events: ActionEvent[] = [];
+    const code = `root = Form("signup", [Input("name", "Name", "Ada", null, {required: true, minLength: 3}), Input("email", "Email", "a@b.co", null, ["required", "email"]), Select("plan", ["Free", "Pro"], "Plan", "Pick one", null, {required: true}), Stepper("seats", "Seats", 0, 10, 1, 1, {min: 2})], [Button("Create")])`;
+    render(<HostContext.Provider value={chat}><Renderer response={code} library={specLibrary} isStreaming={false} onAction={(event) => events.push(event)} /></HostContext.Provider>);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Create" }));
+    expect(events).toHaveLength(0);
+    expect(screen.getAllByRole("alert").map((el) => el.textContent)).toContain("Must be at least 2");
+    expect(screen.getAllByRole("alert").map((el) => el.textContent)).toContain("This field is required");
+
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Ada Lovelace" } });
+    fireEvent.change(screen.getByLabelText("Email"), { target: { value: "ada@example.com" } });
+    fireEvent.change(screen.getByLabelText("Plan"), { target: { value: "Pro" } });
+    fireEvent.click(screen.getByRole("button", { name: "Increase" }));
+
+    await waitFor(() => expect(screen.queryAllByRole("alert")).toEqual([]));
+    fireEvent.click(screen.getByRole("button", { name: "Create" }));
+    await waitFor(() => expect(events).toHaveLength(1));
+  });
 });

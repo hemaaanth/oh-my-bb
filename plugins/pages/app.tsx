@@ -1,8 +1,10 @@
 import { definePluginApp, experimental_lazy } from "@get-bb/plugin-sdk/app";
 import { APP_LANGUAGES, SPEC_LANGUAGES, TSX_APP_LANGUAGES } from "./render/spec-baked.js";
+import { ThreadBadges, useThreadSummaryCounts } from "./app/ThreadBadges.js";
 
 const PAGES_ICON = "pages/pages";
 const PANEL_ACTION_ID = "page";
+const PAGE_THREAD_TAB = { id: PANEL_ACTION_ID, context: { kind: "thread" as const }, availability: "action" as const };
 const LIBRARY_PATH = "pages";
 const ASK_RENDERER_ID = "page-ask";
 /** Must match CONFIRM_RENDERER_ID in app/share/SharePopover.tsx and server/share/index.ts. */
@@ -43,6 +45,12 @@ const LazyReplyHeader = experimental_lazy(() =>
 );
 const LazyPagesSettings = experimental_lazy(() =>
   import("./app/Settings.js").then((mod) => ({ default: mod.PagesSettings })),
+);
+const LazyHomepageSection = experimental_lazy(() =>
+  import("./app/HomepageSection.js").then((mod) => ({ default: mod.HomepageSection })),
+);
+const LazyOpenUiFileOpener = experimental_lazy(() =>
+  import("./app/OpenUiFileOpener.js").then((mod) => ({ default: mod.OpenUiFileOpener })),
 );
 
 function buildShowAsUiPrompt(snippet: string): string {
@@ -124,4 +132,36 @@ export default definePluginApp((app) => {
   });
   app.slots.experimental_messageMetadata({ id: "reply", placement: "above", component: LazyReplyHeader });
   app.slots.settingsSection({ id: "more", component: LazyPagesSettings });
+  app.slots.homepageSection({ id: "recent-pages", title: "Recent pages", component: LazyHomepageSection });
+  app.slots.fileOpener({ id: "openui-preview", title: "Pages OpenUI preview", extensions: ["openui"], component: LazyOpenUiFileOpener });
+  app.slots.experimental_threadRowMetadata({ id: "pages-counts", useData: useThreadSummaryCounts, component: ThreadBadges });
+  app.slots.commandPaletteAction({
+    id: "pages-open-library",
+    title: "Pages: Open library",
+    run({ navigate }) {
+      navigate.toPluginPanel(LIBRARY_PATH);
+    },
+  });
+  app.slots.commandPaletteAction({
+    id: "pages-open-panel",
+    title: "Pages: Open thread Pages panel",
+    isAvailable: ({ threadId }) => Boolean(threadId),
+    run({ threadId, panel }) {
+      if (!threadId) return;
+      panel.openTab({ tab: PAGE_THREAD_TAB, title: "Pages" });
+    },
+  });
+  app.slots.commandPaletteAction({
+    id: "pages-new-dashboard",
+    title: "Pages: Ask agent for interactive UI",
+    isAvailable: ({ threadId }) => Boolean(threadId),
+    async run({ threadId, sdk }) {
+      if (!threadId) return;
+      await sdk.threads.send({
+        threadId,
+        mode: "queue-if-active",
+        input: [{ type: "text", text: "Summarize the current work as a live Pages openui-lang dashboard.", mentions: [] }],
+      });
+    },
+  });
 });

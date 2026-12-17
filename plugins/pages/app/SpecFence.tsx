@@ -5,6 +5,7 @@ import {
   experimental_Icon as Icon,
   experimental_copyToClipboard,
   experimental_useAppPanel,
+  useBbNavigate,
   useRealtime,
   useRpc,
   useSdk,
@@ -12,6 +13,8 @@ import {
   type ExperimentalCodeFenceStatus,
 } from "@get-bb/plugin-sdk/app";
 import type { PagesRpc } from "../contract.js";
+import { ActivityMotion } from "./activity-motion.js";
+import { UUID } from "./directives.js";
 import { specLibrary } from "./spec/catalog.js";
 import { HostContext } from "./spec/host.js";
 import { SentContext } from "./spec/kit.js";
@@ -58,6 +61,14 @@ function cleanJson<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
 }
 
+async function copyTextToClipboard(text: string): Promise<void> {
+  try {
+    if (await experimental_copyToClipboard({ text })) return;
+  } catch { /* fall back to navigator clipboard */ }
+  if (!navigator.clipboard?.writeText) throw new Error("Clipboard is unavailable.");
+  await navigator.clipboard.writeText(text);
+}
+
 export type SpecCardProps = {
   code: string;
   language: string;
@@ -86,6 +97,7 @@ export function SpecCard({
   const sdk = useSdk();
   const rpc = useRpc<PagesRpc>();
   const panel = experimental_useAppPanel();
+  const navigate = useBbNavigate();
   const stateKey = `bb.pages.spec:${fenceKey}`;
   const host = useBbHost("chat", { threadId, blockKey: stateKey, appsReady: status === "closed" });
   const sentKey = `${stateKey}:sent`;
@@ -96,10 +108,12 @@ export function SpecCard({
   const [rootCard, setRootCard] = useState<"none" | "card" | "sunk" | "titled-card" | "titled-sunk">("none");
   const [queryIds, setQueryIds] = useState<string[]>([]);
   const [hasKvQueries, setHasKvQueries] = useState(false);
+  const [hasEventQueries, setHasEventQueries] = useState(false);
   const [pollSeconds, setPollSeconds] = useState<number | null>(null);
   const [paused, setPaused] = useState(false);
   const [refreshNonce, setRefreshNonce] = useState(0);
   const [refreshing, setRefreshing] = useState(false);
+  const [queryLoading, setQueryLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [renderEpoch, setRenderEpoch] = useState(0);
   const [showSource, setShowSource] = useState(false);
@@ -161,15 +175,19 @@ export function SpecCard({
     return () => { active = false; };
   }, [rpc, status, threadId, fenceKey, stateKey, sentKey]);
 
-  // Refresh live KV cards automatically when any mutation or tool updates KV state in this thread/project.
+  // Refresh live KV or thread/workspace-backed cards automatically when server realtime events arrive.
   useRealtime(REALTIME_CHANNEL, (payload) => {
-    if (!hasKvQueries || status !== "closed") return;
-    if (payload && typeof payload === "object" && "kind" in payload && payload.kind === "kv") {
+    if (status !== "closed" || !payload || typeof payload !== "object" || !("kind" in payload)) return;
+    if (payload.kind === "kv" && hasKvQueries) {
       const scope = "scope" in payload ? payload.scope : null;
       const scopeId = "scopeId" in payload ? payload.scopeId : null;
       if (scope === "project" || (scope === "thread" && scopeId === threadId)) {
         setRefreshNonce((n) => n + 1);
       }
+      return;
+    }
+    if (payload.kind === "thread-event" && hasEventQueries && !paused && visible) {
+      setRefreshNonce((n) => n + 1);
     }
   });
 
@@ -221,10 +239,16 @@ export function SpecCard({
     fields.current = formFields(result);
     const queries = result?.queryStatements ?? [];
     setQueryIds(queries.map((query) => query.statementId));
+    const EVENT_QUERY_TOOLS = new Set(["threads", "changes", "commits", "pull_request", "environments", "tasks", "journal", "trace", "hosts", "gateway"]);
     setHasKvQueries(queries.some((query) => {
       const ast = query.toolAST as { k?: string; v?: unknown } | null;
       const tool = ast?.k === "Str" ? ast.v : null;
       return tool === "kv_get" || tool === "kv_list";
+    }));
+    setHasEventQueries(queries.some((query) => {
+      const ast = query.toolAST as { k?: string; v?: unknown } | null;
+      const tool = ast?.k === "Str" ? String(ast.v) : "";
+      return EVENT_QUERY_TOOLS.has(tool);
     }));
     const intervals = queries
       .map((query) => {
@@ -291,14 +315,7 @@ export function SpecCard({
   const onCopy = useCallback(async () => {
     setError(null);
     try {
-      if (await experimental_copyToClipboard({ text: code })) {
-        setCopied(true);
-        return;
-      }
-    } catch { /* fall back to navigator clipboard */ }
-    try {
-      if (!navigator.clipboard?.writeText) throw new Error("Clipboard is unavailable.");
-      await navigator.clipboard.writeText(code);
+      await copyTextToClipboard(code);
       setCopied(true);
     } catch (cause) {
       setError(messageOf(cause, "Could not copy the source."));
@@ -342,6 +359,50 @@ export function SpecCard({
         .catch((cause: unknown) => setError(messageOf(cause, `Could not open ${path}.`)));
       return;
     }
+    if (event.type === "CopyText") {
+      const text = typeof event.params.text === "string" ? event.params.text : "";
+      setError(null);
+      copyTextToClipboard(text)
+        .then(() => setCopied(true))
+        .catch((cause: unknown) => setError(messageOf(cause, "Could not copy text.")));
+      return;
+    }
+    if (event.type === "OpenPage") {
+      const pageId = typeof event.params.pageId === "string" ? event.params.pageId.trim() : "";
+      const versionId = typeof event.params.versionId === "string" ? event.params.versionId.trim() : "";
+      if (!pageId) return;
+      if (UUID.test(pageId)) {
+        panel.openTab({
+          tab: PAGE_THREAD_TAB,
+          title: "Page",
+          params: {
+            pageId,
+            ...(UUID.test(versionId) ? { versionId } : {}),
+          },
+        });
+      } else {
+        navigate.toPluginPanel("pages", { subPath: pageId });
+      }
+      return;
+    }
+    if (event.type === "OpenThread") {
+      const targetThreadId = typeof event.params.threadId === "string" ? event.params.threadId.trim() : "";
+      if (!targetThreadId) return;
+      navigate.toThread(targetThreadId, event.params.split === true ? { split: true } : undefined);
+      return;
+    }
+    if (event.type === "PinCard") {
+      const rawTitle = typeof event.params.title === "string" ? event.params.title.trim() : "";
+      const pinTitle = rawTitle || resolveHeading();
+      setError(null);
+      const request = !hidePinAction && status === "closed"
+        ? pin({ pinKey: fenceKey, title: pinTitle, code, language: pinLanguage })
+        : threadId
+          ? rpc.call("pinCard", { threadId, pinKey: fenceKey, title: pinTitle, code, language: pinLanguage })
+          : Promise.resolve(undefined);
+      request.catch((cause: unknown) => setError(messageOf(cause, "Could not pin card.")));
+      return;
+    }
     if (event.type !== BuiltinActionType.ContinueConversation) return;
     const heading = card.current?.querySelector("h1, h2, h3, h4")?.textContent ?? undefined;
     const { text, context, quote } = replyParts(event, fields.current, heading);
@@ -360,7 +421,7 @@ export function SpecCard({
         mark(form, null);
         setError(messageOf(cause, "Could not send to the thread."));
       });
-  }, [sdk, host, threadId, fenceKey, mark]);
+  }, [sdk, rpc, host, panel, navigate, threadId, fenceKey, hidePinAction, status, pin, resolveHeading, code, pinLanguage, mark]);
 
   // A fence that ends without a root shows BB's code block. The Renderer stays mounted, so its state survives.
   const failed = !code.trim() || (status !== "streaming" && hasRoot === false);
@@ -390,7 +451,7 @@ export function SpecCard({
         onClick={onRefresh}
         className={`inline-flex h-full w-6 cursor-pointer items-center justify-center border-l border-border ${trailingMenu ? "" : "rounded-r-[5px]"} hover:bg-state-hover hover:text-foreground ${focusRing}`}
       >
-        <Icon name="ArrowReloadHorizontal" aria-hidden className={`size-3 ${refreshing ? "animate-spin" : ""}`} />
+        <ActivityMotion motion="spin" active={refreshing || queryLoading} icon="ArrowReloadHorizontal" aria-hidden className="size-3" />
       </button>
     </>
   );
@@ -488,6 +549,7 @@ export function SpecCard({
               toolProvider={tools}
               refreshNonce={refreshNonce}
               queryIds={queryIds}
+              onQueryLoadingChange={setQueryLoading}
             />
           </SentContext.Provider>
         </MotionBoundary>

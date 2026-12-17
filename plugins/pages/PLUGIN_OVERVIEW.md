@@ -47,7 +47,7 @@ Pages needs BB 0.46.1 or later and no setup. Sharing (a Here.now API key) and a
 Mapbox token are optional settings. Without a Mapbox token, maps fall back to
 OpenStreetMap tiles. The Share popover says when sharing is not set up. Pages does not require another BB plugin. If PR Review is installed separately,
 it can publish structured review documents and receive actions from their page
-menus. That integration remains inactive otherwise.
+menus. When `Query("tasks")`, `Query("journal")`, `Query("trace")`, or `Query("gateway")` is used in an interactive card, Pages performs lazy read-only RPC lookups to the optional `task-workspaces`, `journal`, `traces`, and `model-gateway` plugins only when queried (no startup probing, and with secrets/redaction preserved). Those integrations remain inactive otherwise.
 
 ## Free charts and legacy Highcharts note
 

@@ -95,6 +95,41 @@ export const RECIPES: readonly SpecRecipe[] = [
       'root = Stack([metric, copy, sched])',
     ].join("\n"),
   },
+  {
+    name: "Searchable filtered table",
+    when: "Filter rows live with a bound Input, @Filter, @Each, and formatting helpers.",
+    code: [
+      '$q = ""',
+      'items = [{name: "app.js", bytes: 42180, total: 128000}, {name: "vendor.js", bytes: 68400, total: 128000}, {name: "styles.css", bytes: 17420, total: 128000}]',
+      'filtered = @Filter(items, "name", "contains", $q)',
+      'rows = @Each(filtered, "r", [r.name, @FormatBytes(r.bytes), @Percent(r.bytes, r.total)])',
+      'summary = Stats([Stat("Matches", @Count(filtered)), Stat("Shown size", @FormatBytes(@Sum(@Each(filtered, "r", r.bytes))))])',
+      'root = Stack([Input("q", "Filter files", "Type e.g. .js", $q), summary, Table(["File", "Size", "Share"], rows)])',
+    ].join("\n"),
+  },
+  {
+    name: "Validated intake form",
+    when: "Validate fields on Form submit with built-in rules objects and string rule lists.",
+    code: [
+      '$name = ""',
+      '$owner = ""',
+      '$target = ""',
+      '$replicas = 2',
+      'root = Form("release", [Input("name", "Release name", "v1.0.0", $name, {required: true, minLength: 3}), Input("owner", "Owner email", "team@example.com", $owner, ["required", "email"]), Select("target", ["Staging", "Production"], "Environment", "Pick target", $target, {required: true}), Stepper("replicas", "Replicas", 1, 10, 1, $replicas, {min: 2})], [Button("Submit"), Button("Reset", @Reset([$name, $owner, $target, $replicas]), "secondary")])',
+    ].join("\n"),
+  },
+  {
+    name: "Live KV board with BB actions",
+    when: "Read shared KV state dynamically with polling, save via Mutation, and trigger BB actions.",
+    code: [
+      '$note = ""',
+      'board = Query("kv_list", {prefix: "board:"}, {items: []}, 15)',
+      'save = Mutation("kv_set", {key: "board:latest", value: {note: $note}})',
+      'rows = @Each(board.items, "entry", [entry.key, entry.value.note, @RelativeTime(entry.updatedAt)])',
+      'actions = Row([Button("Save note", Action([@Run(save), @Run(board), @Reset([$note])])), Button("Copy summary", @CopyText(@Join(["Items:", @Count(board.items)], " ")), "secondary"), Button("Pin board", @PinCard("Live KV board"), "secondary")])',
+      'root = Stack([Input("note", "New board note", "Add a note", $note), actions, Table(["Key", "Note", "Updated"], rows)])',
+    ].join("\n"),
+  },
 ];
 
 export function formatRecipes(): string {

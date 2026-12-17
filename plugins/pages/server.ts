@@ -18,6 +18,8 @@ import { definePageSettings } from "./server/settings.js";
 import { registerAuthoring } from "./server/spec/authoring.js";
 import { registerAsk } from "./server/spec/ask.js";
 import { registerPin } from "./server/spec/pin.js";
+import { createLiveStore } from "./server/spec/live-store.js";
+import { registerMentions } from "./server/mentions.js";
 
 /** The core (T1) half of the RPC contract. Share methods are registered by server/share (T4). */
 export const coreRpcContract = defineRpcContract({
@@ -34,6 +36,7 @@ export const coreRpcContract = defineRpcContract({
   sendFeedback: rpcContract.sendFeedback,
   submitForm: rpcContract.submitForm,
   sentForms: rpcContract.sentForms,
+  threadSummaryCounts: rpcContract.threadSummaryCounts,
 });
 
 export default function plugin(bb: BbPluginApi) {
@@ -41,6 +44,7 @@ export default function plugin(bb: BbPluginApi) {
   const db = bb.storage.database();
   bb.storage.migrate(db, [...PAGE_MIGRATIONS]);
   const store = createPageStore(db);
+  const liveStore = createLiveStore(db);
 
   // `sourceKey` lets a live ::inline-vis card refresh only when its own file becomes (or changes) a page.
   const publishChanged = (pageId: string, versionId?: string) => {
@@ -112,13 +116,50 @@ export default function plugin(bb: BbPluginApi) {
     sendFeedback: (input) => service.sendFeedback(input),
     submitForm: (input) => service.submitForm(input),
     sentForms: (input) => service.listSentForms(input),
+    threadSummaryCounts: ({ threadIds }) => {
+      const pageCounts = store.countPagesByThreads(threadIds);
+      const pinCounts = liveStore.countPinsByThreads(threadIds);
+      const counts: Record<string, { pages: number; pins: number }> = {};
+      for (const id of new Set([...Object.keys(pageCounts), ...Object.keys(pinCounts)])) {
+        const pages = pageCounts[id] ?? 0;
+        const pins = pinCounts[id] ?? 0;
+        if (pages > 0 || pins > 0) counts[id] = { pages, pins };
+      }
+      return { counts };
+    },
   });
   registerRoutes(bb, store);
   registerTools(bb, service, settings);
   registerAsk(bb);
+  registerMentions(bb, store, liveStore);
   const pinCommands = registerPin(bb);
   // BB allows one CLI registration; share, author, and pin commands join Pages here.
   registerPagesCli(bb, service, store, { ...share.cliCommands, ...registerAuthoring(bb), ...pinCommands });
+
+  // Debounced per-project realtime event push so live OpenUI cards update promptly when threads move.
+  const threadEventTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const queueThreadSignal = (thread: { id: string; projectId: string }) => {
+    const scopeKey = thread.projectId || thread.id;
+    const existing = threadEventTimers.get(scopeKey);
+    if (existing) clearTimeout(existing);
+    const timer = setTimeout(() => {
+      threadEventTimers.delete(scopeKey);
+      bb.realtime.publish(REALTIME_CHANNEL, {
+        kind: "thread-event",
+        threadId: thread.id,
+        projectId: thread.projectId,
+      });
+    }, 1000);
+    if (typeof timer === "object" && "unref" in timer) timer.unref();
+    threadEventTimers.set(scopeKey, timer);
+  };
+  for (const eventName of ["thread.created", "thread.active", "thread.idle", "thread.failed", "thread.archived"] as const) {
+    bb.events.on(eventName, ({ thread }) => queueThreadSignal(thread));
+  }
+  bb.onDispose(() => {
+    for (const timer of threadEventTimers.values()) clearTimeout(timer);
+    threadEventTimers.clear();
+  });
 
   try {
     // Open the old database with the host's own better-sqlite3 build; the plugin bundles no native module.

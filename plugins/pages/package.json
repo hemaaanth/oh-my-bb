@@ -48,7 +48,8 @@
     "branding": {
       "icon": "./assets/pages.svg",
       "experimental_icons": {
-        "pages": "./assets/pages.svg"
+        "pages": "./assets/pages.svg",
+        "page-badge": "./assets/page-badge.svg"
       }
     },
     "server": "./server.ts",

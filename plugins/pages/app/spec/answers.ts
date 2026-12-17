@@ -124,8 +124,22 @@ const INLINE_MAX = 120;
  */
 export function replyParts(event: ActionEvent, fields?: FormFields, heading?: string): ReplyParts {
   const full = messageFor(event, fields);
-  const withContext = (text: string, quote?: string): ReplyParts =>
-    ({ text, context: text === full ? null : `Reply to a card:\n${full}`, ...(quote ? { quote } : {}) });
+  const extra = event.params?.context;
+  let extraText = "";
+  if (extra !== undefined && extra !== null) {
+    let formatted: string;
+    if (typeof extra === "string") formatted = extra;
+    else {
+      try { formatted = JSON.stringify(extra, null, 2); }
+      catch { formatted = String(extra); }
+    }
+    extraText = `Context:\n${formatted}`;
+  }
+  const withContext = (text: string, quote?: string): ReplyParts => {
+    const baseContext = text === full ? null : `Reply to a card:\n${full}`;
+    const context = [baseContext, extraText].filter(Boolean).join("\n\n") || null;
+    return { text, context, ...(quote ? { quote } : {}) };
+  };
   const { quote, answer } = event.params ?? {};
   if (typeof quote === "string" && typeof answer === "string") return withContext(answer, quote);
   const { head, answers } = answersOf(event, fields);

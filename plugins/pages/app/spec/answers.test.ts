@@ -67,4 +67,23 @@ describe("reply text", () => {
     const decision = { humanFriendlyMessage: "Launch date? Nov 4", formName: "launch", params: { quote: "Launch date?", answer: "Nov 4" } } as never;
     expect(replyParts(decision)).toEqual({ text: "Nov 4", quote: "Launch date?", context: "Reply to a card:\nLaunch date? Nov 4" });
   });
+
+  it("forwards @ToAssistant context to agent-only context without cluttering the user bubble", () => {
+    const eventOnly = { humanFriendlyMessage: "Inspect deploy", params: { context: { deployId: "d-42", env: "prod" } } } as never;
+    expect(replyParts(eventOnly)).toEqual({
+      text: "Inspect deploy",
+      context: 'Context:\n{\n  "deployId": "d-42",\n  "env": "prod"\n}',
+    });
+    const withForm = {
+      humanFriendlyMessage: "Send",
+      formName: "f",
+      formState: { f: { check: { value: "yes" } } },
+      params: { context: "rollout-v2" },
+    } as never;
+    expect(replyParts(withForm, formFields(parsed))).toEqual({
+      text: "Yes, it shows",
+      quote: "Did it work?",
+      context: "Reply to a card:\nDid it work? Yes, it shows\n\nContext:\nrollout-v2",
+    });
+  });
 });

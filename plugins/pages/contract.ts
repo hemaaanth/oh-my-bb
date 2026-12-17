@@ -130,6 +130,7 @@ export type PageDetail = z.infer<typeof pageDetailSchema>;
 export const pageListItemSchema = z.object({
   page: pageSchema, version: versionSummarySchema, share: shareSchema.pick({ access: true, status: true, url: true }).nullable(), previewUrl: z.string(),
 }).strict();
+export type PageListItem = z.infer<typeof pageListItemSchema>;
 
 export const mutationResultSchema = pageDetailSchema.extend({
   /** Canonical chat directive, e.g. ::page{id="…" version="…"} */
@@ -280,6 +281,7 @@ export const rpcContract = defineRpcContract({
   listPins: { input: z.object({ threadId: z.string().min(1) }).strict(), output: z.object({ pins: z.array(pinSchema) }).strict() },
   pinCard: { input: z.object({ threadId: z.string().min(1), pinKey: pinKeySchema, title: titleSchema, code: z.string().min(1).max(100_000), language: z.enum(["openui-lang", "openui"]).default("openui-lang") }).strict(), output: pinSchema },
   unpinCard: { input: z.object({ threadId: z.string().min(1), pinKey: pinKeySchema }).strict(), output: z.object({ ok: z.literal(true) }).strict() },
+  threadSummaryCounts: { input: z.object({ threadIds: z.array(z.string().min(1)).max(500) }).strict(), output: z.object({ counts: z.record(z.string(), z.object({ pages: z.number().int().nonnegative(), pins: z.number().int().nonnegative() }).strict()) }).strict() },
   // T4
   getShare: { input: z.object({ pageId: uuid }).strict(), output: z.object({ configured: z.boolean(), share: shareSchema.nullable(), defaults: z.object({ access: accessSchema, allowedDomains: z.array(z.string()) }).strict() }).strict() },
   sharePage: { input: shareInputSchema, output: shareSchema },

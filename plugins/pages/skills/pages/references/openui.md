@@ -84,6 +84,12 @@ Use @-prefixed built-in functions (@Count, @Sum, @Avg, @Min, @Max, @Round) on Qu
 @Tau() — One full turn in radians, 2*pi.
 @Range(count: number) — Integers 0 through count-1. Count must be an integer from 0 to 2000.
 @Random(seed: number) — A deterministic pseudorandom number from 0 to 1 for a numeric seed.
+@FormatBytes(bytes: number) → string — Format byte count into human units such as B, KB, MB, or GB.
+@FormatDuration(ms: number) → string — Format milliseconds into human durations such as ms, s, m s, or h m.
+@Percent(part: number, total: number, decimals?: number) → string — Format part/total as a percentage string, with optional decimal places (0-4, default 1).
+@FormatNumber(value: number, decimals?: number) → string — Format a number with thousands separators and optional fixed decimal places.
+@RelativeTime(timestamp: string | number, now?: number) → string — Format an ISO timestamp or epoch ms relative to now (or optional reference epoch ms).
+@Join(items: any[], separator?: string) → string — Join an array into a string with an optional separator (default ", ").
 
 Builtins compose — output of one is input to the next:
 `@Count(@Filter(data.rows, "field", "==", "val"))` for KPIs/chart values, `@Round(@Avg(data.rows.score), 1)`, `@Each(data.rows, "item", Comp(item.field))` for per-item rendering.
@@ -134,11 +140,15 @@ Use one step directly, or Action([...]) for several steps in order:
 - @ToAssistant(message: string, context?: any) — send a message to the assistant.
 - @OpenUrl(url: string) — open an HTTP(S) link.
 - @OpenFile(path: string, startLine?: number, endLine?: number) — open a workspace file in BB's file preview (chat only).
+- @CopyText(text: string) — copy text to the user's clipboard (chat only).
+- @OpenPage(pageId: string, versionId?: string) — open a published BB page in the Pages viewer (chat only).
+- @OpenThread(threadId: string, split?: boolean) — navigate to another BB thread, optionally in a split pane (chat only).
+- @PinCard(title?: string) — pin this card to the thread header (chat only).
 - @Run(ref) — run a declared Query (re-fetch) or Mutation (`kv_set` / `kv_delete`).
 - @Set($variable, value) — update local UI state.
 - @Reset($variable) — restore local UI state to its declared default.
 
-Example: Button("Refresh", @Run(data)) where data is a declared Query, Button("Save", Action([@Run(save), @Run(data)])), or Button("Inspect", @OpenFile("src/app.ts", 42)).
+Example: Button("Refresh", @Run(data)) where data is a declared Query, Button("Save", Action([@Run(save), @Run(data)])), Button("Copy", @CopyText("text")), or Button("Inspect", @OpenFile("src/app.ts", 42)).
 KV mutations (`kv_set`, `kv_delete`) write thread or project KV inside BB only (64 KB max per value). Local state changes do not write to files.
 
 ## Available Tools
@@ -165,6 +175,16 @@ Use read-only tools with Query() (optional 4th arg: poll seconds >= 5) and `kv_s
   Save a JSON value (up to 64 KB) under a key for this thread or project. Use via Mutation().
 - kv_delete(key: string, scope?: "thread" | "project") → {ok: boolean, key: string, scope: string, deleted: boolean}
   Delete a saved key from this thread or project KV store. Use via Mutation().
+- hosts() → {hosts: {id: string, name: string, status: string, type: string, kind: string, os: string, phase: string, machineProviderId: string, ephemeral: boolean, lastSeenAt: string}[]}
+  List enrolled BB machines/hosts with online status, kind, OS, and lifecycle phase (no credentials).
+- tasks(status?: string, priority?: string, provider?: string, owner?: string, query?: string, allProjects?: boolean, limit?: number) → {available: boolean, message: string, total: number, hasMore: boolean, tasks: {id: string, identifier: string, title: string, status: string, owner: string, projectId: string, threadId: string, mergePending: boolean}[]}
+  List synced tasks from the optional Task Workspaces plugin (filter by status, priority, provider, owner, query, or allProjects).
+- journal(from?: string, to?: string, category?: string, lifecycle?: boolean, allProjects?: boolean, limit?: number) → {available: boolean, message: string, total: number, entries: {threadId: string, projectName: string, title: string, summary: string, category: string, outcome: string, workStatus: string, activeMs: number, turnCount: number, occurredAt: string}[]}
+  List work entries from the optional Journal plugin (filter by YYYY-MM-DD from/to, category, lifecycle, allProjects, or limit).
+- trace(threadId?: string, includeChildren?: boolean) → {available: boolean, message: string, eventCount: number, summary: any, spans: {id: string, kind: string, name: string, durationMs: number, status: string, error: string, start: number, end: number}[]}
+  Read redacted timing summary and flattened spans (max 50) for this thread (or threadId) from the optional Traces plugin.
+- gateway() → {available: boolean, message: string, accepting: boolean, enabledAccountCount: number, inFlight: number, routing: any, capacityCooldowns: object[], accounts: {id: string, provider: string, label: string, enabled: boolean, priority: number, status: string}[]}
+  Read non-secret routing summary, cooldowns, and account statuses from the optional Model Gateway plugin.
 
 ### Default values for Query results
 
@@ -179,6 +199,11 @@ Use these shapes as minimal Query defaults:
 - kv_list: `{"scope":"","items":[],"total":0}`
 - kv_set: `{"ok":false,"key":"","scope":"","updatedAt":""}`
 - kv_delete: `{"ok":false,"key":"","scope":"","deleted":false}`
+- hosts: `{"hosts":[]}`
+- tasks: `{"available":false,"message":"","total":0,"hasMore":false,"tasks":[]}`
+- journal: `{"available":false,"message":"","total":0,"entries":[]}`
+- trace: `{"available":false,"message":"","eventCount":0,"summary":null,"spans":[]}`
+- gateway: `{"available":false,"message":"","accepting":false,"enabledAccountCount":0,"inFlight":0,"routing":null,"capacityCooldowns":[],"accounts":[]}`
 
 CRITICAL: Use ONLY the tools listed above in Query() and Mutation() calls. Do NOT invent or guess tool names. If no tool supplies the requested data, explain the missing source. Use illustrative data only when explicitly labelled as an example.
 
@@ -204,6 +229,15 @@ Before finishing, walk your output and verify:
 3. Every Query result is referenced by at least one component.
 4. Every $binding appears in at least one component or expression.
 
+## Formatting functions
+
+- `@FormatBytes(bytes)`: Format byte count into human units such as B, KB, MB, or GB.
+- `@FormatDuration(ms)`: Format milliseconds into human durations such as ms, s, m s, or h m.
+- `@Percent(part, total, decimals)`: Format part/total as a percentage string, with optional decimal places (0-4, default 1).
+- `@FormatNumber(value, decimals)`: Format a number with thousands separators and optional fixed decimal places.
+- `@RelativeTime(timestamp, now)`: Format an ISO timestamp or epoch ms relative to now (or optional reference epoch ms).
+- `@Join(items, separator)`: Join an array into a string with an optional separator (default ", ").
+
 ## Math functions
 
 - `@Sin(x)`: Sine of x radians.
@@ -228,7 +262,7 @@ Before finishing, walk your output and verify:
 ## Components
 
 Arguments marked with ? are optional. Sub-components can be inline or referenced; prefer references for better streaming.
-Props typed `ActionExpression` accept one @step, or Action([@steps...]) for several. See the Action section for available steps (@Run, @ToAssistant, @OpenUrl, @Set, @Reset, @OpenFile).
+Props typed `ActionExpression` accept one @step, or Action([@steps...]) for several. See the Action section for available steps (@Run, @ToAssistant, @OpenUrl, @Set, @Reset, @OpenFile, @CopyText, @OpenPage, @OpenThread, @PinCard).
 Props marked `$binding<type>` accept a `$variable` reference for two-way binding.
 
 ### Layout (references/openui/layout.md)

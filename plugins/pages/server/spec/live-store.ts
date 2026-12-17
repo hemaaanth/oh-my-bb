@@ -195,6 +195,27 @@ export function createLiveStore(db: Database.Database) {
       return selectPins.all(threadId).map(toPin);
     },
 
+    getPin(threadId: string, pinKey: string): PinnedCard | null {
+      const row = selectPin.get(threadId, pinKey);
+      return row ? toPin(row) : null;
+    },
+
+    countPinsByThreads(threadIds: readonly string[]): Record<string, number> {
+      const counts: Record<string, number> = {};
+      const clean = [...new Set(threadIds.filter((id) => typeof id === "string" && id.length > 0))];
+      for (let i = 0; i < clean.length; i += 200) {
+        const batch = clean.slice(i, i + 200);
+        const placeholders = batch.map(() => "?").join(", ");
+        const rows = db
+          .prepare<string[], { thread_id: string; n: number }>(
+            `SELECT thread_id, COUNT(*) AS n FROM page_pins WHERE thread_id IN (${placeholders}) GROUP BY thread_id`,
+          )
+          .all(...batch);
+        for (const row of rows) counts[row.thread_id] = row.n;
+      }
+      return counts;
+    },
+
     upsertPin(input: { threadId: string; pinKey: string; title: string; code: string; language?: "openui-lang" | "openui"; pinnedBy: "user" | "agent" }): PinnedCard {
       const existing = selectPin.get(input.threadId, input.pinKey);
       if (!existing && (countPins.get(input.threadId)?.n ?? 0) >= MAX_PINS_PER_THREAD) {
@@ -221,3 +242,5 @@ export function createLiveStore(db: Database.Database) {
     },
   };
 }
+
+export type LiveStore = ReturnType<typeof createLiveStore>;
