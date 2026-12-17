@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { setTimeout as wait } from "node:timers/promises";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type Database from "better-sqlite3";
 import type { Store } from "./channels/store";
@@ -145,7 +146,7 @@ export function createAgentDms(bb: BbPluginApi, db: Database.Database, profiles:
         || (execution !== null && execution.model !== agentModelId(profile.id)) || thread.projectId !== row.projectId)
         throw new Error("The agent DM thread identity does not match its reservation.");
       if (thread.archivedAt !== null) await bb.sdk.threads.unarchive({ threadId: row.threadId });
-      await pinModel(row.threadId, profile.id);
+      if (execution?.model !== agentModelId(profile.id)) await pinModel(row.threadId, profile.id);
       return { threadId: row.threadId };
     }
     if (row.spawnStartedAt) {
@@ -207,13 +208,35 @@ export function createAgentDms(bb: BbPluginApi, db: Database.Database, profiles:
     async restoreArchived(signal) {
       const rows = db.prepare("SELECT profile_id AS profileId, thread_id AS threadId FROM agent_dms WHERE state = 'ready'")
         .all() as Array<{ profileId: string; threadId: string }>;
+      const isTransientError = (error: unknown): boolean => {
+        const status = (error as { status?: unknown } | null)?.status;
+        if (status === 502 || status === 503 || status === 504) return true;
+        const text = error instanceof Error ? error.message : String(error);
+        return /\b(502|503|504)\b|fetch failed|ECONNRESET|ECONNREFUSED|ETIMEDOUT|temporarily unavailable/iu.test(text);
+      };
+      const restoreOnce = async (row: { profileId: string; threadId: string }) => {
+        await restore(row.threadId);
+        if (profiles.getProfile(row.profileId).showInSidebar) await allocate(row.profileId);
+      };
       for (const row of rows) {
         if (signal?.aborted) return;
-        try {
-          await restore(row.threadId);
-          if (profiles.getProfile(row.profileId).showInSidebar) await allocate(row.profileId);
+        const backoffs = [500, 1500];
+        let lastError: unknown = null;
+        for (let attempt = 0; attempt <= backoffs.length; attempt += 1) {
+          if (signal?.aborted) return;
+          try {
+            await restoreOnce(row);
+            lastError = null;
+            break;
+          } catch (error) {
+            lastError = error;
+            if (!isTransientError(error) || attempt === backoffs.length) break;
+            await wait(backoffs[attempt]!, undefined, { signal }).catch(() => undefined);
+          }
         }
-        catch (error) { bb.log.warn(`Could not restore agent DM ${row.profileId}: ${String(error)}`); }
+        if (lastError !== null && !signal?.aborted) {
+          bb.log.warn(`Could not restore agent DM ${row.profileId}: ${String(lastError)}`);
+        }
       }
     },
     async archived(threadId) {

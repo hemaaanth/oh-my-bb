@@ -365,4 +365,34 @@ describe("permanent agent DMs", () => {
       expect(x.spawn).toHaveBeenCalledTimes(1);
     } finally { await x.harness.lifecycle.dispose(); }
   });
+
+  it("skips redundant model pin updates on ready DMs and retries transient 503 restore errors", async () => {
+    const x = await setup();
+    try {
+      const profile = await x.save("Atlas");
+      const first = await x.open(profile.id);
+      x.update.mockClear();
+      await x.open(profile.id);
+      expect(x.update).not.toHaveBeenCalled();
+
+      let getAttempts = 0;
+      const baseGet = x.harness.sdk.stub;
+      void baseGet;
+      const originalThread = x.threads.get(first.threadId)!;
+      x.threads.set(first.threadId, { ...originalThread, archivedAt: Date.now() });
+      const origGet = (await import("vitest")).vi.fn(async ({ threadId }: { threadId: string }) => {
+        getAttempts += 1;
+        if (getAttempts === 1) throw Object.assign(new Error("HTTP 503 Service Unavailable"), { status: 503 });
+        return x.threads.get(threadId)!;
+      });
+      x.harness.sdk.stub("threads.get", origGet as never);
+      const db = x.bb.storage.database();
+      const store = await Store.create(x.bb, db);
+      const profiles = await createProfiles(x.bb, db, store);
+      const dms = createAgentDms(x.bb, db, profiles, store);
+      await dms.restoreArchived();
+      expect(getAttempts).toBeGreaterThanOrEqual(2);
+      expect(x.unarchive).toHaveBeenCalledWith({ threadId: first.threadId });
+    } finally { await x.harness.lifecycle.dispose(); }
+  });
 });
