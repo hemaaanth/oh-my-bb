@@ -15,8 +15,8 @@ export function ChannelList() {
     .sort((left, right) => Number(!!right.pinned) - Number(!!left.pinned) || right.updatedAt - left.updatedAt);
 
   return (
-    <main className="h-full overflow-auto px-6 py-5">
-      <div className="mx-auto w-full max-w-3xl space-y-4">
+    <main className="h-full overflow-auto px-4 py-5">
+      <div className="mx-auto w-full max-w-[760px] space-y-4">
         <div className="flex min-h-8 items-center justify-between gap-3">
           <label className="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
             <input className="size-3.5 accent-foreground" type="checkbox" checked={showArchived} onChange={(event) => setShowArchived(event.target.checked)} />
@@ -82,9 +82,9 @@ export function CreateChannel() {
   const [error, setError] = useState<string | null>(null);
 
   return (
-    <main className="h-full overflow-auto px-6 py-5">
+    <main className="h-full overflow-auto px-4 py-5">
       <form
-        className="mx-auto w-full max-w-xl space-y-6"
+        className="mx-auto w-full max-w-[760px] space-y-6"
         onSubmit={async (event) => {
           event.preventDefault();
           if (pending) return;

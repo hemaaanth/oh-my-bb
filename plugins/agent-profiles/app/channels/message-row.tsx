@@ -1,5 +1,9 @@
 import { useEffect, useRef, useState } from "react";
-import { experimental_Icon as Icon, useBbNavigate } from "@get-bb/plugin-sdk/app";
+import {
+  experimental_copyToClipboard,
+  experimental_Icon as Icon,
+  useBbNavigate,
+} from "@get-bb/plugin-sdk/app";
 import type { ChannelAgent, Job, Reaction, RoomMessage } from "../../server/channels/contract";
 import { ChannelAttachments } from "../shared/channel-attachments";
 import { IconActionTooltip, Menu, ReactionPicker } from "../shared/channel-controls";
@@ -303,7 +307,8 @@ export function MessageRow({
           onReact={onReact}
           onReply={onReply}
           onCopy={() => {
-            void navigator.clipboard.writeText(message.text).then(() => {
+            void experimental_copyToClipboard({ text: message.text }).then((ok) => {
+              if (!ok) return;
               setCopied(true);
               window.setTimeout(() => setCopied(false), 1500);
             });
