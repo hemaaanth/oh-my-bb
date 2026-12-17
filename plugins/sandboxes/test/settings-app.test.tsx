@@ -78,7 +78,7 @@ it("removes stale retry eligibility when the real observer re-reads an expired s
     hosts: { get: async () => makeHostResponse({ id: "host", name: "Fixture", machineProviderId: "sandbox-daytona" }) },
     plugins: { callRpc: async ({ method, input, outputSchema }) => {
       let result: unknown;
-      if (method === "startPrepare") { starts++; result = { jobId }; }
+      if (method === "environment_startPrepare") { starts++; result = { jobId }; }
       else {
         const request = jobRequest.parse(input);
         result = phase === "retryable"

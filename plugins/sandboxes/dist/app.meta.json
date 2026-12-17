@@ -9,7 +9,6 @@
     "pluginSdkVersion": "0.6.255"
   },
   "runtimeSlots": [
-    "classVarianceAuthority",
     "clsx",
     "jsxRuntime",
     "pluginSdkApp",
@@ -18,18 +17,27 @@
     "tailwindMerge"
   ],
   "chunks": [
-    "chunks/chunk-C44EEO6F.js",
-    "chunks/chunk-IX3X7NQI.js",
-    "chunks/chunk-SDAUMVQG.js",
+    "chunks/chunk-2JKLG6BT.js",
+    "chunks/chunk-4SWRUDWX.js",
+    "chunks/chunk-AI2UDK46.js",
+    "chunks/chunk-AXSQ2YUL.js",
+    "chunks/chunk-EAIO7AXW.js",
+    "chunks/chunk-GVPXXJGI.js",
     "chunks/chunk-SL6UNAZX.js",
-    "chunks/chunk-XSJBRBOC.js"
+    "chunks/chunk-V4H3MAC3.js",
+    "chunks/chunk-XE6OSE2L.js",
+    "chunks/chunk-YBO7HP6A.js",
+    "chunks/chunk-Z4U7FPZ6.js"
   ],
   "entryChunks": [
-    "chunks/chunk-IX3X7NQI.js",
-    "chunks/chunk-SL6UNAZX.js",
-    "chunks/chunk-XSJBRBOC.js"
+    "chunks/chunk-2JKLG6BT.js",
+    "chunks/chunk-4SWRUDWX.js",
+    "chunks/chunk-AXSQ2YUL.js",
+    "chunks/chunk-EAIO7AXW.js",
+    "chunks/chunk-SL6UNAZX.js"
   ],
   "chunkRuntimeSlots": [
+    "classVarianceAuthority",
     "radixDialog",
     "reactDom"
   ]

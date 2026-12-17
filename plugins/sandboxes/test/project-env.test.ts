@@ -15,7 +15,7 @@ function setup(pollMs = 1) {
   let loseStart = false;
   const call = vi.fn(async ({ method, input, outputSchema }: { method: string; input?: unknown; outputSchema?: unknown }) => {
     let raw: unknown;
-    if (method === "startPrepare") {
+    if (method === "environment_startPrepare") {
       raw = { jobId: ids[starts++] };
       if (loseStart) throw new Error("Synthetic lost start response");
     } else {
@@ -145,7 +145,7 @@ it("does not persist a late source observation after its observer is disposed", 
   test.setResult(() => gate);
   await begin(test, "running");
   const oldOperation = test.observer.reconcile(thread.id);
-  await vi.waitFor(() => expect(test.call.mock.calls.filter(([request]) => request.method === "preparationOutcomeV1")).toHaveLength(2));
+  await vi.waitFor(() => expect(test.call.mock.calls.filter(([request]) => request.method === "environment_preparationOutcomeV1")).toHaveLength(2));
   await test.reload();
   test.setResult((id: string) => ({ schemaVersion: 1, jobId: id, state: "unknown", retryable: false, reason: "job_unavailable" }));
   await begin(test, "unknown");
@@ -159,7 +159,7 @@ it("returns a bounded same-job refresh while the background observer is polling"
   const test = setup(10_000);
   test.setResult((id: string) => ({ schemaVersion: 1, jobId: id, state: "running", retryable: false, reason: "in_progress" }));
   await begin(test, "running");
-  await vi.waitFor(() => expect(test.call.mock.calls.filter(([request]) => request.method === "preparationOutcomeV1")).toHaveLength(1));
+  await vi.waitFor(() => expect(test.call.mock.calls.filter(([request]) => request.method === "environment_preparationOutcomeV1")).toHaveLength(1));
   test.setResult((id: string) => outcome(id));
   const refreshed = await Promise.race([
     Promise.all([test.observer.reconcile(thread.id), test.observer.reconcile(thread.id)]),
@@ -169,7 +169,7 @@ it("returns a bounded same-job refresh while the background observer is polling"
     expect.objectContaining({ state: "not-ready", jobId: ids[0], retryable: true, sourceVersion: 1 }),
     expect.objectContaining({ state: "not-ready", jobId: ids[0], retryable: true, sourceVersion: 1 }),
   ]);
-  expect(test.call.mock.calls.filter(([request]) => request.method === "preparationOutcomeV1")).toHaveLength(2);
+  expect(test.call.mock.calls.filter(([request]) => request.method === "environment_preparationOutcomeV1")).toHaveLength(2);
   expect(test.starts).toBe(1);
 });
 

@@ -54,4 +54,26 @@ describe("sandbox runtime environment", () => {
     expect(await callbacks.get("agents")!({ hostId: "host_local" })).toEqual([]);
     expect(call).not.toHaveBeenCalled();
   });
+
+  it("skips disconnected or non-active sandbox hosts without probing runtimeEnvironment", async () => {
+    const disconnected = setup();
+    (disconnected.bb.sdk.hosts.get as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      machineProviderId: "sandbox-daytona",
+      status: "disconnected",
+      lifecycle: { phase: "active" },
+    });
+    await registerRuntimeEnvironment(disconnected.bb);
+    expect(await disconnected.callbacks.get("agents")!({ hostId: "host_off" })).toEqual([]);
+    expect(disconnected.call).not.toHaveBeenCalled();
+
+    const suspended = setup();
+    (suspended.bb.sdk.hosts.get as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      machineProviderId: "sandbox-daytona",
+      status: "connected",
+      lifecycle: { phase: "suspended" },
+    });
+    await registerRuntimeEnvironment(suspended.bb);
+    expect(await suspended.callbacks.get("agents")!({ hostId: "host_sleeping" })).toEqual([]);
+    expect(suspended.call).not.toHaveBeenCalled();
+  });
 });

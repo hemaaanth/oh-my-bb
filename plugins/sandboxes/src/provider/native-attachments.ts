@@ -70,8 +70,8 @@ export function createNativeAttachments(
 
   const workspaceSelection = (target: NativeTarget) =>
     bb.sdk.plugins.callRpc({
-      pluginId: "project-environments",
-      method: "workspaceSelection",
+      pluginId: "projects",
+      method: "environment_workspaceSelection",
       input: {
         projectId: target.projectId,
         hostId: target.hostId,

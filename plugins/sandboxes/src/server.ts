@@ -904,7 +904,7 @@ export default async function plugin(bb: BbPluginApi) {
     const projectEnvironmentSnapshot = async () => {
       await requireIntegration("projectEnvironments");
       return bb.sdk.plugins.callRpc({
-        pluginId: "project-environments", method: "snapshot", input: null,
+        pluginId: "projects", method: "environment_snapshot", input: null,
         outputSchema: projectEnvironmentSnapshotSchema,
       });
     };

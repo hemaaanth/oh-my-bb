@@ -104,3 +104,25 @@ describe("sandbox Info section", () => {
     expect(slot.inspection.rpcCalls).toHaveLength(1);
   });
 });
+
+describe("sandbox thread context card row", () => {
+  it("hides local threads and shows provider + state for managed threads", async () => {
+    const cardRow = app.threadContextCardRows.find(({ id }) => id === "sandbox")!;
+    expect(cardRow.group).toBe("2_environment");
+    expect(cardRow.order).toBe(10);
+
+    const local = renderSlot(cardRow, props, {
+      rpc: { threadResources: () => ({ managed: false }) } as never,
+    });
+    await act(async () => {});
+    expect(local.container.textContent).toBe("");
+    local.unmount();
+
+    const managed = renderSlot(cardRow, props, {
+      rpc: { threadResources: () => remote() } as never,
+    });
+    const row = await managed.findByTestId("bb-thread-context-card-row");
+    expect(row.textContent).toContain("Daytona sandbox");
+    expect(row.textContent).toContain("Running · 4 cores");
+  });
+});

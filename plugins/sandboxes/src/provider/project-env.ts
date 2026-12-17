@@ -77,7 +77,7 @@ export function registerNativeProjectEnvironmentSync(
   };
   const sourceOutcome = async (jobId: string) => {
     const outcome = await bb.sdk.plugins.callRpc({
-      pluginId: "project-environments", method: "preparationOutcomeV1", input: { jobId }, outputSchema: preparationOutcomeV1Schema,
+      pluginId: "projects", method: "environment_preparationOutcomeV1", input: { jobId }, outputSchema: preparationOutcomeV1Schema,
     });
     if (outcome.jobId !== jobId) throw new Error("Credentials outcome refers to another job");
     return outcome;
@@ -119,7 +119,7 @@ export function registerNativeProjectEnvironmentSync(
       if (mode === "reconcile" && !previous?.jobId) throw new Error("No source-owned job identity to re-observe; do not replay setup");
       if (mode === "observe" && previous && previous.state !== "running") return previous;
       if (!await enabled()) return { state: "not-required", jobId: null, reason: "Credentials integration is off", retryable: false };
-      const sourceRunning = await deps.isPluginRunning("project-environments");
+      const sourceRunning = await deps.isPluginRunning("projects");
       controller.signal.throwIfAborted();
       if (!sourceRunning) {
         const result: Observation = { state: "pending", jobId: previous?.jobId ?? null, reason: "Credentials is not running", retryable: false };
@@ -145,7 +145,7 @@ export function registerNativeProjectEnvironmentSync(
         try {
           controller.signal.throwIfAborted();
           const job = await bb.sdk.plugins.callRpc({
-            pluginId: "project-environments", method: "startPrepare",
+            pluginId: "projects", method: "environment_startPrepare",
             input: { projectId: target.environment.projectId, hostId: target.environment.hostId, workspacePath: target.environment.path, strict: false },
             outputSchema: startedPreparationSchema,
           });

@@ -14,6 +14,7 @@ export function registerRuntimeEnvironment(bb: BbPluginApi) {
       const machine = await bb.sdk.hosts.get({ hostId });
       const provider = sandboxProviderValues.find(value => machine.machineProviderId === `sandbox-${value}`);
       if (!provider) return [];
+      if ((machine.status !== undefined && machine.status !== "connected") || (machine.lifecycle && machine.lifecycle.phase !== "active")) return [];
       const environment = await host.call("runtimeEnvironment", null, { hostId });
       // BB core starts the daemon, not the image entrypoint, so agents never see
       // the entrypoint's IS_SANDBOX. Supply it here so agents know where they run.
