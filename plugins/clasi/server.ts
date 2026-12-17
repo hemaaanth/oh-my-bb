@@ -434,11 +434,13 @@ export default async function plugin(bb: BbPluginApi) {
   });
 
   bb.agents.configure((context) => {
-    const projectScope = projectScopeRef(context.project);
-    rememberScope(db, projectScope, context.project.name, null);
+    const projectScope = context.project ? projectScopeRef(context.project) : null;
+    if (projectScope && context.project) {
+      rememberScope(db, projectScope, context.project.name, null);
+    }
     const scopes: ScopeRef[] = [
       { type: "global", id: "global" },
-      projectScope,
+      ...(projectScope ? [projectScope] : []),
     ];
     if (context.environment) {
       const environmentScope: ScopeRef = { type: "environment", id: context.environment.id };
@@ -446,7 +448,7 @@ export default async function plugin(bb: BbPluginApi) {
         db,
         environmentScope,
         context.environment.name ?? context.environment.branchName ?? context.environment.id,
-        projectScope.id,
+        projectScope?.id ?? null,
       );
       scopes.push(environmentScope);
     }

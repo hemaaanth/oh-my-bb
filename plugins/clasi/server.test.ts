@@ -796,3 +796,24 @@ test("hostless threads (environment: null) receive global and project scopes wit
   assert.deepEqual(resolved.skills, ["clasi"]);
   assert.equal(resolved.tools.length, 6);
 });
+
+test("projectless threads (project: null) receive global scope without throwing", async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: "clasi", agentSkillIds: ["clasi"] });
+  await plugin(bb);
+  await harness.behavior.callRpc("saveContext", {
+    scope: { type: "global", id: "global" },
+    logicalKey: "global-rule", kind: "fact", value: "Always write tests.", priority: 60,
+  });
+
+  const projectlessConfiguration = {
+    ...makePluginAgentConfigurationContext(configuration),
+    project: null,
+    environment: null,
+    host: null,
+  };
+
+  const resolved = await harness.behavior.resolveAgentConfiguration(projectlessConfiguration as never);
+  assert.match(resolved.instructions!, /global-rule: Always write tests\./);
+  assert.deepEqual(resolved.skills, ["clasi"]);
+  assert.equal(resolved.tools.length, 6);
+});
