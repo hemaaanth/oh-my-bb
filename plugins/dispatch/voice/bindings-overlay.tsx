@@ -3,8 +3,8 @@
 // call engine, and passes the realtime channels to the call controller.
 
 import { installPodcast, podcastEngine } from "./podcast/controller.js";
-import { PODCAST_ROSTER_CHANNEL, PODCAST_SPEECH_CHANNEL, type PodcastSpeech } from "@/shared/podcast.js";
-import type { PodcastContract } from "@/shared/podcast.js";
+import { PODCAST_ROSTER_CHANNEL, PODCAST_SPEECH_CHANNEL } from "@/shared/podcast-constants.js";
+import type { PodcastContract, PodcastSpeech } from "@/shared/podcast.js";
 import { useEffect } from "react";
 import { useBbNavigate, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import type { AgentCommandPayload, CallControlPayload, Presence, RpcContract, ThreadNoticePayload } from "@/shared/contract.js";

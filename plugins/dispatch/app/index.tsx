@@ -1,7 +1,7 @@
 // Dispatch app registrations. P2 owns the call surfaces here; the settings
 // sections and the console body belong to P4, and this file only calls into
 // them.
-import { definePluginApp, type PluginNavPanelProps } from "@get-bb/plugin-sdk/app";
+import { definePluginApp, experimental_lazy } from "@get-bb/plugin-sdk/app";
 import { BindingsOverlay } from "@/voice/bindings-overlay.js";
 import { isCallActive, callStore } from "@/voice/call-store.js";
 import { deviceProfile } from "@/voice/device-profile.js";
@@ -10,16 +10,18 @@ import { matchesKeydown } from "@/voice/hotkeys.js";
 import { prefsStore } from "@/voice/preferences.js";
 import "./app.css";
 import { ComposerHook } from "./composer-hook.js";
-import { ConsolePanel, useConsoleNavBadge } from "./console/index.js";
-import { ConsoleStatusOverlay } from "./console/presence.js";
-import { ViewsDrawer } from "./drawer/views-drawer.js";
+import { ConsoleStatusOverlay, useConsoleNavBadge } from "./console/presence.js";
 import { COMMANDS, COMPOSER, CONTENT_SCRIPTS, ICON, NAV_PANEL, OVERLAYS, SIDEBAR_FOOTER_PET, VIEWS_PANEL_ACTION, VIEWS_TAB } from "./ids.js";
 import { PET_ICON, PetIcon, FooterControls } from "./pet/pet.js";
 import { PointerGhostOverlay } from "./pointer-ghost/overlay.js";
 import { registerSettingsSections } from "./settings/index.js";
 
-/** The console reads `subPath` for the calls list or one call's transcript. */
-const Console = ({ subPath }: PluginNavPanelProps) => <ConsolePanel subPath={subPath} />;
+const LazyConsolePanel = experimental_lazy(() =>
+  import("./console/index.js").then((module) => ({ default: module.ConsolePanel })),
+);
+const LazyViewsDrawer = experimental_lazy(() =>
+  import("./drawer/views-drawer.js").then((module) => ({ default: module.ViewsDrawer })),
+);
 
 /** Run the saved shortcuts (SPEC §6.6). A recorder or another handler that took the key wins. */
 function onHotkey(event: KeyboardEvent) {
@@ -59,7 +61,7 @@ export default definePluginApp((app) => {
   app.slots.navPanel({
     ...NAV_PANEL,
     icon: ICON,
-    component: Console,
+    component: LazyConsolePanel,
     experimental_useBadge: useConsoleNavBadge,
   });
   if (mobile) {
@@ -70,7 +72,7 @@ export default definePluginApp((app) => {
       title: VIEWS_TAB.title,
       icon: ICON,
       layout: "flush",
-      component: ViewsDrawer,
+      component: LazyViewsDrawer,
     });
     app.slots.experimental_tab({
       context: { kind: "thread" },
@@ -79,7 +81,7 @@ export default definePluginApp((app) => {
       title: VIEWS_PANEL_ACTION.title,
       icon: ICON,
       layout: "flush",
-      component: ViewsDrawer,
+      component: LazyViewsDrawer,
     });
   }
 

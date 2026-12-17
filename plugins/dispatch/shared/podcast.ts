@@ -1,10 +1,9 @@
 import type { PluginRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { deviceProfileSchema } from "./contract.js";
+import { PODCAST_ROSTER_CHANNEL, PODCAST_SPEECH_CHANNEL, PODCAST_VOICES } from "./podcast-constants.js";
 
-export const PODCAST_ROSTER_CHANNEL = "podcast-roster";
-export const PODCAST_SPEECH_CHANNEL = "podcast-speech";
-export const PODCAST_VOICES = ["marin", "cedar", "coral", "ash", "sage", "verse", "ballad", "echo", "alloy", "nova", "onyx", "shimmer", "fable"] as const;
+export { PODCAST_ROSTER_CHANNEL, PODCAST_SPEECH_CHANNEL, PODCAST_VOICES };
 export const profileSchema = z.object({
   projectId: z.string().min(1), name: z.string().trim().min(1).max(60),
   voice: z.enum(PODCAST_VOICES), enabled: z.boolean(),

@@ -1,6 +1,7 @@
 import { useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import { useEffect, useState } from "react";
-import { PODCAST_ROSTER_CHANNEL, PODCAST_VOICES, type PodcastContract, type PodcastProfile } from "../../shared/podcast.js";
+import { PODCAST_ROSTER_CHANNEL, PODCAST_VOICES } from "../../shared/podcast-constants.js";
+import type { PodcastContract, PodcastProfile } from "../../shared/podcast.js";
 import { podcastEngine, podcastStore } from "../../voice/podcast/controller.js";
 import { useStore } from "../../voice/store.js";
 import { Button } from "../components/ui/button";
