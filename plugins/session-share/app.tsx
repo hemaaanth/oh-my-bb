@@ -11,6 +11,7 @@ import {
   useBbNavigate,
   useRpc,
 } from "@get-bb/plugin-sdk/app";
+import { ActivityMotion } from "@/components/ui/activity-motion";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { cn } from "@/lib/utils";
@@ -362,7 +363,7 @@ function SessionSharePanel({ threadId }: { threadId: string }) {
           </Button>
           <RevokeConfirmation title={share.title} onConfirm={stop}>
             <Button aria-label="Revoke" className="text-destructive hover:text-destructive" disabled={busy} size="icon" type="button" variant="ghost">
-              <Icon name={busy ? "Loading" : "CircleX"} className={busy ? "animate-spin" : undefined} />
+              <ActivityMotion motion="spin" active={busy} icon={busy ? "Loading" : "CircleX"} className="size-4" aria-hidden />
             </Button>
           </RevokeConfirmation>
         </div>
@@ -380,7 +381,7 @@ function SessionSharePanel({ threadId }: { threadId: string }) {
         className="flex min-h-32 items-center justify-center gap-2 p-4 text-muted-foreground"
         role="status"
       >
-        <Icon name="Loading" className="size-4 animate-spin" />
+        <ActivityMotion motion="spin" icon="Loading" className="size-4" aria-hidden />
         <span className="sr-only">Loading share settings</span>
         {statusMessage}
       </div>

@@ -8,6 +8,12 @@ import {
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { cn } from "@/lib/utils";
+import {
+  SettingsListItem,
+  SettingsListMessage,
+  SettingsListRows,
+  SettingsSection,
+} from "@/components/ui/settings-section";
 import type { rpcContract, ShareStatus } from "./contract";
 import {
   expiryLabel,
@@ -50,8 +56,8 @@ function SessionShareSettings() {
 
   return (
     <div className="space-y-4">
-      <details className="group overflow-hidden rounded-md border border-border bg-surface-recessed/70">
-        <summary className="flex cursor-pointer list-none items-center justify-between gap-2 border-border p-3 text-sm group-open:border-b [&::-webkit-details-marker]:hidden">
+      <details className="group overflow-hidden rounded-lg border border-border bg-card">
+        <summary className="flex cursor-pointer list-none items-center justify-between gap-2 border-border px-4 py-3 text-sm group-open:border-b [&::-webkit-details-marker]:hidden">
           <span>Shared sessions</span>
           <span className="flex shrink-0 items-center gap-2">
             {shares.length > 0 && (
@@ -63,86 +69,81 @@ function SessionShareSettings() {
           </span>
         </summary>
 
-        {shares.length === 0 ? (
-          <p className="p-3 text-sm text-muted-foreground">
-            No active shares.
-          </p>
-        ) : (
-          <div className="divide-y divide-border">
-            {shares.map((share) => {
-              return (
-                <div className="space-y-3 p-3" key={share.id}>
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2">
-                        <span
-                          className={cn(
-                            "size-2 rounded-full",
-                            share.ready ? "bg-success" : "bg-muted-foreground/50",
-                          )}
-                        />
-                        <span className="truncate text-sm font-medium">
-                          {share.title}
-                        </span>
-                      </div>
-                      <p className="mt-1 text-xs text-muted-foreground">
-                        {share.mode === "review" ? "Pinpoint review" : "View only"}
-                        {" · "}
-                        {share.tunnelMode}
-                        {!share.ready && " · restoring"}
-                        {" · "}
-                        {expiryLabel(share.expiresAt)}
-                      </p>
-                    </div>
+        <div className="px-4 py-3.5">
+          <SettingsListRows label="Shared sessions">
+            {shares.length === 0 ? (
+              <SettingsListMessage>No active shares.</SettingsListMessage>
+            ) : (
+              shares.map((share) => (
+                <SettingsListItem
+                  key={share.id}
+                  leading={
+                    <span
+                      className={cn(
+                        "size-2 rounded-full",
+                        share.ready ? "bg-success" : "bg-muted-foreground/50",
+                      )}
+                    />
+                  }
+                  title={share.title}
+                  badge={share.mode === "review" ? "Pinpoint review" : "View only"}
+                  meta={[
+                    share.tunnelMode,
+                    !share.ready && "restoring",
+                    expiryLabel(share.expiresAt),
+                  ]}
+                  control={
                     <RevokeConfirmation title={share.title} onConfirm={() => revoke(share.id)}>
                       <Button className="text-destructive hover:text-destructive" size="sm" type="button" variant="ghost">
                         Revoke
                       </Button>
                     </RevokeConfirmation>
-                  </div>
-
-                  <div className="flex items-center gap-2 rounded-md bg-muted/40 p-2 pl-3">
-                    <code className="min-w-0 flex-1 truncate text-xs">
-                      {share.publicUrl}
-                    </code>
-                    <Button
-                      aria-label="Copy public link"
-                      className="size-7"
-                      onClick={() => copy(share.publicUrl, "Link")}
-                      size="icon"
-                      type="button"
-                      variant="ghost"
-                    >
-                      <Icon name="Copy" />
-                    </Button>
-                    <Button
-                      aria-label="Open public link"
-                      className="size-7"
-                      disabled={!share.ready}
-                      onClick={() => openUrl(share.publicUrl)}
-                      size="icon"
-                      type="button"
-                      variant="ghost"
-                    >
-                      <Icon name="ExternalLink" />
-                    </Button>
-                  </div>
-
-                  <div className="flex items-center justify-between gap-3 text-xs">
-                    <span className="text-muted-foreground">Access code</span>
-                    <button
-                      className="font-mono text-foreground hover:underline"
-                      onClick={() => copy(share.accessCode, "Access code")}
-                      type="button"
-                    >
-                      {share.accessCode}
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
+                  }
+                  description={
+                    <div className="mt-2 space-y-2">
+                      <div className="flex items-center gap-2 rounded-md bg-muted/40 p-2 pl-3 text-foreground">
+                        <code className="min-w-0 flex-1 truncate text-xs">
+                          {share.publicUrl}
+                        </code>
+                        <Button
+                          aria-label="Copy public link"
+                          className="size-7"
+                          onClick={() => copy(share.publicUrl, "Link")}
+                          size="icon"
+                          type="button"
+                          variant="ghost"
+                        >
+                          <Icon name="Copy" />
+                        </Button>
+                        <Button
+                          aria-label="Open public link"
+                          className="size-7"
+                          disabled={!share.ready}
+                          onClick={() => openUrl(share.publicUrl)}
+                          size="icon"
+                          type="button"
+                          variant="ghost"
+                        >
+                          <Icon name="ExternalLink" />
+                        </Button>
+                      </div>
+                      <div className="flex items-center justify-between gap-3 text-xs">
+                        <span className="text-muted-foreground">Access code</span>
+                        <button
+                          className="font-mono text-foreground hover:underline"
+                          onClick={() => copy(share.accessCode, "Access code")}
+                          type="button"
+                        >
+                          {share.accessCode}
+                        </button>
+                      </div>
+                    </div>
+                  }
+                />
+              ))
+            )}
+          </SettingsListRows>
+        </div>
       </details>
       <p aria-live="polite" className={cn("text-xs text-muted-foreground", !message && "sr-only")}>
         {message}
@@ -153,7 +154,7 @@ function SessionShareSettings() {
 
 function SetupGuide() {
   return (
-    <details className="group rounded-md border border-border bg-surface-recessed/70 p-3">
+    <details className="group rounded-lg border border-border bg-card px-4 py-3">
       <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-sm [&::-webkit-details-marker]:hidden">
         Setup guide<Icon name="ChevronDown" className="size-4 shrink-0 transition-transform group-open:rotate-180" />
       </summary>
@@ -170,10 +171,9 @@ function SetupGuide() {
 
 export function MoreSettings() {
   return (
-    <section className="space-y-4">
-      <h2 className="text-sm font-medium">More</h2>
+    <SettingsSection title="More" bodyClassName="space-y-4 border-0 bg-transparent p-0">
       <SessionShareSettings />
       <SetupGuide />
-    </section>
+    </SettingsSection>
   );
 }
