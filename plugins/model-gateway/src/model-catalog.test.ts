@@ -72,6 +72,11 @@ describe("Codex discovery", () => {
       id: "gw-deepseek-v4.1-flash-1017-abliterated",
       contextWindow: 1048576, maxTokens: 126976, input: ["text"],
     });
+    expect(gatewayModelDetails("gw-colab-llm")).toMatchObject({
+      id: "gw-colab-llm",
+      name: "Colab LLM",
+      contextWindow: 131072, maxTokens: 64000, input: ["text"],
+    });
     expect(gatewayModelDetails("gw-unrouted-model")).toMatchObject({ contextWindow: 200000, maxTokens: 64000 });
   });
 });

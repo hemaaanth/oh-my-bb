@@ -70,6 +70,10 @@ export const COMPATIBLE_KEY_MODELS: Record<string, CompatibleKeyModel> = {
     contextWindow: 1048576, maxTokens: 131072, input: ["text"],
     reasoningEfforts: ["none", "low", "high", "max"],
   },
+  // Colab-tunneled Maya / llama.cpp models run text-only by default (prevents OMP image compaction).
+  "colab-llm": {
+    contextWindow: 131072, maxTokens: 64000, input: ["text"], displayName: "Colab LLM",
+  },
 };
 
 const EFFORT_ORDER = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"] as const;
