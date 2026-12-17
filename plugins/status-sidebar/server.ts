@@ -686,17 +686,28 @@ export default async function plugin(bb: BbPluginApi) {
     return { results };
   }
 
+  const ARCHIVE_CONCURRENCY = 5;
+
   async function archiveSafeThreads(threadIds: string[]) {
     let archived = 0;
     let failed = 0;
-    for (const threadId of threadIds) {
-      try {
-        await bb.sdk.threads.archive({ threadId });
-        archived++;
-      } catch {
-        failed++;
-      }
-    }
+    let nextIndex = 0;
+    const workerCount = Math.min(ARCHIVE_CONCURRENCY, threadIds.length);
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (true) {
+          const index = nextIndex++;
+          if (index >= threadIds.length) break;
+          const threadId = threadIds[index]!;
+          try {
+            await bb.sdk.threads.archive({ threadId });
+            archived++;
+          } catch {
+            failed++;
+          }
+        }
+      }),
+    );
     return { archived, failed };
   }
 
@@ -1219,7 +1230,7 @@ export default async function plugin(bb: BbPluginApi) {
         if (list.some((id) => runningIds.has(id))) return;
       }
       // Factory threads are notified exclusively on attention milestones by task-workspaces.
-      const taskRuns = await listThreadTaskRuns({ fresh: true }).catch(() => ({ runs: [] }));
+      const taskRuns = await listThreadTaskRuns().catch(() => ({ runs: [] }));
       const isFactoryThread = taskRuns.runs.some((run) => run.threadId === thread.id);
       if (!isFactoryThread) {
         if (replyAsksQuestion(lastAssistantText ?? "")) {

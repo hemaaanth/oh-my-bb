@@ -929,3 +929,70 @@ describe("onInstall", () => {
     await harness.lifecycle.dispose();
   });
 });
+
+describe("archiveSafeThreads & idle task run cache", () => {
+  it("archives safe threads with bounded concurrency and counts successes and failures", async () => {
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "status-sidebar",
+      sdk: {
+        threads: {
+          archive: async ({ threadId }: { threadId: string }) => {
+            inFlight += 1;
+            maxInFlight = Math.max(maxInFlight, inFlight);
+            await new Promise((resolve) => setTimeout(resolve, 15));
+            inFlight -= 1;
+            if (threadId === "t_fail") throw new Error("archive failed");
+            return makeThreadResponse({ id: threadId });
+          },
+        },
+      },
+    });
+    await plugin(bb);
+
+    const result = await harness.behavior.callRpc("archiveSafeThreads", {
+      threadIds: ["t_1", "t_2", "t_fail", "t_3", "t_4", "t_5", "t_6"],
+    });
+    expect(result).toEqual({ archived: 6, failed: 1 });
+    expect(maxInFlight).toBeGreaterThan(1);
+    expect(maxInFlight).toBeLessThanOrEqual(5);
+    await harness.lifecycle.dispose();
+  });
+
+  it("uses the cached task-run list when thread.idle fires repeatedly", async () => {
+    let boardCalls = 0;
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "status-sidebar",
+      sdk: {
+        threads: {
+          listRunning: async () => [],
+        },
+        plugins: {
+          callRpc: async ({ method }: { method: string }) => {
+            if (method === "boardTasks") {
+              boardCalls += 1;
+              return { tasks: [] };
+            }
+            if (method === "defaults") return { level: "all" };
+            return { runs: [] };
+          },
+        },
+      },
+    });
+    await plugin(bb);
+
+    await harness.behavior.emitThreadEvent("thread.idle", {
+      thread: makeThreadResponse({ id: "thr_idle_1", lastReadAt: 10, latestAttentionAt: 20 }),
+      lastAssistantText: "All done.",
+    });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    await harness.behavior.emitThreadEvent("thread.idle", {
+      thread: makeThreadResponse({ id: "thr_idle_2", lastReadAt: 10, latestAttentionAt: 20 }),
+      lastAssistantText: "Finished check.",
+    });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(boardCalls).toBe(1);
+    await harness.lifecycle.dispose();
+  });
+});
