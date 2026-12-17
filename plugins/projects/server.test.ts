@@ -1,6 +1,10 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
-import { describe, expect, it } from "vitest";
 import plugin from "./server.js";
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
 
 const installedDestinations = ["catalog", "project-environments", "agent-profiles"].map((id) => ({ id, enabled: true, status: "running" }));
 
@@ -191,7 +195,7 @@ describe("projects configuration", () => {
     await harness.lifecycle.dispose();
   });
 
-  it("suggests a project from an exact repository mention and needs Jev otherwise", async () => {
+  it("suggests a project from an exact repository mention and returns an empty suggestion when neither Jev nor Model Gateway can answer", async () => {
     const { bb, harness } = createFakePluginHost({
       pluginId: "projects",
       sdk: {
@@ -206,7 +210,59 @@ describe("projects configuration", () => {
       confidence: 1,
       autoApply: true,
     }));
-    await expect(harness.behavior.callRpc("suggestProject", { prompt: "Write a short poem about autumn" })).rejects.toThrow("Jev API key missing");
+    await expect(harness.behavior.callRpc("suggestProject", { prompt: "Write a short poem about autumn" })).resolves.toEqual({
+      suggestion: null,
+      alternatives: [],
+      noProject: null,
+      confidence: 0,
+      autoApply: false,
+    });
+    await harness.lifecycle.dispose();
+  });
+
+  it("trips a 30-minute circuit breaker on Jev HTTP 402 and falls back to Model Gateway", async () => {
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ error: "Payment required" }), { status: 402 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const gatewayCalls: unknown[] = [];
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "projects",
+      sdk: {
+        subscribe: () => () => {},
+        projects: { list: async () => projects },
+        plugins: {
+          callRpc: async (input) => {
+            if (input.pluginId === "model-gateway" && input.method === "inference.complete") {
+              gatewayCalls.push(input.input);
+              return {
+                ok: true,
+                text: JSON.stringify({ choice: "p1", confidence: 0.9, probability: 0.88 }),
+                model: "gpt-6-luna",
+              };
+            }
+            return legacyRpc(input);
+          },
+        },
+      },
+    });
+    await plugin(bb);
+    await harness.behavior.setSettings({ jevApiKey: "jev-test-key" });
+
+    const first = await harness.behavior.callRpc("suggestProject", { prompt: "Update homepage footer alignment" });
+    expect(first).toEqual(expect.objectContaining({
+      suggestion: expect.objectContaining({ id: "proj_site" }),
+      autoApply: true,
+    }));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(gatewayCalls).toHaveLength(1);
+
+    const second = await harness.behavior.callRpc("suggestProject", { prompt: "Adjust navigation links on marketing page" });
+    expect(second).toEqual(expect.objectContaining({
+      suggestion: expect.objectContaining({ id: "proj_site" }),
+      autoApply: true,
+    }));
+    // Jev remains bypassed during the 30-minute circuit breaker.
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(gatewayCalls).toHaveLength(2);
     await harness.lifecycle.dispose();
   });
 });

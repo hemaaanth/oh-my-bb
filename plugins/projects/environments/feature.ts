@@ -9,7 +9,7 @@ import environmentPlugin from "./server.js";
 import { environmentRpcContract } from "./rpc.js";
 
 type Handler = (input: any, context: ExperimentalPluginRpcHandlerContext) => any;
-const preparationMethods = new Set(["prepare", "startPrepare", "preparationStatus", "preparationOutcomeV1", "workspaceSelection", "cleanupPreparation"]);
+const preparationMethods = new Set(["prepare", "startPrepare", "preparationStatus", "preparationOutcomeV1", "workspaceSelection", "cleanupPreparation", "snapshot"]);
 /** The compatibility ID has no data writer. Projects owns storage and all execution. */
 export async function registerEnvironments(bb: BbPluginApi, projectHandlers: Record<string, Handler>, bindings: { get: (id: string) => string | null; set: (id: string, environmentId: string) => void }) {
   const migration = await bb.storage.kv.get("environments:migration:v1");
@@ -59,10 +59,13 @@ export async function registerEnvironments(bb: BbPluginApi, projectHandlers: Rec
     delete: (key: string) => bb.storage.kv.delete(prefix + key),
     list: async (filter = "") => (await bb.storage.kv.list(prefix + filter)).map(key => key.slice(prefix.length)),
   };
+  let cliRunner: ((argv: string[], cliContext: any) => Promise<any>) | null = null;
+  let handlersMap: Record<string, Handler> = {};
   const wrapped = new Proxy(bb, {
     get(target, key) {
       if (key === "storage") return { ...target.storage, kv, migrate: () => { /* Applied once by Projects' append-only migration chain. */ } };
       if (key === "cli") return { register(registration: any) {
+        cliRunner = registration.run;
         target.rpc.register(environmentCliContract, { environment_cli(input, context) {
           if (context.experimental_caller.kind !== "plugin" || context.experimental_caller.pluginId !== "project-environments") throw new Error("Use bb project-env");
           const { argv, ...cliContext } = input;
@@ -70,6 +73,7 @@ export async function registerEnvironments(bb: BbPluginApi, projectHandlers: Rec
         } });
       } };
       if (key === "rpc") return { register(_contract: unknown, handlers: Record<string, Handler>) {
+        handlersMap = handlers;
         const exposed = Object.fromEntries(Object.entries(handlers).map(([name, handler]) => [`environment_${name}`, (input: unknown, context: ExperimentalPluginRpcHandlerContext) => {
           const caller = context?.experimental_caller;
           if (caller?.kind !== "client" && !(caller?.kind === "plugin" && (caller.pluginId === "project-environments" || caller.pluginId === "sandboxes" && preparationMethods.has(name)))) {
@@ -94,4 +98,18 @@ export async function registerEnvironments(bb: BbPluginApi, projectHandlers: Rec
     },
   });
   const runtime = await environmentPlugin(wrapped);
+  const internalCaller = { experimental_caller: { kind: "plugin", pluginId: "projects" } } as ExperimentalPluginRpcHandlerContext;
+  return {
+    runCli: (argv: string[], cliContext: { cwd?: string; threadId?: string; projectId?: string }) => {
+      if (!cliRunner) throw new Error("Project environments CLI is unavailable");
+      return cliRunner(argv, cliContext);
+    },
+    refreshProject: async (projectId: string) => {
+      await handlersMap.refreshProject?.({ projectId }, internalCaller);
+    },
+    listCredentials: () =>
+      handlersMap.listCredentials!(null, internalCaller) as Promise<{
+        credentials: Array<{ id: string; name: string; environmentName: string | null }>;
+      }>,
+  };
 }

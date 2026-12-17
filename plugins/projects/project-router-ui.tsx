@@ -151,27 +151,30 @@ function ProjectRouter() {
       return;
     }
     if (!hasResolvedSuggestion.current) setLoading(true);
-    void rpc.call("suggestProject", { prompt }).then((next) => {
-      if (requestSequence.current !== sequence) return;
-      const nextSuggestionId = next.suggestion?.id ?? (next.noProject ? NO_PROJECT_SUGGESTION : null);
-      if (
-        stableSuggestionId.current === undefined
-        || stableSuggestionId.current !== nextSuggestionId
-      ) {
-        stableSuggestionId.current = nextSuggestionId;
-        setResult(next);
-      }
-      hasResolvedSuggestion.current = true;
-      setError(null);
-    }).catch((cause) => {
-      if (requestSequence.current !== sequence) return;
-      if (!hasResolvedSuggestion.current) {
-        setError(cause instanceof Error ? cause.message : String(cause));
-        setResult(null);
-      }
-    }).finally(() => {
-      if (requestSequence.current === sequence) setLoading(false);
-    });
+    const timer = setTimeout(() => {
+      void rpc.call("suggestProject", { prompt }).then((next) => {
+        if (requestSequence.current !== sequence) return;
+        const nextSuggestionId = next.suggestion?.id ?? (next.noProject ? NO_PROJECT_SUGGESTION : null);
+        if (
+          stableSuggestionId.current === undefined
+          || stableSuggestionId.current !== nextSuggestionId
+        ) {
+          stableSuggestionId.current = nextSuggestionId;
+          setResult(next);
+        }
+        hasResolvedSuggestion.current = true;
+        setError(null);
+      }).catch((cause) => {
+        if (requestSequence.current !== sequence) return;
+        if (!hasResolvedSuggestion.current) {
+          setError(cause instanceof Error ? cause.message : String(cause));
+          setResult(null);
+        }
+      }).finally(() => {
+        if (requestSequence.current === sequence) setLoading(false);
+      });
+    }, 500);
+    return () => clearTimeout(timer);
   }, [prompt, rpc]);
 
   const applyProject = useCallback((nextProjectId: string) => {

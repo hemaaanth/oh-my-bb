@@ -748,7 +748,7 @@ export default async function plugin(bb: BbPluginApi) {
   // budget. The wrapper's on-host, per-invocation, zero-transit resolution is
   // strictly better for secret handling. See README "Why not contributeEnv".
   bb.agents.configure(({ project, host, environment }) => {
-    if (!host || !environment) return { tools: [], skills: [] };
+    if (!project || !host || !environment) return { tools: [], skills: [] };
     const profile = effectiveProfile(project.id, host.id, environment.path);
     if (!profile) return { tools: [], skills: [] };
     const capabilityNames = profile.capabilities.map((id) => capabilityCatalog.find((capability) => capability.id === id)?.name).filter(Boolean).join(", ");

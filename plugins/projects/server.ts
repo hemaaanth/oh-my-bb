@@ -420,12 +420,15 @@ export default async function plugin(bb: BbPluginApi) {
       if (plugins.some(plugin => plugin.id === "catalog" && plugin.enabled)) await notify("catalog", "refreshAvailability", {projectId});
     } catch(error) { bb.log.debug(`Executor refresh unavailable: ${String(error)}`); }
   };
-  const notifyCredentials = (projectId: string) => preferences.credentialsIntegration ? notify("project-environments", "refreshProject", { projectId }) : Promise.resolve();
+  let envFeature: Awaited<ReturnType<typeof registerEnvironments>> | null = null;
+  const notifyCredentials = (projectId: string) =>
+    preferences.credentialsIntegration && envFeature ? envFeature.refreshProject(projectId) : Promise.resolve();
 
   async function credentialDefinitions() {
-    return bb.sdk.plugins.callRpc({
-      pluginId: "project-environments", method: "listCredentials", input: null, outputSchema: credentialDefinitionsSchema,
-    }).then(({ credentials }) => credentials.map((profile) => ({ id: profile.id, name: profile.name, detail: profile.environmentName ?? null })));
+    if (!envFeature) return [];
+    return envFeature.listCredentials().then(({ credentials }) =>
+      credentials.map((profile) => ({ id: profile.id, name: profile.name, detail: profile.environmentName ?? null })),
+    );
   }
 
   async function bundleDefinitions() {
@@ -762,7 +765,7 @@ export default async function plugin(bb: BbPluginApi) {
     importLegacy,
   };
   bb.rpc.register(rpcContract, projectHandlers);
-  await registerEnvironments(bb, projectHandlers, {
+  envFeature = await registerEnvironments(bb, projectHandlers, {
     get: (id) => store.getConfiguration(id).credentialId,
     set: (id, credentialId) => { assignments.requireWritable("applicationBindings"); store.updateProject(id, { credentialId }); publish("environment-linked"); },
   });
@@ -771,10 +774,11 @@ export default async function plugin(bb: BbPluginApi) {
   bb.cli.register({
     name: "projects",
     rendersHelp: true,
-    summary: "Manage project scripts, services and routing profiles",
+    summary: "Manage project scripts, services, credential sets and routing profiles",
     commands: [
       { name: "routing", summary: "Inspect or explicitly refresh routing profiles", usage: "bb projects routing <status|backfill|regenerate|history|learn>" },
       { name: "scripts", summary: "Inspect and run project commands and approved setup", usage: "bb projects scripts <list|run|prepare|setup|teardown|stop|agent-setup>" },
+      { name: "env", summary: "Manage project credential sets and application environments", usage: "bb projects env <list|prepare|import-credential|import-credentials|bind|unbind|set-setup|enable-tool|cleanup|seed|run>" },
       { name: "status", summary: "Show profile coverage", usage: "bb projects routing status" },
       { name: "backfill", summary: "Refresh stale generated profiles and create missing ones; replaces generated content", usage: "bb projects routing backfill" },
       { name: "regenerate", summary: "Regenerate one project profile", usage: "bb projects routing regenerate --project <id>" },
@@ -785,9 +789,10 @@ export default async function plugin(bb: BbPluginApi) {
       if (argv.includes("--help") || argv.includes("-h")) {
         return { exitCode: 0, stdout: argv[0] === "scripts"
           ? (scriptsCli.commands ?? []).map(command => `${command.usage}\n  ${command.summary}`).join("\n") + "\n"
-          : "Usage: bb projects scripts <list|run|prepare|setup|teardown|stop|agent-setup>\n       bb projects routing <status|backfill|regenerate|history|learn>\n" };
+          : "Usage: bb projects scripts <list|run|prepare|setup|teardown|stop|agent-setup>\n       bb projects env <list|prepare|import-credential|import-credentials|bind|unbind|set-setup|enable-tool|cleanup|seed|run>\n       bb projects routing <status|backfill|regenerate|history|learn>\n" };
       }
       if (argv[0] === "scripts") return scriptsCli.run(argv.slice(1), context);
+      if (argv[0] === "env") return envFeature!.runCli(argv.slice(1), context);
       if (argv[0] === "routing") argv = argv.slice(1);
       const command = argv[0] ?? "status";
       if (command === "status") {
