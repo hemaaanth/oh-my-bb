@@ -164,6 +164,9 @@ describe("Catalog skills from Executor", () => {
     expect(result.tools).toEqual(["catalog_search", "catalog_read", "executor_execute", "executor_docs", "executor_resume"]);
     expect(result.skills).toEqual(["catalog"]);
     expect(result.instructions).toContain("Executor has 2 skills and capabilities for this thread.");
+    const projectless = configure(makePluginAgentConfigurationContext({ project: null, environment: null, host: null }));
+    expect(projectless.tools).toEqual(["catalog_search", "catalog_read", "executor_execute", "executor_docs", "executor_resume"]);
+    expect(projectless.skills).toEqual(["catalog"]);
     await harness.lifecycle.dispose();
   });
 });

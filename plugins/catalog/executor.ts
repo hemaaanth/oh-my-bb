@@ -54,10 +54,17 @@ export function parseConnectionRef(value: string, origin: string | null): { orig
   return { origin: normalizeExecutorUrl(url.origin), connection };
 }
 
+/**
+ * Caps large Executor output cleanly on a UTF-8 boundary instead of throwing,
+ * so agents keep usable prefix data plus an actionable truncation notice.
+ */
 export function capped(text: string): string {
-  const bytes = Buffer.byteLength(text, "utf8");
-  if (bytes <= MAX_EXECUTOR_OUTPUT_BYTES) return text;
-  throw new ExecutorError(`Executor returned ${bytes} bytes, above the ${MAX_EXECUTOR_OUTPUT_BYTES}-byte limit. Return a narrower result from your code.`);
+  const raw = Buffer.from(text, "utf8");
+  if (raw.byteLength <= MAX_EXECUTOR_OUTPUT_BYTES) return text;
+  const notice = `\n\n[Truncated: Executor returned ${raw.byteLength} bytes (limit ${MAX_EXECUTOR_OUTPUT_BYTES} bytes). Return a narrower result from your code.]`;
+  let end = Math.max(0, MAX_EXECUTOR_OUTPUT_BYTES - Buffer.byteLength(notice, "utf8"));
+  while (end > 0 && (raw[end]! & 0xc0) === 0x80) end -= 1;
+  return `${raw.subarray(0, end).toString("utf8")}${notice}`;
 }
 
 /** Parses a JSON-RPC response that arrived as plain JSON or as an SSE stream. */

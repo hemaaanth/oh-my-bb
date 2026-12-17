@@ -98,6 +98,18 @@ const TOOLKIT_MAP_KEY = "executor-toolkits";
 const connectionAlertsSchema = z.record(z.string(), z.object({ name: z.string().optional(), problem: z.string(), since: z.number() }));
 const CONNECTION_ALERTS_KEY = "executor-connection-alerts";
 const SKILLS_DIGEST_KEY = "executor-skills-digest";
+const WORKSPACE_ENOENT_COOLDOWN_MS = 30 * 60_000;
+const ACCOUNT_AUTH_COOLDOWN_MS = 60 * 60_000;
+
+function isMissingPathError(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  return code === "ENOENT" || /\bENOENT\b/u.test(message(error));
+}
+
+function isAuthStatusError(error: unknown): boolean {
+  const status = (error as { status?: unknown } | null)?.status;
+  return status === 401 || status === 403 || /\bHTTP\s*(401|403)\b/u.test(message(error));
+}
 const oauthClientSchema = z.object({ clientId: z.string(), redirectUri: z.string() });
 /** Must match CONNECTIONS_CHANGED in app.tsx. */
 const CONNECTIONS_CHANGED = "executor-connections-changed";
@@ -164,6 +176,8 @@ function shownArgs(value: unknown): string {
 const globalFetch: typeof fetch = (input, init) => fetch(input, init);
 
 export default async function plugin(bb: BbPluginApi) {
+  const disposeController = new AbortController();
+  bb.onDispose(() => disposeController.abort());
   const db = bb.storage.database();
   bb.storage.migrate(db, migrations);
   db.pragma("foreign_keys = ON");
@@ -209,9 +223,10 @@ export default async function plugin(bb: BbPluginApi) {
   let toolkitWrites: Promise<unknown> = Promise.resolve();
 
   /** A thread's connections: its agent's, then its project's, then the global ones. The first is the default. */
-  function threadToolkits(projectId: string, profileId: string | null): string[] {
+  function threadToolkits(projectId: string | null, profileId: string | null): string[] {
     const agent = preferences.agentsIntegration && profileId ? toolkitMap[AGENT_TOOLKITS + profileId] ?? [] : [];
-    return [...new Set([...agent, ...(toolkitMap[projectId] ?? []), ...(toolkitMap[GLOBAL_TOOLKITS] ?? [])])];
+    const project = projectId ? (toolkitMap[projectId] ?? []) : [];
+    return [...new Set([...agent, ...project, ...(toolkitMap[GLOBAL_TOOLKITS] ?? [])])];
   }
   /** Every connection a thread can reach in some scope. Plugin scopes are separate. */
   function threadConnections(): string[] {
@@ -402,9 +417,26 @@ export default async function plugin(bb: BbPluginApi) {
   let checking: Promise<void> | null = null;
   /** The last scheduled account check's failure. Settings show it without calling Executor. */
   let checkError: string | null = null;
-  function checkConnections(): Promise<void> {
+  let accountCheckAuthCooldownUntil = 0;
+  let warnedAccountCheckAuth = false;
+  function checkConnections(force = true): Promise<void> {
+    if (disposeController.signal.aborted) return Promise.resolve();
+    if (!force && Date.now() < accountCheckAuthCooldownUntil) return Promise.resolve();
     checking ??= runConnectionCheck()
-      .then(() => { checkError = null; }, (error: unknown) => { checkError = `Could not read account health: ${message(error)}`; throw error; })
+      .then(
+        () => {
+          checkError = null;
+          accountCheckAuthCooldownUntil = 0;
+          warnedAccountCheckAuth = false;
+        },
+        (error: unknown) => {
+          checkError = `Could not read account health: ${message(error)}`;
+          if (isAuthStatusError(error)) {
+            accountCheckAuthCooldownUntil = Date.now() + ACCOUNT_AUTH_COOLDOWN_MS;
+          }
+          throw error;
+        },
+      )
       .finally(() => { checking = null; });
     return checking;
   }
@@ -477,6 +509,8 @@ export default async function plugin(bb: BbPluginApi) {
     const url = values.executorUrl.trim() ? normalizeExecutorUrl(values.executorUrl) : "";
     const pat = (values.executorApiKey ?? "").trim();
     executor = url ? { url, api: pat ? new ExecutorApi(url, pat, globalFetch) : null } : null;
+    accountCheckAuthCooldownUntil = 0;
+    warnedAccountCheckAuth = false;
     clients.clear();
     skillIndexes.clear();
   }
@@ -576,9 +610,18 @@ export default async function plugin(bb: BbPluginApi) {
    * Rereads every connection's skills. When a revision changed since the last
    * run, even across restarts, it projects again.
    */
-  async function refreshSkills(reason: string) {
+  async function refreshSkills(reason: string, signal?: AbortSignal) {
+    if (signal?.aborted || disposeController.signal.aborted) return;
     const connections = threadConnections().filter((connection) => currentGrant(connection));
-    for (const connection of connections) await connectionSkills(connection, true).catch((error) => bb.log.warn(`Could not read skills for Executor connection ${connection}: ${message(error)}`));
+    for (const connection of connections) {
+      if (signal?.aborted || disposeController.signal.aborted) return;
+      await connectionSkills(connection, true).catch((error) => {
+        if (!signal?.aborted && !disposeController.signal.aborted) {
+          bb.log.warn(`Could not read skills for Executor connection ${connection}: ${message(error)}`);
+        }
+      });
+    }
+    if (signal?.aborted || disposeController.signal.aborted) return;
     const digest = createHash("sha256").update(JSON.stringify(connections.map((connection) =>
       [connection, (skillIndexes.get(connection)?.skills ?? []).map((skill) => `${skillId(skill)}@${skill.revision}`).sort()]))).digest("hex");
     if (digest === await bb.storage.kv.get(SKILLS_DIGEST_KEY)) return;
@@ -1056,22 +1099,43 @@ export default async function plugin(bb: BbPluginApi) {
     workspaces: Array<{ path: string; skillCount: number; error: string | null }>;
   }
 
+  const missingWorkspaceCooldown = new Map<string, number>();
+
   /** An unreachable machine or a retired worktree is reported, never fatal. */
   async function projectEverything(reason: string): Promise<ProjectionReport> {
+    if (disposeController.signal.aborted) {
+      return { machine: { skillCount: 0, roots: [] }, workspaces: [] };
+    }
     const config = await bb.sdk.system.config();
     const machine = config.primaryHostId ? await projectMachine(config.primaryHostId, null) : null;
     const report: ProjectionReport = { machine: { skillCount: machine?.skillCount ?? 0, roots: machine?.roots ?? [] }, workspaces: [] };
+    const now = Date.now();
     for (const workspace of await workspaces()) {
+      if (disposeController.signal.aborted) break;
+      const cacheKey = `${workspace.hostId}:${workspace.path}`;
+      const blockedUntil = missingWorkspaceCooldown.get(cacheKey) ?? 0;
+      if (reason !== "cli" && now < blockedUntil) continue;
       try {
         const outcome = await projectWorkspace(workspace);
+        missingWorkspaceCooldown.delete(cacheKey);
         report.workspaces.push({ path: workspace.path, skillCount: outcome.skillCount, error: null });
       } catch (error) {
-        report.workspaces.push({ path: workspace.path, skillCount: 0, error: message(error) });
-        bb.log.warn(`Could not project Executor skills into ${workspace.path}: ${message(error)}`);
+        const errText = message(error);
+        report.workspaces.push({ path: workspace.path, skillCount: 0, error: errText });
+        if (isMissingPathError(error)) {
+          missingWorkspaceCooldown.set(cacheKey, now + WORKSPACE_ENOENT_COOLDOWN_MS);
+          if (now >= blockedUntil) {
+            bb.log.warn(`Could not project Executor skills into ${workspace.path}: ${errText}`);
+          }
+        } else {
+          bb.log.warn(`Could not project Executor skills into ${workspace.path}: ${errText}`);
+        }
       }
     }
     const reached = report.workspaces.filter((workspace) => workspace.error === null).length;
-    bb.log.info(`projected ${report.machine.skillCount} global skills and ${reached} of ${report.workspaces.length} workspaces (${reason})`);
+    if (!disposeController.signal.aborted) {
+      bb.log.info(`projected ${report.machine.skillCount} global skills and ${reached} of ${report.workspaces.length} workspaces (${reason})`);
+    }
     return report;
   }
 
@@ -1083,7 +1147,12 @@ export default async function plugin(bb: BbPluginApi) {
     return next;
   }
   function queueProjection(reason: string, work: () => Promise<unknown>) {
-    void serialize(work).catch((error) => bb.log.warn(`Could not project Executor skills (${reason}): ${message(error)}`));
+    if (disposeController.signal.aborted) return;
+    void serialize(work).catch((error) => {
+      if (!disposeController.signal.aborted) {
+        bb.log.warn(`Could not project Executor skills (${reason}): ${message(error)}`);
+      }
+    });
   }
   function publish(reason: string) {
     bb.realtime.publish("catalog-changed", { reason });
@@ -1322,11 +1391,12 @@ export default async function plugin(bb: BbPluginApi) {
   });
 
   bb.agents.configure((context) => {
-    const bundleIds = bundleCache.get(context.project.id) ?? [];
+    const projectId = context.project?.id ?? null;
+    const bundleIds = projectId ? (bundleCache.get(projectId) ?? []) : [];
     const native = nativeCapabilitiesForBundleIds(bundleIds);
     const agent = threadAgents.get(context.thread.id);
     if (preferences.agentsIntegration && !agent?.bound) void threadAgent(context.thread.id);
-    const toolkits = executor ? threadToolkits(context.project.id, agent?.profileId ?? null) : [];
+    const toolkits = executor ? threadToolkits(projectId, agent?.profileId ?? null) : [];
     const selected = context.host?.id ? sandboxSkills.get(context.host.id) : undefined;
     const count = native.length + (selected ? selected.length : cachedSkillIds(toolkits).size);
     // Until Agents answers, an agent's own connections are unknown; the tools still check at call time.
@@ -1350,7 +1420,25 @@ export default async function plugin(bb: BbPluginApi) {
 
   bb.background.schedule("refresh-executor-skills", "23 * * * *", async () => { await refreshSkills("skills-changed"); });
   bb.background.schedule("check-executor-connections", "*/10 * * * *", async () => {
-    await checkConnections().catch((error) => bb.log.warn(`Could not check Executor accounts: ${message(error)}`));
+    await checkConnections(false).catch((error) => {
+      if (isAuthStatusError(error)) {
+        if (!warnedAccountCheckAuth) {
+          warnedAccountCheckAuth = true;
+          bb.log.warn(`Could not check Executor accounts: ${message(error)}`);
+        }
+        return;
+      }
+      bb.log.warn(`Could not check Executor accounts: ${message(error)}`);
+    });
+  });
+  bb.background.service("skills-startup", {
+    start: async (signal) => {
+      const combined = AbortSignal.any([signal, disposeController.signal]);
+      if (combined.aborted) return;
+      await refreshSkills("skills-changed", combined).catch((error) => {
+        if (!combined.aborted) bb.log.warn(`Could not refresh Executor skills: ${message(error)}`);
+      });
+    },
   });
 
   const executorUsage = "Usage: bb catalog executor <status|configure [--url <url>] [--key-file <dotenv>]|connect <connection-or-url> [--redirect-origin <bb-url>]|disconnect <connection>|use <connection>... (--project <id-or-name>|--agent <@slug-or-id>|--plugin <id>|--global)|use --clear (--project <id-or-name>|--agent <@slug-or-id>|--plugin <id>|--global)|calls [--plugin <id>] [--json]>\n";
@@ -1502,8 +1590,6 @@ export default async function plugin(bb: BbPluginApi) {
     if (workspace) queueProjection("thread-created", () => projectWorkspace(workspace));
   });
 
-  // Fill the skill cache in the background. A changed skill set projects again.
-  void refreshSkills("skills-changed").catch((error) => bb.log.warn(`Could not refresh Executor skills: ${message(error)}`));
-
+  // Initial cache warm runs under `skills-startup` service so reload aborts it cleanly.
   bb.log.info("loaded");
 }

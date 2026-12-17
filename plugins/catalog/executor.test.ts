@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
-  ExecutorApi, McpConnectionClient, authorizationUrl, connectionUrl, exchangeCode, parseConnectionRef, parseRpcResponse,
-  readExecutionAuthSignals, readOutcome, refreshTokens, registerClient,
+  ExecutorApi, MAX_EXECUTOR_OUTPUT_BYTES, McpConnectionClient, authorizationUrl, capped, connectionUrl,
+  exchangeCode, parseConnectionRef, parseRpcResponse, readExecutionAuthSignals, readOutcome, refreshTokens,
+  registerClient,
 } from "./executor.js";
 import { fakeExecutor } from "./test-support/executor-fake.js";
 
@@ -139,5 +140,13 @@ describe("Executor client", () => {
       unavailableApps: [],
     });
     expect(readExecutionAuthSignals(recovered)).toEqual({ failed: [], succeeded: ["posthog"] });
+  });
+
+  it("truncates oversized output on a valid UTF-8 boundary with a notice instead of throwing", () => {
+    const oversized = "é".repeat(Math.ceil(MAX_EXECUTOR_OUTPUT_BYTES / 2) + 50);
+    const result = capped(oversized);
+    expect(Buffer.byteLength(result, "utf8")).toBeLessThanOrEqual(MAX_EXECUTOR_OUTPUT_BYTES);
+    expect(result).toContain("[Truncated: Executor returned");
+    expect(result).not.toContain("\uFFFD");
   });
 });

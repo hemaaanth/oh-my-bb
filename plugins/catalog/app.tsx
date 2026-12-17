@@ -1,9 +1,15 @@
 import { useCallback, useEffect, useState } from "react";
-import { definePluginApp, experimental_useQuestionFormHost, useRealtime, useRpc, type PluginPendingInteractionProps } from "@get-bb/plugin-sdk/app";
+import { definePluginApp, experimental_lazy, experimental_useQuestionFormHost, useRealtime, useRpc, type PluginPendingInteractionProps } from "@get-bb/plugin-sdk/app";
 import { toast } from "sonner";
 import type { rpcContract } from "./contract";
-import { CatalogPanel, CatalogIntegrationSettings } from "./catalog-panel";
 import { Button } from "@/components/ui/button";
+
+const LazyCatalogPanel = experimental_lazy(() =>
+  import("./catalog-panel").then((module) => ({ default: module.CatalogPanel })),
+);
+const LazyCatalogIntegrationSettings = experimental_lazy(() =>
+  import("./catalog-panel").then((module) => ({ default: module.CatalogIntegrationSettings })),
+);
 
 /** Must match APPROVAL_RENDERER_ID and APPROVALS_CHANGED in server.ts. */
 const APPROVAL_RENDERER_ID = "executor-approval";
@@ -111,8 +117,8 @@ function ConnectionAlerts() {
 }
 
 export default definePluginApp((app) => {
-  app.slots.settingsSection({ id: "catalog", component: CatalogPanel });
-  app.slots.settingsSection({ id: "oh-my-bb", component: CatalogIntegrationSettings });
+  app.slots.settingsSection({ id: "catalog", component: LazyCatalogPanel });
+  app.slots.settingsSection({ id: "oh-my-bb", component: LazyCatalogIntegrationSettings });
   app.slots.pendingInteraction({ id: APPROVAL_RENDERER_ID, component: ExecutorApproval });
   app.slots.experimental_appOverlay({ id: "connection-alerts", component: ConnectionAlerts });
 });
