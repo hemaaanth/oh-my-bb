@@ -86,7 +86,7 @@ export function ChatHeaderMenu({ threadId, thread, onOpen, onUnattach, children 
   if (onUnattach) inline.push({
     key: "task-workspaces/detach",
     group: THREAD_ACTION_GROUPS.organize,
-    action: { label: "Detach from task", icon: "Unlink", run: onUnattach },
+    action: { label: "Detach from task", icon: "task-workspaces/unlink", run: onUnattach },
   });
   return <ThreadActionsContextMenu
     thread={thread}
@@ -417,7 +417,7 @@ function MachineStatus({ hostId, runtime }: { hostId: string; runtime: SidebarTh
     }
   };
   return <span role="status" aria-label="Machine status" className="flex shrink-0 items-center gap-1.5 px-1 text-xs text-muted-foreground">
-    <ProviderIcon providerKind="machine" provider={provider ?? { id: host.machineProviderId ?? "machine" }} fallback="Server" className="size-3.5 shrink-0" aria-hidden />
+    <ProviderIcon providerKind="machine" provider={provider ?? { id: host.machineProviderId ?? "machine" }} fallback="Laptop" className="size-3.5 shrink-0" aria-hidden />
     <span className="whitespace-nowrap">{phase === "resuming" ? "Resuming…" : phase === "suspending" ? "Pausing…" : "Machine paused"}</span>
     {phase === "suspended" ? <Button size="sm" variant="outline" className="h-6 px-2" onClick={() => void resume()}>{failed ? "Retry" : "Resume"}</Button> : null}
   </span>;
