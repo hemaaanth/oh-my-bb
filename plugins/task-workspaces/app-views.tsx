@@ -12,6 +12,7 @@ import {
 import { toast } from "sonner";
 import type { rpcContract } from "./server";
 import { ChatMenu, chatTint, useChatPopup, type ChatPopupController, type SidebarThread } from "./task-chats.js";
+import { ActivityMotion } from "@/components/ui/activity-motion";
 import { COARSE_POINTER_TEXT_BASE_CLASS } from "@/components/ui/coarse-pointer-sizing";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -1550,7 +1551,7 @@ function NewTaskForm({ projects, initialProjectId, initialTitle = "", thread, pr
               aria-label="Create & start chat"
               className="size-8"
             >
-              <Icon name={submitting ? "Loading" : "MessageSquarePlus"} className={`size-4 ${submitting ? "animate-spin" : ""}`} aria-hidden />
+              <ActivityMotion motion="spin" active={submitting} icon={submitting ? "Loading" : "MessageSquarePlus"} className="size-4" aria-hidden />
             </Button>
             <span role="tooltip" className="pointer-events-none absolute bottom-full right-0 z-40 mb-1 hidden whitespace-nowrap rounded border border-border/80 bg-popover px-1.5 py-0.5 text-[11px] leading-4 text-popover-foreground opacity-0 shadow-sm transition-opacity duration-100 sm:block group-hover/tip:opacity-100 group-focus-within/tip:opacity-100">
               Create &amp; start chat
