@@ -98,7 +98,7 @@ export function WebhooksSidebar({ subPath }: PluginNavPanelProps) {
               : "text-muted-foreground hover:bg-state-hover hover:text-foreground",
           )}
         >
-          <Icon name="BookOpen" aria-hidden className="size-3.5 shrink-0" />
+          <Icon name="FileText" aria-hidden className="size-3.5 shrink-0" />
           <span className="truncate">Setup guide</span>
         </button>
       </div>
