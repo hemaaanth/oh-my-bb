@@ -691,16 +691,8 @@ describe("Status Sidebar", () => {
     );
     const link = await screen.findByRole("link", { name: "Open me" });
     const row = link.parentElement!;
-    expect(
-      Array.from(row.querySelector("[data-execution-metadata]")!.children).map(
-        (marker) => marker.getAttribute("aria-label"),
-      ),
-    ).toEqual(["Local machine"]);
-    const local = within(row)
-      .getByLabelText("Local machine")
-      .querySelector("[data-machine-marker]")!;
-    expect(local.getAttribute("data-machine-marker")).toBe("local");
-    expect(local.getAttribute("class")).toContain("text-success");
+    expect(row.querySelector("[data-execution-metadata]")).toBeNull();
+    expect(row.querySelector("[data-machine-marker]")).toBeNull();
     expect(link.getAttribute("data-sidebar-thread-id")).toBe("open-me");
     expect(link.hasAttribute("data-sidebar-thread-shortcut-target")).toBe(true);
     fireEvent.click(link);
@@ -765,12 +757,7 @@ describe("Status Sidebar", () => {
     );
     // The child left the parent's project, so its row names that project.
     expect(within(attached).getByText("sandbox")).toBeDefined();
-    // A sub-agent marker keeps the machine shape but takes the working colour.
-    const childMarker = within(attached)
-      .getByLabelText("Daytona child machine live, idle")
-      .querySelector("[data-machine-marker]")!;
-    expect(childMarker.getAttribute("data-machine-marker")).toBe("sandbox");
-    expect(childMarker.getAttribute("class")).toContain("text-muted-foreground");
+    expect(within(attached).queryByLabelText("Daytona child machine live, idle")).toBeNull();
     const pillDot = collapse.querySelector("[data-machine-marker]")!;
     expect(pillDot.getAttribute("data-machine-marker")).toBe("sandbox");
     expect(pillDot.getAttribute("class")).toContain("text-muted-foreground");
@@ -822,11 +809,7 @@ describe("Status Sidebar", () => {
     ).toContain("text-timeline-accent");
     fireEvent.click(pill);
     const attached = await screen.findByRole("group", { name: "Attached agents" });
-    const marker = within(attached)
-      .getByLabelText("Local machine, working")
-      .querySelector("[data-machine-marker]")!;
-    expect(marker.getAttribute("data-machine-marker")).toBe("local");
-    expect(marker.getAttribute("class")).toContain("text-timeline-accent");
+    expect(within(attached).queryByLabelText("Local machine, working")).toBeNull();
     expect(attached.querySelector("[data-project-metadata]")).toBeNull();
   });
 
@@ -904,7 +887,7 @@ describe("Status Sidebar", () => {
     );
   });
 
-  it("shows only the sandbox machine marker", async () => {
+  it("omits trailing machine box markers on thread rows", async () => {
     renderSidebar({
       threads: [
         thread({
@@ -931,16 +914,11 @@ describe("Status Sidebar", () => {
         },
       ],
     });
-    const sandbox = await screen.findByLabelText("Daytona sandbox live");
-    const marker = sandbox.querySelector("[data-machine-marker]")!;
-    expect(marker.getAttribute("data-machine-marker")).toBe("sandbox");
-    expect(marker.getAttribute("class")).toContain("text-success");
-    const metadata = sandbox.closest("[data-execution-metadata]");
-    expect(
-      Array.from(metadata!.children).map((marker) =>
-        marker.getAttribute("aria-label"),
-      ),
-    ).toEqual(["Daytona sandbox live"]);
+    const link = await screen.findByRole("link", { name: /A thread/ });
+    const row = link.parentElement!;
+    expect(screen.queryByLabelText("Daytona sandbox live")).toBeNull();
+    expect(row.querySelector("[data-execution-metadata]")).toBeNull();
+    expect(row.querySelector("[data-machine-marker]")).toBeNull();
   });
 
   it("has no per-row actions button; the context menu is the only entry", async () => {
@@ -1065,10 +1043,13 @@ describe("inline ThreadRowMetadata", () => {
     const attnCol = attnLink.nextElementSibling!;
     expect(attnCol.className).toContain("flex-col");
     expect(attnCol.children).toHaveLength(2);
+    expect(attnCol.children[1]!.className).toContain("h-4");
     const attnMeta = attnSurface.querySelector<HTMLElement>('[data-thread-row-metadata="attn"]')!;
-    const attnWrapper = attnMeta.closest("[data-inline-thread-row-metadata]");
+    const attnWrapper = attnMeta.closest("[data-inline-thread-row-metadata]")!;
     assertInlineSlotOverrides(attnWrapper);
-    expect(attnWrapper!.parentElement).toBe(attnSurface.querySelector("[data-execution-metadata]")!.parentElement);
+    expect(attnWrapper.parentElement).toBe(attnSurface.querySelector("[data-row-trailing-metadata]"));
+    const attnProject = attnSurface.querySelector("[data-project-metadata]")!;
+    expect(attnProject.compareDocumentPosition(attnWrapper) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
 
     // 2. In flight (two-line focus row)
     const current = screen.getByRole("region", { name: "In flight" });
@@ -1078,10 +1059,13 @@ describe("inline ThreadRowMetadata", () => {
     const flightCol = flightLink.nextElementSibling!;
     expect(flightCol.className).toContain("flex-col");
     expect(flightCol.children).toHaveLength(2);
+    expect(flightCol.children[1]!.className).toContain("h-4");
     const flightMeta = flightSurface.querySelector<HTMLElement>('[data-thread-row-metadata="flight"]')!;
-    const flightWrapper = flightMeta.closest("[data-inline-thread-row-metadata]");
+    const flightWrapper = flightMeta.closest("[data-inline-thread-row-metadata]")!;
     assertInlineSlotOverrides(flightWrapper);
-    expect(flightWrapper!.parentElement).toBe(flightSurface.querySelector("[data-execution-metadata]")!.parentElement);
+    expect(flightWrapper.parentElement).toBe(flightSurface.querySelector("[data-row-trailing-metadata]"));
+    const flightProject = flightSurface.querySelector("[data-project-metadata]")!;
+    expect(flightProject.compareDocumentPosition(flightWrapper) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
 
     // 3. Recent (single-line focus row) + nested sub-agent row
     const recent = screen.getByRole("region", { name: "Recent" });
@@ -1090,9 +1074,11 @@ describe("inline ThreadRowMetadata", () => {
     const recContent = recLink.nextElementSibling!;
     expect(recContent.className).not.toContain("flex-col");
     const recMeta = recContent.querySelector<HTMLElement>('[data-thread-row-metadata="rec"]')!;
-    const recWrapper = recMeta.closest("[data-inline-thread-row-metadata]");
+    const recWrapper = recMeta.closest("[data-inline-thread-row-metadata]")!;
     assertInlineSlotOverrides(recWrapper);
-    expect(recWrapper!.parentElement).toBe(recContent);
+    expect(recWrapper.parentElement).toBe(recContent);
+    const recProject = recContent.querySelector("[data-project-metadata]")!;
+    expect(recProject.compareDocumentPosition(recWrapper) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
 
     fireEvent.click(within(recent).getByRole("button", { name: "Expand sub-agents for Recent row" }));
     const attached = await within(recent).findByRole("group", { name: "Attached agents" });
@@ -1100,9 +1086,11 @@ describe("inline ThreadRowMetadata", () => {
     const subContent = subLink.nextElementSibling!;
     expect(subContent.className).not.toContain("flex-col");
     const subMeta = subContent.querySelector<HTMLElement>('[data-thread-row-metadata="sub"]')!;
-    const subWrapper = subMeta.closest("[data-inline-thread-row-metadata]");
+    const subWrapper = subMeta.closest("[data-inline-thread-row-metadata]")!;
     assertInlineSlotOverrides(subWrapper);
-    expect(subWrapper!.parentElement).toBe(subContent);
+    expect(subWrapper.parentElement).toBe(subContent);
+    const subProject = subContent.querySelector("[data-project-metadata]");
+    if (subProject) expect(subProject.compareDocumentPosition(subWrapper) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
 
     // 4. Settled (single-line focus row)
     const settled = screen.getByRole("region", { name: "Settled" });
@@ -1111,8 +1099,11 @@ describe("inline ThreadRowMetadata", () => {
     const setContent = setLink.nextElementSibling!;
     expect(setContent.className).not.toContain("flex-col");
     const setMeta = setContent.querySelector<HTMLElement>('[data-thread-row-metadata="set"]')!;
-    assertInlineSlotOverrides(setMeta.closest("[data-inline-thread-row-metadata]"));
-    expect(setMeta.closest("[data-inline-thread-row-metadata]")!.parentElement).toBe(setContent);
+    const setWrapper = setMeta.closest("[data-inline-thread-row-metadata]")!;
+    assertInlineSlotOverrides(setWrapper);
+    expect(setWrapper.parentElement).toBe(setContent);
+    const setProject = setContent.querySelector("[data-project-metadata]")!;
+    expect(setProject.compareDocumentPosition(setWrapper) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
 
     // 5. Archived (single-line row)
     const archived = screen.getByRole("region", { name: "Archived" });
@@ -1121,11 +1112,14 @@ describe("inline ThreadRowMetadata", () => {
     const archContent = archLink.nextElementSibling!;
     expect(archContent.className).not.toContain("flex-col");
     const archMeta = archContent.querySelector<HTMLElement>('[data-thread-row-metadata="arch"]')!;
-    assertInlineSlotOverrides(archMeta.closest("[data-inline-thread-row-metadata]"));
-    expect(archMeta.closest("[data-inline-thread-row-metadata]")!.parentElement).toBe(archContent);
+    const archWrapper = archMeta.closest("[data-inline-thread-row-metadata]")!;
+    assertInlineSlotOverrides(archWrapper);
+    expect(archWrapper.parentElement).toBe(archContent);
+    const archProject = archContent.querySelector("[data-project-metadata]")!;
+    expect(archProject.compareDocumentPosition(archWrapper) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
   });
 
-  it("places ThreadRowMetadata inline in standard status rows, forwards clicks to open the thread, and hides while renaming", async () => {
+  it("places ThreadRowMetadata inline after project in standard status rows, forwards clicks to open the thread, and hides while renaming", async () => {
     setView({ group: "status", subgroup: null });
     let navigated = 0;
     const mounted = renderSidebar({
@@ -1142,6 +1136,8 @@ describe("inline ThreadRowMetadata", () => {
     const wrapper = meta.closest("[data-inline-thread-row-metadata]")!;
     assertInlineSlotOverrides(wrapper);
     expect(wrapper.parentElement).toBe(content);
+    const stdProject = content.querySelector("[data-project-metadata]")!;
+    expect(stdProject.compareDocumentPosition(wrapper) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
 
     fireEvent.click(meta);
     await waitFor(() => {

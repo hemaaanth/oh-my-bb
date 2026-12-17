@@ -11,20 +11,18 @@ import {
   type PluginSidebarThread,
 } from "@get-bb/plugin-sdk/app";
 import { Icon } from "./ui/icon";
-import { MachineMarker, machineStateClassName } from "./MachineMarker";
 import { SidebarRow } from "./SidebarRow";
 import { SubagentBadge } from "./SubagentBadge";
 import { ThreadContextMenu, type ThreadMenuProps } from "./ThreadMenu";
 import { AttachTaskDialog } from "./AttachTaskDialog";
 import { cn } from "../lib/utils";
-import { STATUS_DESIGN, STATUS_MARKER, TONE_PALETTE } from "../lib/status-colors";
+import { STATUS_DESIGN, TONE_PALETTE } from "../lib/status-colors";
 import { useThreadRowActions } from "../lib/thread-row-actions";
 import type { SandboxThreadStatus, SettledThreadSafety, ThreadTaskRun } from "../shared";
 import { THREAD_WORKSPACE_DRAG_TYPE } from "../shared";
 import {
   dropPlacementForEvent,
   hasUnseenFailure,
-  sandboxProviderLabel,
   statusForThread,
   threadTitle,
   type DropPlacement,
@@ -48,7 +46,7 @@ export const ThreadRow = memo(function ThreadRow({
   projectName,
   isSelected,
   snoozedUntil,
-  sandboxStatus,
+  sandboxStatus: _sandboxStatus,
   isDragging,
   dropPlacement,
   onDragStart,
@@ -110,8 +108,6 @@ export const ThreadRow = memo(function ThreadRow({
     if (next && next !== title) await actions.rename(thread.id, next);
   };
 
-  const sandboxProvider = sandboxProviderLabel(thread, sandboxStatus);
-
   const menuProps: ThreadMenuProps = {
     thread,
     snoozedUntil,
@@ -145,15 +141,7 @@ export const ThreadRow = memo(function ThreadRow({
         onToggle={() => actions.toggleChildren(thread.id)}
       />
     ) : null;
-  // Square for this machine, circle for a sandbox. A top-level row colours it
-  // by machine state; a sub-agent colours it by working state, like the dots
-  // in its parent's pill.
-  const machine = sandboxProvider ? "sandbox" : "local";
-  const machineLabel =
-    sandboxStatus?.label ??
-    (sandboxProvider ? `${sandboxProvider} sandbox status unavailable` : "Local machine");
   const workingStatus = effectiveStatus ?? statusForThread(thread);
-  const workingTone = STATUS_MARKER[workingStatus];
   const workingLabel =
     STATUS_DESIGN.find((entry) => entry.status === workingStatus)?.label ??
     workingStatus;
@@ -224,24 +212,6 @@ export const ThreadRow = memo(function ThreadRow({
   // Recent & Settled are always 1-line so sibling rows never mix heights or
   // shift project/sub-agent columns based on per-row state.
   const focusHasMetaLine = focusView && !nested && twoLineFocusRow;
-  const machineMetadata = (
-    <span data-execution-metadata="" className="inline-flex shrink-0 items-center">
-      {nested ? (
-        <MachineMarker
-          machine={machine}
-          label={`${machineLabel}, ${workingLabel}`}
-          className={workingTone.className}
-          style={workingTone.style}
-        />
-      ) : (
-        <MachineMarker
-          machine={machine}
-          label={machineLabel}
-          className={machineStateClassName(machine, sandboxStatus?.status)}
-        />
-      )}
-    </span>
-  );
   const inlineRowMetadata = !editing ? (
     <span
       data-inline-thread-row-metadata=""
@@ -344,10 +314,9 @@ export const ThreadRow = memo(function ThreadRow({
                   {title}
                 </span>
               )}
-              {inlineRowMetadata}
               {projectMetadata}
+              {inlineRowMetadata}
               {subagentBadge}
-              {machineMetadata}
               {thread.indicatorLabel ? (
                 <span className="sr-only">{thread.indicatorLabel}</span>
               ) : null}
@@ -399,7 +368,7 @@ export const ThreadRow = memo(function ThreadRow({
                   {age}
                 </span>
               </span>
-              <span className="flex min-w-0 items-center justify-between gap-2 ps-5">
+              <span className="flex h-4 min-w-0 items-center justify-between gap-2 ps-5">
                 <span className="flex min-w-0 items-center gap-1 text-[10px] leading-tight">
                   {focusStateText ? (
                     <span
@@ -425,10 +394,9 @@ export const ThreadRow = memo(function ThreadRow({
                   ) : null}
                   {settledBadge}
                 </span>
-                <span className="flex shrink-0 items-center gap-1.5 text-muted-foreground">
+                <span data-row-trailing-metadata="" className="flex shrink-0 items-center gap-1.5 text-muted-foreground">
                   {inlineRowMetadata}
                   {subagentBadge}
-                  {machineMetadata}
                   {thread.indicatorLabel ? (
                     <span className="sr-only">{thread.indicatorLabel}</span>
                   ) : null}
@@ -464,15 +432,12 @@ export const ThreadRow = memo(function ThreadRow({
             )}
             {settledBadge}
             {focusView ? null : focusMarker}
-            {inlineRowMetadata}
             {projectMetadata}
+            {inlineRowMetadata}
             {subagentBadge}
-            <span className="flex shrink-0 items-center gap-1 text-muted-foreground">
-              {machineMetadata}
-              {thread.indicatorLabel ? (
-                <span className="sr-only">{thread.indicatorLabel}</span>
-              ) : null}
-            </span>
+            {thread.indicatorLabel ? (
+              <span className="sr-only">{thread.indicatorLabel}</span>
+            ) : null}
           </span>
           )}
 
