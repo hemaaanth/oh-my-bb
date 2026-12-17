@@ -69,7 +69,7 @@ function SandboxSizeInputs({ value, onChange }: PluginMachineProviderInputsProps
 export default definePluginApp((app) => {
   for (const [id, component] of [
     ["preferences", LazyPreferencesSettings], ["providers", LazyProviderSettings],
-    ["runtime-images", LazyRuntimeSettings], ["oh-my-bb", LazyIntegrationSettings], ["more", LazyMoreSettings],
+    ["runtime-images", LazyRuntimeSettings], ["more", LazyMoreSettings], ["oh-my-bb", LazyIntegrationSettings],
   ] as const) app.slots.settingsSection({ id, component });
   app.slots.experimental_threadInfoSection({
     id: "sandbox",

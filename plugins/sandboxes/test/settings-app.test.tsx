@@ -107,7 +107,7 @@ it("removes stale retry eligibility when the real observer re-reads an expired s
 });
 
 it("registers settings without a rail page and loads only local metadata on view", async () => {
-  expect(app.settingsSections.map(section => section.id)).toEqual(["preferences", "providers", "runtime-images", "oh-my-bb", "more"]);
+  expect(app.settingsSections.map(section => section.id)).toEqual(["preferences", "providers", "runtime-images", "more", "oh-my-bb"]);
   const slots = app.settingsSections.map(section => renderSlot(section, {}, { rpc: baseRpc as never }));
   await slots[0]!.findByRole("switch", { name: "Copy GitHub CLI login" });
   await slots[1]!.findByRole("button", { name: "Daytona options" });
@@ -117,8 +117,8 @@ it("registers settings without a rail page and loads only local metadata on view
   expect(slots[0]!.getByRole("textbox", { name: /Git HTTPS username/ })).toBeTruthy();
   expect(slots[0]!.queryByRole("textbox", { name: /Browser auth state file/ })).toBeNull();
   expect(slots[1]!.queryByText("Nirvana")).toBeNull();
-  fireEvent.click(slots[4]!.getByRole("button", { name: "Open setup guide" }));
-  expect(await slots[4]!.findByRole("heading", { name: "Sandboxes setup guide" })).toBeTruthy();
+  fireEvent.click(slots[3]!.getByRole("button", { name: "Open setup guide" }));
+  expect(await slots[3]!.findByRole("heading", { name: "Sandboxes setup guide" })).toBeTruthy();
 });
 
 it("lets owners choose image contents, keeps project CLIs opt-in and saves a recipe without building", async () => {
