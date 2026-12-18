@@ -133,7 +133,7 @@ root = Toggle("notify", "Notify me")
 
 `Choice(name: string, options: (string | {label: string, value?: string, detail?: string})[], label?: string, multiple?: boolean, value?: $binding<string | string[]>, rules?: Record<string, boolean | number | string> | string[])`
 
-Pick one option, or several with multiple true. Shown as pills, so keep options short; options are strings or {label, value?, detail?}; value defaults to label and is what is sent. For options that need a line of detail use Radio or CheckBoxGroup; for a long list use Select. rules validates on Form submit ({required: true, minLength: 3, email: true, min: 1, max: 100, pattern: "..."} or ["required", ...]).
+Pick one option, or several with multiple true. Never add synthetic combo options ("Both", "All", "Mix") or next-steps lists to single-select Choice — pass multiple true or use FollowUps / CheckBoxGroup. Shown as pills, so keep options short; options are strings or {label, value?, detail?}; value defaults to label and is what is sent. For options that need a line of detail use Radio or CheckBoxGroup; for a long list use Select. rules validates on Form submit ({required: true, minLength: 3, email: true, min: 1, max: 100, pattern: "..."} or ["required", ...]).
 
 One:
 
@@ -151,7 +151,7 @@ root = Choice("days", ["Mon", "Tue", "Wed", "Thu", "Fri"], "Days", true, ["Mon",
 
 `Radio(name: string, options: (string | {label: string, value?: string, detail?: string})[], label?: string, value?: $binding<string>, rules?: Record<string, boolean | number | string> | string[])`
 
-Pick exactly one option from a short column of radio buttons; options are strings or {label, value?, detail?}; value defaults to label and is what is sent, and detail shows under the option. Arrow keys move the pick. rules validates on Form submit ({required: true, minLength: 3, email: true, min: 1, max: 100, pattern: "..."} or ["required", ...]).
+Pick exactly one strictly mutually exclusive option from a short column of radio buttons; never include combo options ("Both", "All", "Mix") or next-steps lists (use CheckBoxGroup or FollowUps instead). options are strings or {label, value?, detail?}; value defaults to label and is what is sent, and detail shows under the option. Arrow keys move the pick. rules validates on Form submit ({required: true, minLength: 3, email: true, min: 1, max: 100, pattern: "..."} or ["required", ...]).
 
 With detail:
 
@@ -217,7 +217,7 @@ root = Select("tz", [{label: "London", value: "Europe/London"}, {label: "New Yor
 
 `OptionCards(name: string, options: (string | {label: string, value?: string, detail?: string, icon?: string, image?: string})[], label?: string, multiple?: boolean, value?: $binding<string | string[]>)`
 
-Pick one of a few rich options shown as cards side by side, or several with multiple true. options are {label, value?, detail?, icon?, image?}; value defaults to label. image is a scoped file or https picture; its separate expand button does not change the choice. icon is one of: arrowdown, arrowleft, arrowright, arrowup, bell, bookmark, bug, calendar, check, chevrondown, chevronleft, chevronright, chevronup, help, clock, code, copy, download, more, external, eye, file, filter, folder, branch, heart, home, info, idea, link, lock, mail, minus, pause, edit, play, plus, refresh, rocket, search, send, settings, share, sparkles, star, thumbsdown, thumbsup, trash, warning, upload, user, close, zap.
+Pick one of a few rich options shown as cards side by side, or several with multiple true. Never invent synthetic combo cards ("Both", "All", "Mix", "A + B") or put next-steps lists in single-select OptionCards — pass multiple true instead. options are {label, value?, detail?, icon?, image?}; value defaults to label. image is a scoped file or https picture; its separate expand button does not change the choice. icon is one of: arrowdown, arrowleft, arrowright, arrowup, bell, bookmark, bug, calendar, check, chevrondown, chevronleft, chevronright, chevronup, help, clock, code, copy, download, more, external, eye, file, filter, folder, branch, heart, home, info, idea, link, lock, mail, minus, pause, edit, play, plus, refresh, rocket, search, send, settings, share, sparkles, star, thumbsdown, thumbsup, trash, warning, upload, user, close, zap.
 
 One:
 

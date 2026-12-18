@@ -11,6 +11,7 @@ import { ADDITIONAL_COMMENTS_FIELD } from "../answers.js";
 import { AttachButton, AttachmentScopeContext, AttachmentTray, useAttachmentDropZone, useFieldPaste, useScopeAttachments } from "../attachments.js";
 import { CANCELLED_SENTINEL, Label, ReadOnlyNote, SentContext, SentNote, field, focusRing, sentControl, useLocked, useReadOnly, type Group } from "../kit.js";
 import { useImageResource } from "../image-resource.js";
+import { guardSingleSelectOptions } from "../selection-guards.js";
 import { Lightbox, lightboxImage } from "../viewer.js";
 
 /** True when the enclosing interactive Form already provides an Additional comments box, avoiding duplicate textareas. */
@@ -121,7 +122,14 @@ function usePick<V>(name: string, list: Option[], multiple: boolean | undefined,
     state.setValue(ordered as never);
     onPickValue?.(ordered);
   };
-  return { chosen, pick, current, locked: useLocked() };
+  const allChosen = Boolean(multiple) && list.length > 0 && list.every((o) => chosen.has(o.value));
+  const toggleAll = () => {
+    if (!multiple) return;
+    const ordered = allChosen ? [] : list.map((o) => o.value);
+    state.setValue(ordered as never);
+    onPickValue?.(ordered);
+  };
+  return { chosen, pick, allChosen, toggleAll, current, locked: useLocked() };
 }
 
 /** A labelled group of controls. A <label> would forward clicks to its first button. */
@@ -318,13 +326,21 @@ const Toggle = defineComponent({
 const Choice = defineComponent({
   name: "Choice",
   props: z.object({ name: z.string(), options, label: z.string().optional(), multiple: z.boolean().optional(), value: reactive(z.union([z.string(), z.array(z.string())]).optional()), rules: rulesSchema }),
-  description: `Pick one option, or several with multiple true. Shown as pills, so keep options short; ${optionsHelp}. For options that need a line of detail use Radio or CheckBoxGroup; for a long list use Select. ${RULES_HELP}`,
+  description: `Pick one option, or several with multiple true. Never add synthetic combo options ("Both", "All", "Mix") or next-steps lists to single-select Choice — pass multiple true or use FollowUps / CheckBoxGroup. Shown as pills, so keep options short; ${optionsHelp}. For options that need a line of detail use Radio or CheckBoxGroup; for a long list use Select. ${RULES_HELP}`,
   component: ({ props }) => {
-    const list = optionsOf(props.options);
-    const { chosen, pick, current, locked } = usePick(props.name, list, props.multiple, props.value, (next) => val.onChangeValidate(next));
+    const rawList = optionsOf(props.options);
+    const guarded = guardSingleSelectOptions(rawList, { name: props.name, label: props.label, multiple: props.multiple });
+    const list = guarded.options;
+    const multiple = guarded.multiple;
+    const { chosen, pick, allChosen, toggleAll, current, locked } = usePick(props.name, list, multiple, props.value, (next) => val.onChangeValidate(next));
     const val = useValidatedField(props.name, current, props.rules);
-    return <Titled label={props.label} name={props.name}>
-      <div className="flex flex-wrap gap-1.5">{list.map((o) => <button key={o.value} type="button" title={o.detail} aria-pressed={chosen.has(o.value)} disabled={locked} onClick={() => pick(o.value)} className={`cursor-pointer rounded-md border px-2.5 py-1 disabled:opacity-60 ${focusRing} ${chosen.has(o.value) ? "border-primary bg-primary text-primary-foreground" : "border-input text-foreground hover:bg-state-hover"}`}>{o.label}</button>)}</div>
+    const aside = multiple && list.length >= 2 && !locked ? (
+      <button type="button" onClick={toggleAll} className={`cursor-pointer rounded-sm text-xs text-muted-foreground hover:text-foreground ${focusRing}`}>
+        {allChosen ? "Clear" : "Select all"}
+      </button>
+    ) : null;
+    return <Titled label={props.label} name={props.name} aside={aside}>
+      <div className="flex flex-wrap gap-1.5">{list.map((o) => <button key={o.value} type="button" title={o.detail} aria-pressed={chosen.has(o.value)} disabled={locked} onClick={() => pick(o.value)} className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2.5 py-1 disabled:opacity-60 ${focusRing} ${chosen.has(o.value) ? "border-primary bg-primary text-primary-foreground" : "border-input text-foreground hover:bg-state-hover"}`}>{multiple && chosen.has(o.value) ? <Check className="size-3.5 shrink-0" aria-hidden /> : null}{o.label}</button>)}</div>
       <FieldError error={val.error} />
     </Titled>;
   },
@@ -332,15 +348,26 @@ const Choice = defineComponent({
 
 /** Radio buttons or checkboxes in a column, each with an optional line of detail. */
 function OptionList({ name, label, items, multiple, value, checklist, rules }: { name: string; label?: string; items: unknown; multiple?: boolean; value: unknown; checklist?: boolean; rules?: RulesInput }) {
-  const list = optionsOf(items);
-  const { chosen, pick, current, locked } = usePick(name, list, multiple, value, (next) => val.onChangeValidate(next));
+  const rawList = optionsOf(items);
+  const guarded = multiple ? { multiple: true, options: rawList } : guardSingleSelectOptions(rawList, { name, label, multiple: undefined });
+  const list = guarded.options;
+  const effectiveMultiple = guarded.multiple;
+  const { chosen, pick, allChosen, toggleAll, current, locked } = usePick(name, list, effectiveMultiple, value, (next) => val.onChangeValidate(next));
   const val = useValidatedField(name, current, rules);
   const group = useId();
   const done = list.filter((o) => chosen.has(o.value)).length;
-  return <Titled label={label} name={name} role={multiple ? "group" : "radiogroup"} aside={checklist && list.length ? <span className="tabular-nums">{done} of {list.length} done</span> : null}>
+  const selectAllBtn = effectiveMultiple && list.length >= 2 && !locked ? (
+    <button type="button" onClick={toggleAll} className={`cursor-pointer rounded-sm text-xs text-muted-foreground hover:text-foreground ${focusRing}`}>
+      {allChosen ? "Clear" : "Select all"}
+    </button>
+  ) : null;
+  const aside = checklist && list.length
+    ? <span className="flex items-center gap-2"><span className="tabular-nums">{done} of {list.length} done</span>{selectAllBtn}</span>
+    : selectAllBtn;
+  return <Titled label={label} name={name} role={effectiveMultiple ? "group" : "radiogroup"} aside={aside}>
     <div className="flex flex-col gap-1.5">{list.map((o) => (
       <label key={o.value} className="flex w-fit cursor-pointer items-start gap-2 text-foreground">
-        <input type={multiple ? "checkbox" : "radio"} name={group} className={`mt-1 shrink-0 accent-primary disabled:opacity-60 ${focusRing}`} checked={chosen.has(o.value)} disabled={locked} onChange={() => pick(o.value)} />
+        <input type={effectiveMultiple ? "checkbox" : "radio"} name={group} className={`mt-1 shrink-0 accent-primary disabled:opacity-60 ${focusRing}`} checked={chosen.has(o.value)} disabled={locked} onChange={() => pick(o.value)} />
         <span className="flex min-w-0 flex-col"><span className={checklist && chosen.has(o.value) ? "text-muted-foreground line-through" : ""}>{o.label}</span>{o.detail ? <span className="text-muted-foreground">{o.detail}</span> : null}</span>
       </label>
     ))}</div>
@@ -351,7 +378,7 @@ function OptionList({ name, label, items, multiple, value, checklist, rules }: {
 const Radio = defineComponent({
   name: "Radio",
   props: z.object({ name: z.string(), options, label: z.string().optional(), value: reactive(z.string().optional()), rules: rulesSchema }),
-  description: `Pick exactly one option from a short column of radio buttons; ${optionsHelp}, and detail shows under the option. Arrow keys move the pick. ${RULES_HELP}`,
+  description: `Pick exactly one strictly mutually exclusive option from a short column of radio buttons; never include combo options ("Both", "All", "Mix") or next-steps lists (use CheckBoxGroup or FollowUps instead). ${optionsHelp}, and detail shows under the option. Arrow keys move the pick. ${RULES_HELP}`,
   component: ({ props }) => <OptionList name={props.name} label={props.label} items={props.options} value={props.value} rules={props.rules} />,
 });
 
@@ -417,16 +444,24 @@ const OptionCards = defineComponent({
     multiple: z.boolean().optional(),
     value: reactive(z.union([z.string(), z.array(z.string())]).optional()),
   }),
-  description: `Pick one of a few rich options shown as cards side by side, or several with multiple true. options are {label, value?, detail?, icon?, image?}; value defaults to label. image is a scoped file or https picture; its separate expand button does not change the choice. icon is one of: ${ICON_NAMES}.`,
+  description: `Pick one of a few rich options shown as cards side by side, or several with multiple true. Never invent synthetic combo cards ("Both", "All", "Mix", "A + B") or put next-steps lists in single-select OptionCards — pass multiple true instead. options are {label, value?, detail?, icon?, image?}; value defaults to label. image is a scoped file or https picture; its separate expand button does not change the choice. icon is one of: ${ICON_NAMES}.`,
   component: ({ props }) => {
-    const list = optionsOf(props.options);
-    const { chosen, pick, locked } = usePick(props.name, list, props.multiple, props.value);
+    const rawList = optionsOf(props.options);
+    const guarded = guardSingleSelectOptions(rawList, { name: props.name, label: props.label, multiple: props.multiple });
+    const list = guarded.options;
+    const multiple = guarded.multiple;
+    const { chosen, pick, allChosen, toggleAll, locked } = usePick(props.name, list, multiple, props.value);
     const form = useFormName();
     const formHasComments = useContext(FormHasCommentsContext);
     const onPaste = useFieldPaste(locked);
     const needsNote = Boolean(form) && !formHasComments && list.some((o) => chosen.has(o.value) && (FREEFORM_OPTION_RE.test(o.label) || FREEFORM_OPTION_RE.test(o.value)));
     const note = useField(`${props.name}_feedback`, undefined as string | undefined);
-    return <Titled label={props.label} name={props.name}>
+    const aside = multiple && list.length >= 2 && !locked ? (
+      <button type="button" onClick={toggleAll} className={`cursor-pointer rounded-sm text-xs text-muted-foreground hover:text-foreground ${focusRing}`}>
+        {allChosen ? "Clear" : "Select all"}
+      </button>
+    ) : null;
+    return <Titled label={props.label} name={props.name} aside={aside}>
       <div className="grid min-w-0 grid-cols-[repeat(auto-fill,minmax(min(11rem,100%),1fr))] gap-2">{list.map(option => <OptionCard key={option.value} option={option} on={chosen.has(option.value)} locked={locked} pick={() => pick(option.value)} />)}</div>
       {needsNote ? <textarea
         className={`${field} mt-2 min-h-16 resize-y`}

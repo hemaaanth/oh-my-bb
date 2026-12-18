@@ -250,6 +250,37 @@ describe("Form", () => {
     expect(handleRef.current?.getItems("feedback")).toHaveLength(1);
   });
 
+  it("auto-upgrades single-select combo cards and next-steps Choice/Radio controls to multi-select with Select all", async () => {
+    const events: ActionEvent[] = [];
+    const comboCode = `root = Form("combo", [OptionCards("right", ["Alpha", "Beta", "Both"], "Which?")], [Button("Continue")])`;
+    render(<HostContext.Provider value={chat}><Renderer response={comboCode} library={specLibrary} isStreaming={false} onAction={(event) => events.push(event)} /></HostContext.Provider>);
+    expect(await screen.findByText("Alpha")).toBeTruthy();
+    expect(screen.getByText("Beta")).toBeTruthy();
+    // Pure synthetic "Both" card is stripped and replaced by multi-select + Select all.
+    expect(screen.queryByText("Both")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Select all" }));
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    await waitFor(() => expect(events).toHaveLength(1));
+    expect((events[0]!.formState?.combo as Record<string, { value: unknown }>).right.value).toEqual(["Alpha", "Beta"]);
+
+    cleanup();
+    events.length = 0;
+    const nextStepsChoice = `root = Form("steps", [Choice("focus", ["Patch live card", "Try @page mention", "Commit Wave 5"], "Try next")], [Button("Continue")])`;
+    render(<HostContext.Provider value={chat}><Renderer response={nextStepsChoice} library={specLibrary} isStreaming={false} onAction={(event) => events.push(event)} /></HostContext.Provider>);
+    fireEvent.click(await screen.findByRole("button", { name: "Patch live card" }));
+    fireEvent.click(screen.getByRole("button", { name: "Commit Wave 5" }));
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    await waitFor(() => expect(events).toHaveLength(1));
+    expect((events[0]!.formState?.steps as Record<string, { value: unknown }>).focus.value).toEqual(["Patch live card", "Commit Wave 5"]);
+
+    cleanup();
+    const comboRadio = `root = Form("rad", [Radio("pick", ["One", "Two", "Mix"], "Pick")], [Button("Continue")])`;
+    render(<HostContext.Provider value={chat}><Renderer response={comboRadio} library={specLibrary} isStreaming={false} /></HostContext.Provider>);
+    const boxes = await screen.findAllByRole("checkbox");
+    expect(boxes).toHaveLength(2);
+    expect(screen.queryByText("Mix")).toBeNull();
+  });
+
   it("blocks Form submission when built-in rules fail and submits once corrected", async () => {
     const events: ActionEvent[] = [];
     const code = `root = Form("signup", [Input("name", "Name", "Ada", null, {required: true, minLength: 3}), Input("email", "Email", "a@b.co", null, ["required", "email"]), Select("plan", ["Free", "Pro"], "Plan", "Pick one", null, {required: true}), Stepper("seats", "Seats", 0, 10, 1, 1, {min: 2})], [Button("Create")])`;

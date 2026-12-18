@@ -1,4 +1,5 @@
 import type { ElementNode } from "@openuidev/lang-core";
+import { findSyntheticComboOptions, isNextStepsSelection, type SelectionOption } from "../../app/spec/selection-guards.js";
 import { specElements } from "./evaluate.js";
 import type { SpecIssue } from "./check.js";
 
@@ -161,7 +162,61 @@ function galleryHints(props: Record<string, unknown>): string[] {
   return [];
 }
 
-/** Non-fatal design and readability hints for evaluated OpenUI component trees. */
+function selectionOptions(raw: unknown): SelectionOption[] {
+  if (!Array.isArray(raw)) return [];
+  const out: SelectionOption[] = [];
+  for (const item of raw) {
+    if (typeof item === "string" && item.trim()) {
+      out.push({ value: item.trim(), label: item.trim() });
+    } else if (item && typeof item === "object") {
+      const rec = item as Record<string, unknown>;
+      const label = typeof rec.label === "string" && rec.label.trim() ? rec.label.trim()
+        : typeof rec.title === "string" && rec.title.trim() ? rec.title.trim()
+        : typeof rec.value === "string" && rec.value.trim() ? rec.value.trim()
+        : "";
+      if (!label) continue;
+      const value = typeof rec.value === "string" && rec.value.trim() ? rec.value.trim() : label;
+      const detail = typeof rec.detail === "string" ? rec.detail : typeof rec.description === "string" ? rec.description : undefined;
+      out.push({ value, label, ...(detail ? { detail } : {}) });
+    }
+  }
+  return out;
+}
+
+function selectionGuardErrors(node: ElementNode): SpecIssue[] {
+  const { typeName, props } = node;
+  if (typeName !== "OptionCards" && typeName !== "Choice" && typeName !== "Radio") return [];
+  if (props.multiple === true) return [];
+  const options = selectionOptions(props.options);
+  if (options.length < 2) return [];
+  const name = typeof props.name === "string" ? props.name : undefined;
+  const label = typeof props.label === "string" ? props.label : undefined;
+  const issues: SpecIssue[] = [];
+
+  const combos = findSyntheticComboOptions(options);
+  if (combos.length > 0) {
+    const quoted = combos.slice(0, 3).map((c) => JSON.stringify(c)).join(", ");
+    issues.push({
+      severity: "error",
+      kind: "hint",
+      component: typeName,
+      message: `Synthetic combo option(s) ${quoted} in single-select ${typeName}. Remove combo options and set multiple: true (or use CheckBoxGroup / Checklist) so the reader can select any combination.`,
+    });
+  }
+
+  if (isNextStepsSelection(name, label, options)) {
+    issues.push({
+      severity: "error",
+      kind: "hint",
+      component: typeName,
+      message: `Next-steps list in single-select ${typeName}${name ? ` (${JSON.stringify(name)})` : ""}. Use FollowUps (multi-select checklist by default), CheckBoxGroup, or pass multiple: true unless choices are strictly mutually exclusive.`,
+    });
+  }
+
+  return issues;
+}
+
+/** Design, readability, and selection-guard checks for evaluated OpenUI component trees. */
 export function collectHints(root: ElementNode): SpecIssue[] {
   const issues: SpecIssue[] = [];
   for (const node of specElements(root)) {
@@ -173,6 +228,8 @@ export function collectHints(root: ElementNode): SpecIssue[] {
       for (const message of galleryHints(node.props)) {
         issues.push({ severity: "warning", kind: "hint", component: "Gallery", message });
       }
+    } else if (node.typeName === "OptionCards" || node.typeName === "Choice" || node.typeName === "Radio") {
+      issues.push(...selectionGuardErrors(node));
     }
   }
   return issues;
