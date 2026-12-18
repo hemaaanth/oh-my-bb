@@ -2,6 +2,9 @@
 // so it reads like something a person typed: field labels, option labels, no generic "Send".
 import type { ActionEvent, ParseResult } from "@openuidev/react-lang";
 
+/** Reserved field name for Form's built-in Additional comments input. */
+export const ADDITIONAL_COMMENTS_FIELD = "__additional_comments";
+
 /** A form field's label and its option labels by value. */
 type Field = { label?: string; options: Map<string, string> };
 /** A Form's fields by name, and how many buttons it has. */
@@ -81,12 +84,17 @@ function answersOf(event: ActionEvent, fields?: FormFields): { button: string; h
   const known = info?.fields;
   // In the form's own order: form state lists fields in the order they were touched.
   const order = [...(known?.keys() ?? [])];
-  const rank = (name: string) => { const at = order.indexOf(name); return at < 0 ? order.length : at; };
+  const rank = (name: string) => {
+    if (name === ADDITIONAL_COMMENTS_FIELD) return order.length + 1;
+    const at = order.indexOf(name);
+    return at < 0 ? order.length : at;
+  };
   const entries = form && typeof form === "object" ? Object.entries(form as Record<string, { value?: unknown }>).sort(([a], [b]) => rank(a) - rank(b)) : [];
   const answers = entries.flatMap(([name, entry]) => {
     const field = known?.get(name);
     const answer = show(entry?.value, field);
-    return answer ? [{ label: field?.label ?? humanize(name), answer }] : [];
+    const label = name === ADDITIONAL_COMMENTS_FIELD ? "Additional comments" : (field?.label ?? humanize(name));
+    return answer ? [{ label, answer }] : [];
   });
   const button = event.humanFriendlyMessage?.trim() ?? "";
   const chose = !GENERIC.test(button) && info?.buttons !== 1;
@@ -140,7 +148,14 @@ export function replyParts(event: ActionEvent, fields?: FormFields, heading?: st
     const context = [baseContext, extraText].filter(Boolean).join("\n\n") || null;
     return { text, context, ...(quote ? { quote } : {}) };
   };
-  const { quote, answer } = event.params ?? {};
+  const { quote, answer, direction } = event.params ?? {};
+  if (direction === true) {
+    const note = typeof answer === "string" ? answer.trim() : "";
+    const text = note ? `Different direction:\n${note}` : "Different direction";
+    const resolvedQuote = typeof quote === "string" && quote.trim() ? quote.trim() : heading?.trim() || undefined;
+    const context = extraText || null;
+    return { text, context, ...(resolvedQuote ? { quote: resolvedQuote } : {}) };
+  }
   if (typeof quote === "string" && typeof answer === "string") return withContext(answer, quote);
   const { head, answers } = answersOf(event, fields);
   if (!answers.length) return withContext(full);

@@ -52,8 +52,8 @@ export const CATALOG_COMPONENT_NAMES: readonly string[] = examples.map(entry => 
 export const GUIDANCE_COMPONENT_MAP = [
   { content: "explaining how something works, an architecture, flow or dependency", components: ["Diagram", "Mermaid"], note: "sequences, states, schemas → Mermaid; structure → Tree; order of events → Timeline" },
   { content: "comparing two or more options, tools or approaches", components: ["Compare", "Table"], note: "with a recommendation → Decision" },
-  { content: "needing the user's choice, priorities, ratings or feedback", components: ["Form", "OptionCards", "Radio", "Checklist", "Rating", "Slider", "TextArea"], note: "never end on an open question that these could answer" },
-  { content: "likely next asks", components: ["FollowUps"], note: "2-4 prompts at the end; multiple true when the reader may want several" },
+  { content: "needing the user's choice, priorities, ratings or feedback", components: ["Form", "OptionCards", "Radio", "Checklist", "Rating", "Slider", "TextArea"], note: "use multi-select unless mutually exclusive; Forms auto-add comments, attachments, Different direction, Cancel" },
+  { content: "likely next asks", components: ["FollowUps"], note: "2-4 prompts; multi-checklist by default (false only if mutually exclusive)" },
   { content: "numbers, trends, shares, limits", components: ["Stats", "Chart", "Sparkline", "SegmentedBar", "Gauge"], note: "Stats takes Stat(...) calls; Chart type: bar|line|area|stackedBar|horizontalBar|pie|donut|radar|radial|scatter|funnel|histogram|box|heatmap" },
   { content: "how-to, setup with a current step, or a key caveat", components: ["Steps", "Snippet", "Callout"] },
   { content: "status or readiness with two or more checks", components: ["Status", "Acceptance", "Provenance"], note: "Status state: on-track|at-risk|off-track|blocked|done, next actions in Status.next; pass/fail checks → Acceptance; build identity → Provenance" },
@@ -83,7 +83,7 @@ root = Diagram([{id: "ui", label: "Web app"}, {id: "api", label: "API"}, {id: "q
 root = Compare(["Vitest", "Jest"], [{criterion: "Cold run (s)", values: [1.2, 4.8], better: "low"}, {criterion: "ESM", values: ["Native", "Flag"]}], "Vitest")
 \`\`\`
 \`\`\`openui-lang
-form = Form("next", [OptionCards("focus", [{label: "Speed", icon: "zap", detail: "Cut cold start first"}, {label: "Polish", icon: "sparkles", detail: "Fix the rough UI edges"}], "What matters most?"), TextArea("notes", "Anything else?")], [Button("Send")])
+form = Form("next", [OptionCards("focus", [{label: "Speed", icon: "zap", detail: "Cut cold start first"}, {label: "Polish", icon: "sparkles", detail: "Fix the rough UI edges"}], "What matters most?", true)], [Button("Continue")])
 more = FollowUps(["Show the slow paths", "Draft the plan"])
 root = Stack([form, more])
 \`\`\`

@@ -16,8 +16,9 @@ import type { PagesRpc } from "../contract.js";
 import { ActivityMotion } from "./activity-motion.js";
 import { UUID } from "./directives.js";
 import { specLibrary } from "./spec/catalog.js";
+import { AttachmentsProvider, type AttachmentsHandle, type UploadedAttachment } from "./spec/attachments.js";
 import { HostContext } from "./spec/host.js";
-import { SentContext } from "./spec/kit.js";
+import { CANCELLED_SENTINEL, SentContext } from "./spec/kit.js";
 import { MIN_POLL_SECONDS, useBbHost, useBbTools } from "./specHost.js";
 import { PORTAL_SCOPE, QuietLine, focusRing, menuContent, menuItem, messageOf } from "./ui.js";
 import { REALTIME_CHANNEL, useThreadPins } from "./data.js";
@@ -120,6 +121,7 @@ export function SpecCard({
   const [copied, setCopied] = useState(false);
   // Field labels for the sent text. Read at send time, so a ref is enough.
   const fields = useRef<FormFields>(new Map());
+  const attachmentsRef = useRef<AttachmentsHandle | null>(null);
   const card = useRef<HTMLDivElement>(null);
   const dirtyRef = useRef(false);
   const skippedPollRef = useRef(false);
@@ -276,7 +278,14 @@ export function SpecCard({
     return next;
   }), [sentKey, scheduleSave]);
 
-  const sentValue = useMemo(() => ({ sent, unlock: (form: string) => mark(form, null) }), [sent, mark]);
+  const sentValue = useMemo(
+    () => ({
+      sent,
+      unlock: (form: string) => mark(form, null),
+      cancel: (form: string) => mark(form, CANCELLED_SENTINEL),
+    }),
+    [sent, mark],
+  );
 
   const onReset = useCallback(() => {
     if (saveTimerRef.current) {
@@ -288,6 +297,7 @@ export function SpecCard({
     dirtyRef.current = true;
     clearState(stateKey);
     clearState(sentKey);
+    attachmentsRef.current?.clear();
     setInitialState(undefined);
     setSent({});
     setError(null);
@@ -406,16 +416,33 @@ export function SpecCard({
     if (event.type !== BuiltinActionType.ContinueConversation) return;
     const heading = card.current?.querySelector("h1, h2, h3, h4")?.textContent ?? undefined;
     const { text, context, quote } = replyParts(event, fields.current, heading);
-    if (!text) return;
     const form = event.formName ?? "";
+    const uploaded: UploadedAttachment[] = attachmentsRef.current?.getItems(form) ?? [];
+    if (!text && uploaded.length === 0) return;
     // Lock before sending, so a double click sends once. A failed send unlocks.
-    mark(form, event.humanFriendlyMessage || text);
+    mark(form, event.humanFriendlyMessage || text || "Attached files");
+    const attachmentParts = uploaded.map((item) => item.type === "localImage"
+      ? { type: "localImage" as const, path: item.path, ...(item.sourceProjectId ? { sourceProjectId: item.sourceProjectId } : {}) }
+      : {
+          type: "localFile" as const,
+          path: item.path,
+          name: item.name,
+          ...(item.mimeType ? { mimeType: item.mimeType } : {}),
+          ...(item.sizeBytes ? { sizeBytes: item.sizeBytes } : {}),
+          ...(item.sourceProjectId ? { sourceProjectId: item.sourceProjectId } : {}),
+        });
     // The bubble shows only the answer; the agent also gets the question in a part only it sees.
-    const input = [{ type: "text" as const, text, mentions: [] }, ...(context ? [{ type: "text" as const, text: context, visibility: "agent-only" as const, mentions: [] }] : [])];
+    const input = [
+      ...(text ? [{ type: "text" as const, text, mentions: [] }] : []),
+      ...attachmentParts,
+      ...(context ? [{ type: "text" as const, text: context, visibility: "agent-only" as const, mentions: [] }] : []),
+    ];
     setError(null);
     // Record the reply first, so the header over the sent message finds it. A failed record still sends.
-    recordReply(sdk.threads as unknown as ReplyThreads, threadId, text, fenceKey, quote)
-      .catch(() => undefined)
+    const record = text
+      ? recordReply(sdk.threads as unknown as ReplyThreads, threadId, text, fenceKey, quote).catch(() => undefined)
+      : Promise.resolve();
+    record
       .then(() => sdk.threads.send({ threadId, mode: "queue-if-active", input }))
       .catch((cause: unknown) => {
         mark(form, null);
@@ -536,22 +563,24 @@ export function SpecCard({
       {cornerOverlay}
       <HostContext.Provider value={host}>
         <MotionBoundary>
-          <SentContext.Provider value={sentValue}>
-            <SpecRenderer
-              key={renderEpoch}
-              response={code}
-              library={specLibrary}
-              isStreaming={status === "streaming"}
-              initialState={renderEpoch === 0 ? initialState : undefined}
-              onStateUpdate={onStateUpdate}
-              onParseResult={onParseResult}
-              onAction={onAction}
-              toolProvider={tools}
-              refreshNonce={refreshNonce}
-              queryIds={queryIds}
-              onQueryLoadingChange={setQueryLoading}
-            />
-          </SentContext.Provider>
+          <AttachmentsProvider handleRef={attachmentsRef}>
+            <SentContext.Provider value={sentValue}>
+              <SpecRenderer
+                key={renderEpoch}
+                response={code}
+                library={specLibrary}
+                isStreaming={status === "streaming"}
+                initialState={renderEpoch === 0 ? initialState : undefined}
+                onStateUpdate={onStateUpdate}
+                onParseResult={onParseResult}
+                onAction={onAction}
+                toolProvider={tools}
+                refreshNonce={refreshNonce}
+                queryIds={queryIds}
+                onQueryLoadingChange={setQueryLoading}
+              />
+            </SentContext.Provider>
+          </AttachmentsProvider>
         </MotionBoundary>
       </HostContext.Provider>
       {error ? <QuietLine tone="error">{error}</QuietLine> : null}

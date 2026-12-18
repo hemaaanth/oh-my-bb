@@ -1,9 +1,9 @@
 // The BB side of spec fences: BB's code and diff viewers, Markdown, links, and the Pages server for
 // Query tools and web lookups. The chat fence and the gallery share it; group files only see the Host.
 import { useCallback, useMemo, useRef } from "react";
-import { Markdown, experimental_Diff as Diff, useBbNavigate, useRpc, useSettings, type ExperimentalLiveFileTarget } from "@get-bb/plugin-sdk/app";
+import { Markdown, experimental_Diff as Diff, useBbContext, useBbNavigate, useRpc, useSdk, useSettings, type ExperimentalLiveFileTarget } from "@get-bb/plugin-sdk/app";
 import type { PagesRpc, SpecResult } from "../contract.js";
-import { CodeFrame, type Host } from "./spec/host.js";
+import { CodeFrame, type Host, type UploadedAttachment } from "./spec/host.js";
 import type { Tools } from "./spec/kit.js";
 import { specTools } from "./spec/tools.js";
 import { NativeCode } from "./NativeCode.js";
@@ -17,10 +17,47 @@ const unwrap = (result: SpecResult): unknown => { if (result.ok) return result.d
 
 export function useBbHost(kind: Host["kind"], scope: { threadId?: string; blockKey?: string; appsReady?: boolean } = {}): Host {
   const rpc = useRpc<PagesRpc>();
+  const sdk = useSdk();
+  const bbContext = useBbContext();
   const navigate = useBbNavigate();
   const { threadId, blockKey = null, appsReady = true } = scope;
   const settings = useSettings();
   const animations = !settings.isLoading && settings.values?.animations !== false;
+  const projectIdRef = useRef<{ threadId: string; projectId: string } | null>(null);
+  const uploadAttachment = useMemo(() => {
+    if (kind !== "chat" || !threadId) return undefined;
+    return async (file: File): Promise<UploadedAttachment> => {
+      let projectId = bbContext.threadId === threadId ? bbContext.projectId : null;
+      if (!projectId && projectIdRef.current?.threadId === threadId) {
+        projectId = projectIdRef.current.projectId;
+      }
+      if (!projectId) {
+        const thread = await sdk.threads.get({ threadId });
+        projectId = thread.projectId;
+        projectIdRef.current = { threadId, projectId };
+      }
+      const filename = file.name?.trim() || (file.type?.startsWith("image/") ? `pasted-image-${Date.now()}.png` : `attachment-${Date.now()}`);
+      const uploaded = await sdk.projects.attachments.upload({
+        projectId,
+        clientFile: file,
+        filename,
+        ...(file.type ? { mimeType: file.type } : {}),
+      });
+      const isImage = uploaded.type === "localImage" || file.type.startsWith("image/");
+      const previewUrl = isImage && typeof URL !== "undefined" && typeof URL.createObjectURL === "function"
+        ? URL.createObjectURL(file)
+        : undefined;
+      return {
+        type: uploaded.type,
+        path: uploaded.path,
+        name: uploaded.name || filename,
+        ...(uploaded.mimeType ? { mimeType: uploaded.mimeType } : file.type ? { mimeType: file.type } : {}),
+        ...(uploaded.sizeBytes ? { sizeBytes: uploaded.sizeBytes } : file.size ? { sizeBytes: file.size } : {}),
+        ...(uploaded.sourceProjectId ? { sourceProjectId: uploaded.sourceProjectId } : {}),
+        ...(previewUrl ? { previewUrl } : {}),
+      };
+    };
+  }, [kind, threadId, bbContext.threadId, bbContext.projectId, sdk]);
   const resources = useMemo(() => hostResources(
     async (src) => {
       if (!threadId) throw new Error("A local asset needs a thread.");
@@ -55,7 +92,8 @@ export function useBbHost(kind: Host["kind"], scope: { threadId?: string; blockK
       return navigate.experimental_openFilePreview({ target, location });
     },
     replies: true,
-  }), [kind, rpc, navigate, resources, animations, threadId, blockKey, appsReady, loadText]);
+    ...(uploadAttachment ? { uploadAttachment } : {}),
+  }), [kind, rpc, navigate, resources, animations, threadId, blockKey, appsReady, loadText, uploadAttachment]);
 }
 
 export const MIN_POLL_SECONDS = 5;

@@ -10,6 +10,17 @@ export type { AssetBytes, ImageResult } from "./assets.js";
 /** Web lookups the Pages server runs for Map, Gallery, and ImageSearch. Answers are JSON. */
 export type WebMethod = "tile" | "geocode" | "search" | "image" | "wiki";
 
+/** An image or file uploaded to BB for attachment to an inline card reply. */
+export type UploadedAttachment = {
+  type: "localImage" | "localFile";
+  path: string;
+  name: string;
+  mimeType?: string;
+  sizeBytes?: number;
+  sourceProjectId?: string;
+  previewUrl?: string;
+};
+
 export type Host = {
   /** "chat" in a reply, "gallery" in settings, "page" in a published page or shared site. */
   kind: "chat" | "gallery" | "page";
@@ -33,6 +44,8 @@ export type Host = {
   openFile: ((path: string, startLine?: number, endLine?: number) => Promise<boolean>) | null;
   /** True when an action can send a message to the thread. A page cannot: components that send turn read-only and say so. */
   replies: boolean;
+  /** Uploads a pasted, dropped, or picked image/file for attachment to a chat reply. Undefined on read-only pages and gallery. */
+  uploadAttachment?: (file: File) => Promise<UploadedAttachment>;
 };
 
 const languages: Record<string, string> = {

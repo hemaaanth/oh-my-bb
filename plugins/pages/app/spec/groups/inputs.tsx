@@ -1,5 +1,5 @@
 // Inputs: fields, buttons, and the Form that sends answers to the thread.
-import { useContext, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { ACTION_STEPS, BuiltinActionType, FormNameContext, FormValidationContext, action, defineComponent, parseRules, parseStructuredRules, reactive, useCreateFormValidation, useFormName, useFormValidation, useGetFieldValue, useIsStreaming, useSetFieldValue, useStateField, useTriggerAction, type ActionPlan } from "@openuidev/react-lang";
 import {
   ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Bell, Bookmark, Bug, Calendar, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, CircleHelp, Clock, Code, Copy, Download, Ellipsis, ExternalLink, Eye, File, Filter,
@@ -7,9 +7,14 @@ import {
 } from "../icons.generated.js";
 import type { IconComponent } from "../glyph.js";
 import { z } from "zod";
-import { Label, ReadOnlyNote, SentContext, SentNote, field, focusRing, sentControl, useLocked, useReadOnly, type Group } from "../kit.js";
+import { ADDITIONAL_COMMENTS_FIELD } from "../answers.js";
+import { AttachButton, AttachmentScopeContext, AttachmentTray, useAttachmentDropZone, useFieldPaste, useScopeAttachments } from "../attachments.js";
+import { CANCELLED_SENTINEL, Label, ReadOnlyNote, SentContext, SentNote, field, focusRing, sentControl, useLocked, useReadOnly, type Group } from "../kit.js";
 import { useImageResource } from "../image-resource.js";
 import { Lightbox, lightboxImage } from "../viewer.js";
+
+/** True when the enclosing interactive Form already provides an Additional comments box, avoiding duplicate textareas. */
+const FormHasCommentsContext = createContext(false);
 
 /** A field's state. A Form sends what it holds itself, so a bound, preset, or shown value is copied into the Form too. */
 function useField<V>(name: string, value: V, shown?: unknown) {
@@ -144,9 +149,11 @@ const Input = defineComponent({
   component: ({ props }) => {
     const state = useField(props.name, props.value);
     const val = useValidatedField(props.name, state.value ?? "", props.rules);
+    const locked = useLocked();
+    const onPaste = useFieldPaste(locked);
     const invalidCls = val.error ? "border-destructive" : "";
     return <div className="flex min-w-0 flex-col gap-1">
-      <Label text={props.label}><input className={`${field} ${invalidCls}`} aria-invalid={val.error ? true : undefined} name={state.name} placeholder={props.placeholder} value={state.value ?? ""} disabled={useLocked()} onBlur={val.onBlur} onChange={(event) => { state.setValue(event.target.value); val.onChangeValidate(event.target.value); }} /></Label>
+      <Label text={props.label}><input className={`${field} ${invalidCls}`} aria-invalid={val.error ? true : undefined} name={state.name} placeholder={props.placeholder} value={state.value ?? ""} disabled={locked} onBlur={val.onBlur} onPaste={onPaste} onChange={(event) => { state.setValue(event.target.value); val.onChangeValidate(event.target.value); }} /></Label>
       <FieldError error={val.error} />
     </div>;
   },
@@ -159,9 +166,11 @@ const TextArea = defineComponent({
   component: ({ props }) => {
     const state = useField(props.name, props.value);
     const val = useValidatedField(props.name, state.value ?? "", props.rules);
+    const locked = useLocked();
+    const onPaste = useFieldPaste(locked);
     const invalidCls = val.error ? "border-destructive" : "";
     return <div className="flex min-w-0 flex-col gap-1">
-      <Label text={props.label}><textarea className={`${field} min-h-16 resize-y ${invalidCls}`} aria-invalid={val.error ? true : undefined} rows={3} name={state.name} placeholder={props.placeholder} value={state.value ?? ""} disabled={useLocked()} onBlur={val.onBlur} onChange={(event) => { state.setValue(event.target.value); val.onChangeValidate(event.target.value); }} /></Label>
+      <Label text={props.label}><textarea className={`${field} min-h-16 resize-y ${invalidCls}`} aria-invalid={val.error ? true : undefined} rows={3} name={state.name} placeholder={props.placeholder} value={state.value ?? ""} disabled={locked} onBlur={val.onBlur} onPaste={onPaste} onChange={(event) => { state.setValue(event.target.value); val.onChangeValidate(event.target.value); }} /></Label>
       <FieldError error={val.error} />
     </div>;
   },
@@ -413,7 +422,9 @@ const OptionCards = defineComponent({
     const list = optionsOf(props.options);
     const { chosen, pick, locked } = usePick(props.name, list, props.multiple, props.value);
     const form = useFormName();
-    const needsNote = Boolean(form) && list.some((o) => chosen.has(o.value) && (FREEFORM_OPTION_RE.test(o.label) || FREEFORM_OPTION_RE.test(o.value)));
+    const formHasComments = useContext(FormHasCommentsContext);
+    const onPaste = useFieldPaste(locked);
+    const needsNote = Boolean(form) && !formHasComments && list.some((o) => chosen.has(o.value) && (FREEFORM_OPTION_RE.test(o.label) || FREEFORM_OPTION_RE.test(o.value)));
     const note = useField(`${props.name}_feedback`, undefined as string | undefined);
     return <Titled label={props.label} name={props.name}>
       <div className="grid min-w-0 grid-cols-[repeat(auto-fill,minmax(min(11rem,100%),1fr))] gap-2">{list.map(option => <OptionCard key={option.value} option={option} on={chosen.has(option.value)} locked={locked} pick={() => pick(option.value)} />)}</div>
@@ -426,6 +437,7 @@ const OptionCards = defineComponent({
         value={note.value ?? ""}
         disabled={locked}
         autoFocus={!locked}
+        onPaste={onPaste}
         onChange={(event) => note.setValue(event.target.value)}
       /> : null}
     </Titled>;
@@ -678,20 +690,24 @@ export function followUpPrompts(prompts: unknown): string[] {
   return out;
 }
 
-/** What picked follow-ups send: one prompt alone, or several as "- prompt" lines. */
-export function followUpMessage(picked: string[]): string {
-  return picked.length === 1 ? picked[0] : picked.map((prompt) => `- ${prompt}`).join("\n");
+/** What picked follow-ups send: selected prompts plus any additional comments. */
+export function followUpMessage(picked: string[], comments?: string): string {
+  const base = picked.length === 1 ? picked[0] : picked.map((prompt) => `- ${prompt}`).join("\n");
+  const extra = comments?.trim() ?? "";
+  if (base && extra) return `${base}\n\nAdditional comments: ${extra}`;
+  return base || extra;
 }
 
 /** The prompts a sent follow-up message holds, so picks survive a reload. */
 export function sentFollowUps(message: string, prompts: string[]): Set<string> {
+  if (message === CANCELLED_SENTINEL) return new Set();
   const lines = new Set(message.split("\n").map((line) => line.replace(/^- /, "").trim()));
   return new Set(prompts.filter((prompt) => lines.has(prompt)));
 }
 
 /** The header over the sent message quotes the label, when there is one. */
-const quoteLabel = (label: string | undefined, answer: string): ActionPlan | undefined =>
-  label?.trim() ? { params: { quote: label.trim(), answer } } as unknown as ActionPlan : undefined;
+const quoteLabel = (label: string | undefined, answer: string, extra?: Record<string, unknown>): ActionPlan | undefined =>
+  label?.trim() || extra ? { params: { ...(label?.trim() ? { quote: label.trim(), answer } : {}), ...(extra ?? {}) } } as unknown as ActionPlan : undefined;
 
 function FollowUp({ prompt, label }: { prompt: string; label?: string }) {
   // Own: a prompt is sent alone, even inside a Form.
@@ -701,49 +717,163 @@ function FollowUp({ prompt, label }: { prompt: string; label?: string }) {
   </button>;
 }
 
-/** Follow-ups with a checkbox each and one Send button, for next steps that do not exclude each other. */
+/** Follow-ups with checkboxes, Select all, Additional comments, attachments, Different direction, and Cancel. */
 function PickFollowUps({ prompts, label }: { prompts: string[]; label?: string }) {
   const trigger = useTriggerAction();
-  // Own, like a single follow-up: sent alone, even inside a Form.
-  const sentText = useContext(SentContext).sent[""];
+  const sentCtx = useContext(SentContext);
+  const scope = "";
+  const sentText = sentCtx.sent[scope];
   const streaming = useIsStreaming();
   const readOnly = useReadOnly();
-  const locked = streaming || readOnly || sentText !== undefined;
+  const [localCancelled, setLocalCancelled] = useState(false);
+  const cancelled = sentText === CANCELLED_SENTINEL || localCancelled;
+  const locked = streaming || readOnly || sentText !== undefined || localCancelled;
   const [picked, setPicked] = useState<string[]>([]);
-  const sent = sentText === undefined ? null : sentFollowUps(sentText, prompts);
+  const [notes, setNotes] = useState("");
+  const [directionMode, setDirectionMode] = useState(false);
+  const notesRef = useRef<HTMLTextAreaElement>(null);
+  const attachments = useScopeAttachments(scope);
+  const drop = useAttachmentDropZone(scope, locked);
+
+  const sent = sentText === undefined || sentText === CANCELLED_SENTINEL ? null : sentFollowUps(sentText, prompts);
   const chosen = prompts.filter((prompt) => picked.includes(prompt));
+  const allPicked = prompts.length > 0 && chosen.length === prompts.length;
+  const hasContent = chosen.length > 0 || notes.trim().length > 0 || attachments.items.length > 0;
+  const hasDirectionContent = notes.trim().length > 0 || attachments.items.length > 0;
+
   const toggle = (prompt: string) => setPicked((current) => current.includes(prompt) ? current.filter((item) => item !== prompt) : [...current, prompt]);
+  const toggleAll = () => setPicked(allPicked ? [] : [...prompts]);
+
   const send = () => {
-    if (!chosen.length) return;
-    const message = followUpMessage(chosen);
+    if (!hasContent || attachments.uploading > 0) return;
+    const message = followUpMessage(chosen, notes) || (attachments.items.length > 0 ? "See attached" : "");
+    if (!message) return;
+    setDirectionMode(false);
     void trigger(message, undefined, quoteLabel(label, message));
   };
-  return <>
-    {prompts.map((prompt) => {
-      const on = sent ? sent.has(prompt) : picked.includes(prompt);
-      return <label key={prompt} className={`flex w-full cursor-pointer items-center gap-2 border-t border-border-hairline py-1.5 text-foreground ${sent && !on ? "opacity-40" : ""} ${sent && on ? "font-medium" : ""}`}>
-        <input type="checkbox" className={`shrink-0 accent-primary disabled:opacity-60 ${focusRing}`} checked={on} disabled={locked} onChange={() => toggle(prompt)} />
-        <span className="min-w-0 flex-1">{prompt}</span>
-      </label>;
-    })}
-    {prompts.length ? <div className="border-t border-border-hairline pt-2">
-      <button type="button" aria-pressed={sent ? true : undefined} disabled={locked || !chosen.length} onClick={send} className={`inline-flex w-fit items-center gap-1.5 rounded-md px-3 py-1.5 font-medium ${focusRing} ${sendButton("primary", Boolean(sent), true)}`}>
-        {sent ? <><Check aria-hidden className="size-3.5 text-success" />Sent</> : chosen.length > 1 ? `Send ${chosen.length}` : "Send"}
-      </button>
-    </div> : null}
-  </>;
+
+  const sendDirection = () => {
+    if (attachments.uploading > 0) return;
+    if (!hasDirectionContent) {
+      setDirectionMode(true);
+      requestAnimationFrame(() => notesRef.current?.focus());
+      return;
+    }
+    const trimmed = notes.trim();
+    const message = trimmed ? `Different direction:\n${trimmed}` : "Different direction";
+    setDirectionMode(false);
+    void trigger(message, undefined, quoteLabel(label, trimmed, { direction: true, answer: trimmed }));
+  };
+
+  const cancel = () => {
+    setDirectionMode(false);
+    if (sentCtx.cancel) sentCtx.cancel(scope);
+    else setLocalCancelled(true);
+  };
+
+  const reopenLocal = () => {
+    setLocalCancelled(false);
+    sentCtx.unlock(scope);
+  };
+
+  return <AttachmentScopeContext.Provider value={scope}>
+    <div
+      {...drop.dropProps}
+      onPaste={drop.onPaste}
+      className={`flex flex-col rounded-md transition-colors ${drop.dragging ? "bg-primary/5 ring-1 ring-primary" : ""}`}
+    >
+      {label || (prompts.length >= 2 && !locked) ? (
+        <div className="flex items-baseline justify-between gap-2 pb-1">
+          <span className="text-muted-foreground">{label ?? ""}</span>
+          {prompts.length >= 2 && !locked ? (
+            <button type="button" onClick={toggleAll} className={`cursor-pointer rounded-sm text-xs text-muted-foreground hover:text-foreground ${focusRing}`}>
+              {allPicked ? "Clear" : "Select all"}
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+      {prompts.map((prompt) => {
+        const on = sent ? sent.has(prompt) : picked.includes(prompt);
+        return <label key={prompt} className={`flex w-full cursor-pointer items-center gap-2 border-t border-border-hairline py-1.5 text-foreground ${sent && !on ? "opacity-40" : ""} ${sent && on ? "font-medium" : ""}`}>
+          <input type="checkbox" className={`shrink-0 accent-primary disabled:opacity-60 ${focusRing}`} checked={on} disabled={locked} onChange={() => toggle(prompt)} />
+          <span className="min-w-0 flex-1">{prompt}</span>
+        </label>;
+      })}
+      {!readOnly && prompts.length > 0 ? (
+        <div className="flex flex-col gap-2 border-t border-border-hairline pt-2.5">
+          {!locked || notes.trim().length > 0 ? (
+            <label className="flex min-w-0 flex-col gap-1">
+              <span className="text-xs text-muted-foreground">
+                {directionMode ? "What direction should we take instead?" : "Additional comments (optional)"}
+              </span>
+              <textarea
+                ref={notesRef}
+                rows={2}
+                value={notes}
+                disabled={locked}
+                placeholder={directionMode ? "Describe what you want instead — paste screenshots or drop files here…" : "Add notes, other instructions, or paste/drop screenshots…"}
+                onChange={(event) => setNotes(event.target.value)}
+                className={`${field} min-h-14 resize-y text-sm ${directionMode ? "border-primary" : ""}`}
+              />
+            </label>
+          ) : null}
+          <AttachmentTray scope={scope} disabled={locked} />
+          <input ref={drop.fileInputRef} {...drop.fileInputProps} />
+          {!locked ? (
+            <div className="flex flex-wrap items-center gap-2">
+              {directionMode ? (
+                <>
+                  <button type="button" disabled={!hasDirectionContent || attachments.uploading > 0} onClick={sendDirection} className={`inline-flex w-fit items-center gap-1.5 rounded-md px-3 py-1.5 font-medium ${focusRing} ${sendButton("primary", false, false)}`}>
+                    Send direction
+                  </button>
+                  <button type="button" onClick={() => setDirectionMode(false)} className={`inline-flex w-fit items-center gap-1.5 rounded-md px-3 py-1.5 font-medium ${focusRing} ${sendButton("secondary", false, false)}`}>
+                    Back
+                  </button>
+                  <button type="button" onClick={cancel} className={`inline-flex w-fit items-center gap-1.5 rounded-md px-2.5 py-1.5 font-medium ${focusRing} ${sendButton("ghost", false, false)}`}>
+                    Cancel
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button type="button" disabled={!hasContent || attachments.uploading > 0} onClick={send} className={`inline-flex w-fit items-center gap-1.5 rounded-md px-3 py-1.5 font-medium ${focusRing} ${sendButton("primary", false, false)}`}>
+                    {chosen.length > 1 ? `Continue (${chosen.length})` : "Continue"}
+                  </button>
+                  <button type="button" disabled={attachments.uploading > 0} onClick={sendDirection} className={`inline-flex w-fit items-center gap-1.5 rounded-md px-3 py-1.5 font-medium ${focusRing} ${sendButton("secondary", false, false)}`}>
+                    Different direction
+                  </button>
+                  <button type="button" onClick={cancel} className={`inline-flex w-fit items-center gap-1.5 rounded-md px-2.5 py-1.5 font-medium ${focusRing} ${sendButton("ghost", false, false)}`}>
+                    Cancel
+                  </button>
+                </>
+              )}
+              {drop.enabled ? <span className="ml-auto"><AttachButton disabled={locked} onClick={drop.openPicker} /></span> : null}
+            </div>
+          ) : cancelled && localCancelled ? (
+            <p role="status" className="m-0 flex flex-wrap items-center gap-1.5 text-muted-foreground">
+              Cancelled
+              <span aria-hidden>·</span>
+              <button type="button" onClick={reopenLocal} className={`cursor-pointer rounded-sm text-foreground underline underline-offset-2 ${focusRing}`}>Reopen</button>
+            </p>
+          ) : sentText !== undefined ? (
+            <SentNote form={scope} action="Edit" />
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  </AttachmentScopeContext.Provider>;
 }
 
 const FollowUps = defineComponent({
   name: "FollowUps",
   props: z.object({ prompts: z.array(z.string()), label: z.string().optional(), multiple: z.boolean().optional() }),
-  description: "Suggested next questions or steps, at the end of a reply. Each prompt is a row the reader clicks to send its text to the thread as their next message. Keep 2 to 4 short prompts. label is a heading above them, quoted over the sent reply. multiple true gives each row a checkbox and adds one Send button, so the reader can pick several steps and send them together; use it when the steps do not exclude each other.",
+  description: "Suggested next questions or steps, at the end of a reply. Keep 2 to 4 short prompts. Defaults to a multi-select checklist (with Select all, Additional comments, image/file attachments, Continue, Different direction, and Cancel) so the reader can pick one, several, or all steps together. Pass multiple false ONLY when the options are strictly mutually exclusive single-click actions.",
   component: ({ props }) => {
     const prompts = followUpPrompts(props.prompts);
     const readOnly = useReadOnly();
+    const singleClick = props.multiple === false;
     return <div role="group" aria-label={props.label ?? "Follow-ups"} className="flex flex-col">
-      {props.label ? <span className="pb-1 text-muted-foreground">{props.label}</span> : null}
-      {props.multiple ? <PickFollowUps prompts={prompts} label={props.label} /> : prompts.map((prompt) => <FollowUp key={prompt} prompt={prompt} label={props.label} />)}
+      {singleClick && props.label ? <span className="pb-1 text-muted-foreground">{props.label}</span> : null}
+      {singleClick ? prompts.map((prompt) => <FollowUp key={prompt} prompt={prompt} label={props.label} />) : <PickFollowUps prompts={prompts} label={props.label} />}
       {readOnly && prompts.length ? <div className="border-t border-border-hairline pt-1.5"><ReadOnlyNote /></div> : null}
     </div>;
   },
@@ -756,15 +886,235 @@ function SentLine({ form }: { form: string }) {
   return <SentNote form={form} action="Edit answers" />;
 }
 
+const NOTES_FIELD_RE = /\b(notes?|comments?|other|extra|feedback|else|context|additional|anything|details?|thoughts?|reasons?)\b/iu;
+const DIRECTION_BTN_RE = /\b(different direction|pivot)\b/iu;
+const CANCEL_BTN_RE = /^(cancel|dismiss|skip)$/iu;
+
+type FormNode = { type?: unknown; typeName?: unknown; props?: Record<string, unknown> };
+
+function isFormNode(value: unknown): value is FormNode {
+  return Boolean(value) && typeof value === "object" && (value as FormNode).type === "element";
+}
+
+function buttonSendsToAssistant(node: FormNode): boolean {
+  const act = node.props?.action as { steps?: Array<{ type?: string }> } | undefined;
+  if (act === undefined || act === null) return true;
+  if (!Array.isArray(act.steps) || act.steps.length === 0) return true;
+  return act.steps.some((step) => step.type === ACTION_STEPS.ToAssistant || step.type === BuiltinActionType.ContinueConversation);
+}
+
+function inspectForm(fields: unknown, buttons: unknown): {
+  sendsToAssistant: boolean;
+  hasNotesField: boolean;
+  notesFieldName: string | null;
+  hasDirectionButton: boolean;
+  hasCancelButton: boolean;
+} {
+  let hasNotesField = false;
+  let notesFieldName: string | null = null;
+  const walkFields = (value: unknown): void => {
+    if (Array.isArray(value)) { for (const item of value) walkFields(item); return; }
+    if (!isFormNode(value)) return;
+    const p = value.props ?? {};
+    const name = typeof p.name === "string" ? p.name : "";
+    const label = typeof p.label === "string" ? p.label : "";
+    if (value.typeName === "TextArea" && (NOTES_FIELD_RE.test(name) || NOTES_FIELD_RE.test(label))) {
+      hasNotesField = true;
+      if (!notesFieldName && name) notesFieldName = name;
+    } else if (value.typeName === "Input" && /\b(additional|anything else|other notes?|comments?)\b/iu.test(`${name} ${label}`)) {
+      hasNotesField = true;
+      if (!notesFieldName && name) notesFieldName = name;
+    }
+    for (const child of Object.values(p)) walkFields(child);
+  };
+  walkFields(fields);
+
+  const btnNodes: FormNode[] = [];
+  const walkButtons = (value: unknown): void => {
+    if (Array.isArray(value)) { for (const item of value) walkButtons(item); return; }
+    if (!isFormNode(value)) return;
+    if (value.typeName === "Button" || value.typeName === "IconButton") btnNodes.push(value);
+  };
+  walkButtons(buttons);
+
+  const sendsToAssistant = btnNodes.length === 0 || btnNodes.some(buttonSendsToAssistant);
+  const hasDirectionButton = btnNodes.some((b) => typeof b.props?.label === "string" && DIRECTION_BTN_RE.test(b.props.label));
+  const hasCancelButton = btnNodes.some((b) => typeof b.props?.label === "string" && CANCEL_BTN_RE.test(b.props.label.trim()));
+  return { sendsToAssistant, hasNotesField, notesFieldName, hasDirectionButton, hasCancelButton };
+}
+
+function FormBody({
+  name,
+  fields,
+  buttons,
+  renderNode,
+}: {
+  name: string;
+  fields: unknown[];
+  buttons: unknown[];
+  renderNode: (value: unknown) => ReactNode;
+}) {
+  const readOnly = useReadOnly();
+  const locked = useLocked();
+  const sentCtx = useContext(SentContext);
+  const trigger = useTriggerAction();
+  const getField = useGetFieldValue();
+  const setField = useSetFieldValue();
+
+  const meta = useMemo(() => inspectForm(fields, buttons), [fields, buttons]);
+  const interactive = !readOnly && meta.sendsToAssistant;
+  const [localCancelled, setLocalCancelled] = useState(false);
+  const formLocked = locked || localCancelled;
+  const [directionMode, setDirectionMode] = useState(false);
+  const [directionDraft, setDirectionDraft] = useState("");
+  const commentsRef = useRef<HTMLTextAreaElement>(null);
+  const directionRef = useRef<HTMLTextAreaElement>(null);
+  const attachments = useScopeAttachments(name);
+  const drop = useAttachmentDropZone(name, formLocked);
+
+  const storedComments = getField(name, ADDITIONAL_COMMENTS_FIELD);
+  const commentsValue = typeof storedComments === "string" ? storedComments : "";
+  const setCommentsValue = (next: string) => {
+    setField(name, "TextArea", ADDITIONAL_COMMENTS_FIELD, next.trim() ? next : undefined, true);
+  };
+
+  const currentFreeformText = (): string => {
+    if (!meta.hasNotesField) return commentsValue.trim();
+    if (directionMode && directionDraft.trim()) return directionDraft.trim();
+    if (meta.notesFieldName) {
+      const existing = getField(name, meta.notesFieldName);
+      if (typeof existing === "string" && existing.trim()) return existing.trim();
+    }
+    return directionDraft.trim();
+  };
+
+  const onDifferentDirection = () => {
+    if (attachments.uploading > 0) return;
+    const text = currentFreeformText();
+    if (!text && attachments.items.length === 0) {
+      setDirectionMode(true);
+      requestAnimationFrame(() => (meta.hasNotesField ? directionRef.current : commentsRef.current)?.focus());
+      return;
+    }
+    setDirectionMode(false);
+    const msg = text ? `Different direction:\n${text}` : "Different direction";
+    void trigger(msg, name, { params: { direction: true, answer: text } } as unknown as ActionPlan);
+  };
+
+  const onCancel = () => {
+    setDirectionMode(false);
+    if (sentCtx.cancel) sentCtx.cancel(name);
+    else setLocalCancelled(true);
+  };
+
+  const onReopenLocal = () => {
+    setLocalCancelled(false);
+    sentCtx.unlock(name);
+  };
+
+  const directionReady = (meta.hasNotesField ? directionDraft.trim().length > 0 : commentsValue.trim().length > 0) || attachments.items.length > 0;
+
+  return <AttachmentScopeContext.Provider value={name}>
+    <FormHasCommentsContext.Provider value={interactive}>
+      <div
+        role="form"
+        aria-label={name}
+        {...drop.dropProps}
+        onPaste={drop.onPaste}
+        className={`flex flex-col gap-3 rounded-md transition-colors ${drop.dragging ? "bg-primary/5 ring-1 ring-primary" : ""}`}
+      >
+        {renderNode(fields)}
+        {interactive && !meta.hasNotesField && (!formLocked || commentsValue.trim().length > 0) ? (
+          <div className="flex min-w-0 flex-col gap-1">
+            <label className="flex min-w-0 flex-col gap-1">
+              <span className="text-muted-foreground">
+                {directionMode ? "What direction should we take instead?" : "Additional comments (optional)"}
+              </span>
+              <textarea
+                ref={commentsRef}
+                name={ADDITIONAL_COMMENTS_FIELD}
+                rows={2}
+                value={commentsValue}
+                disabled={formLocked}
+                placeholder={directionMode ? "Describe what you want instead — paste screenshots or drop files here…" : "Add notes, extra context, or paste/drop screenshots…"}
+                onChange={(event) => setCommentsValue(event.target.value)}
+                className={`${field} min-h-14 resize-y ${directionMode ? "border-primary" : ""}`}
+              />
+            </label>
+          </div>
+        ) : null}
+        {interactive && meta.hasNotesField && directionMode && !formLocked ? (
+          <div className="flex min-w-0 flex-col gap-1">
+            <label className="flex min-w-0 flex-col gap-1">
+              <span className="text-muted-foreground">What direction should we take instead?</span>
+              <textarea
+                ref={directionRef}
+                rows={2}
+                value={directionDraft}
+                placeholder="Describe what you want instead — paste screenshots or drop files here…"
+                onChange={(event) => setDirectionDraft(event.target.value)}
+                className={`${field} min-h-14 resize-y border-primary`}
+              />
+            </label>
+          </div>
+        ) : null}
+        {interactive ? <AttachmentTray scope={name} disabled={formLocked} /> : null}
+        {interactive ? <input ref={drop.fileInputRef} {...drop.fileInputProps} /> : null}
+        <div className="flex flex-wrap items-center gap-2">
+          {interactive && directionMode && !formLocked ? (
+            <>
+              <button type="button" disabled={!directionReady || attachments.uploading > 0} onClick={onDifferentDirection} className={`inline-flex w-fit items-center gap-1.5 rounded-md px-3 py-1.5 font-medium ${focusRing} ${sendButton("primary", false, false)}`}>
+                Send direction
+              </button>
+              <button type="button" onClick={() => setDirectionMode(false)} className={`inline-flex w-fit items-center gap-1.5 rounded-md px-3 py-1.5 font-medium ${focusRing} ${sendButton("secondary", false, false)}`}>
+                Back
+              </button>
+              {!meta.hasCancelButton ? (
+                <button type="button" onClick={onCancel} className={`inline-flex w-fit items-center gap-1.5 rounded-md px-2.5 py-1.5 font-medium ${focusRing} ${sendButton("ghost", false, false)}`}>
+                  Cancel
+                </button>
+              ) : null}
+            </>
+          ) : (
+            <>
+              {renderNode(buttons)}
+              {interactive && !formLocked && !meta.hasDirectionButton ? (
+                <button type="button" disabled={attachments.uploading > 0} onClick={onDifferentDirection} className={`inline-flex w-fit items-center gap-1.5 rounded-md px-3 py-1.5 font-medium ${focusRing} ${sendButton("secondary", false, false)}`}>
+                  Different direction
+                </button>
+              ) : null}
+              {interactive && !formLocked && !meta.hasCancelButton ? (
+                <button type="button" onClick={onCancel} className={`inline-flex w-fit items-center gap-1.5 rounded-md px-2.5 py-1.5 font-medium ${focusRing} ${sendButton("ghost", false, false)}`}>
+                  Cancel
+                </button>
+              ) : null}
+            </>
+          )}
+          {interactive && !formLocked && drop.enabled ? (
+            <span className="ml-auto"><AttachButton disabled={formLocked} onClick={drop.openPicker} /></span>
+          ) : null}
+        </div>
+        {localCancelled ? (
+          <p role="status" className="m-0 flex flex-wrap items-center gap-1.5 text-muted-foreground">
+            Cancelled
+            <span aria-hidden>·</span>
+            <button type="button" onClick={onReopenLocal} className={`cursor-pointer rounded-sm text-foreground underline underline-offset-2 ${focusRing}`}>Reopen</button>
+          </p>
+        ) : <SentLine form={name} />}
+      </div>
+    </FormHasCommentsContext.Provider>
+  </AttachmentScopeContext.Provider>;
+}
+
 const Form = defineComponent({
   name: "Form",
   props: z.object({ name: z.string(), fields: z.array(z.any()), buttons: z.array(z.union([Button.ref, IconButton.ref])) }),
-  description: "Groups fields so a Button sends all their answers to the assistant in one message. A sent Form locks until the reader picks Edit answers.",
+  description: "Groups fields so a Button sends all their answers to the assistant in one message. Interactive Forms automatically include an Additional comments box (unless one is already present), image/file paste and drop attachments, Different direction, and Cancel. A sent Form locks until the reader picks Edit answers.",
   component: ({ props, renderNode }) => {
     const validation = useCreateFormValidation();
     return <FormNameContext.Provider value={props.name}>
       <FormValidationContext.Provider value={validation}>
-        <div role="form" aria-label={props.name} className="flex flex-col gap-3">{renderNode(props.fields)}<div className="flex flex-wrap items-center gap-2">{renderNode(props.buttons)}</div><SentLine form={props.name} /></div>
+        <FormBody name={props.name} fields={props.fields} buttons={props.buttons} renderNode={renderNode} />
       </FormValidationContext.Provider>
     </FormNameContext.Provider>;
   },
@@ -846,9 +1196,9 @@ export const group: Group = {
     { component: IconButton, summary: "icon-only button", examples: [
       { name: "Variants", code: `root = Stack([IconButton("Like", "thumbs-up", null, "primary"), IconButton("Retry", "refresh"), IconButton("More", "more", null, "ghost"), IconButton("Unknown icon", "kraken")], "row", "s")` },
     ] },
-    { component: FollowUps, summary: "suggested next prompts", examples: [
-      { name: "Prompts", code: `root = FollowUps(["Show the slowest queries", "Compare with last week", "Draft the incident note"], "Next")` },
-      { name: "Pick several", code: `root = FollowUps(["Draft a note to Jackson", "Find our mutual connection", "Enrich the backup contacts"], "Next steps", true)` },
+    { component: FollowUps, summary: "suggested next steps (multi-select checklist by default)", examples: [
+      { name: "Checklist (default)", code: `root = FollowUps(["Draft a note to Jackson", "Find our mutual connection", "Enrich the backup contacts"], "Next steps")` },
+      { name: "Mutually exclusive", code: `root = FollowUps(["Show the slowest queries", "Compare with last week"], "Pick one view", false)` },
     ] },
     { component: Form, summary: "fields sent as one answer", examples: [
       { name: "Form", code: `root = Form("launch", [Choice("channel", ["Email", "Ads"], "Channel"), Slider("budget", 0, 100, 5, "Budget"), Input("note", "Note")], [Button("Approve"), Button("Hold", null, "secondary")])` },

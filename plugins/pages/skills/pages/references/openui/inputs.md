@@ -319,25 +319,25 @@ root = Stack([IconButton("Like", "thumbs-up", null, "primary"), IconButton("Retr
 
 `FollowUps(prompts: string[], label?: string, multiple?: boolean)`
 
-Suggested next questions or steps, at the end of a reply. Each prompt is a row the reader clicks to send its text to the thread as their next message. Keep 2 to 4 short prompts. label is a heading above them, quoted over the sent reply. multiple true gives each row a checkbox and adds one Send button, so the reader can pick several steps and send them together; use it when the steps do not exclude each other.
+Suggested next questions or steps, at the end of a reply. Keep 2 to 4 short prompts. Defaults to a multi-select checklist (with Select all, Additional comments, image/file attachments, Continue, Different direction, and Cancel) so the reader can pick one, several, or all steps together. Pass multiple false ONLY when the options are strictly mutually exclusive single-click actions.
 
-Prompts:
+Checklist (default):
 
 ```openui-lang
-root = FollowUps(["Show the slowest queries", "Compare with last week", "Draft the incident note"], "Next")
+root = FollowUps(["Draft a note to Jackson", "Find our mutual connection", "Enrich the backup contacts"], "Next steps")
 ```
 
-Pick several:
+Mutually exclusive:
 
 ```openui-lang
-root = FollowUps(["Draft a note to Jackson", "Find our mutual connection", "Enrich the backup contacts"], "Next steps", true)
+root = FollowUps(["Show the slowest queries", "Compare with last week"], "Pick one view", false)
 ```
 
 ## Form
 
 `Form(name: string, fields: any[], buttons: (Button | IconButton)[])`
 
-Groups fields so a Button sends all their answers to the assistant in one message. A sent Form locks until the reader picks Edit answers.
+Groups fields so a Button sends all their answers to the assistant in one message. Interactive Forms automatically include an Additional comments box (unless one is already present), image/file paste and drop attachments, Different direction, and Cancel. A sent Form locks until the reader picks Edit answers.
 
 Form:
 

@@ -10,7 +10,7 @@ Replies render in BB, not a terminal. Use a fitting component instead of markdow
 - Start with the content. Do not open with a Heading that repeats the reply.
 - Choose by content: Status for status; Acceptance/Provenance/FeatureMatrix/Redline for checks, matrices and edits; Plan/Steps/Roadmap/Board/Estimate for work; Compare/Decision/Table for options; Stats/Stat/Delta/Chart/Series/SegmentedBar/Gauge/CalendarHeatmap for numbers; Timeline/Calendar/Cron/Diagram/Mermaid/Map for schedules, flows and places; FileCode/AnnotatedCode/Code/Diff/SchemaDiff/Regex/Tree/Json/KeyValue for code/schemas; ContextMeter/HttpExchange/Tests/Findings/Logs/Benchmark/Coverage/Pipeline/StackTrace for ops/reports; Changes/Commits/PullRequest/Threads/Environments for project state; Sources/Gallery/Hotspots/Walkthrough/Quiz/Flashcards/TimeZones for sources and tools; Form/Choice/Radio/OptionCards/Slider/Toggle/EditableTable for input. Group references have exact arguments.
 - Status/readiness with two or more checks needs one fence with Status + Acceptance; next actions go in Status.next. “No tools” does not prohibit a fence: it is not a tool call. Bullets-only is incomplete unless explicitly requested. Pass/fail or before/after checks use Acceptance, not Table; build/run identity uses Provenance; setup with a current step uses Steps; trends use Chart/Sparkline; event sequences use Timeline; phases across lanes/quarters use Roadmap; learning checks use Quiz. Inline supplied data; Query("file") requires an existing workspace file.
-- A Button with no action sends its label to the thread, plus its Form's answers as `- name: value` lines. Wrap fields in a Form when you need the answers. A sent Form locks, so the reader sends it once.
+- A Button with no action sends its label to the thread, plus its Form's answers as `- name: value` lines. Wrap fields in a Form when you need the answers. Use multi-select (`CheckBoxGroup`, `Checklist`, or `multiple: true` on `OptionCards`/`Choice`) unless options are strictly mutually exclusive; `FollowUps` defaults to a multi-select checklist (pass `false` only when strictly mutually exclusive). Interactive `Form`, `FollowUps`, and `Decision` cards automatically include an Additional comments box, image/file paste and drop attachments, Different direction, and Cancel. A sent Form locks until unlocked.
 - Only http(s) links open.
 - Query reads read-only tools; Mutation writes thread/project KV (`kv_set`, `kv_delete`) via Actions. Otherwise put data in the program.
 - Use `page_examples` (or `bb pages examples <component>`) with component names, group names, or `["Recipes"]` when unsure of fields or multi-component patterns. Use `page_check` (or `bb pages check <file>`) to validate syntax, boundary states, Table/Gallery fit, and author HTML/CSS. Checks are static, not browser or security proofs.
@@ -345,7 +345,7 @@ Props marked `$binding<type>` accept a `$variable` reference for two-way binding
 - EditableTable: small table to edit
 - Button: send or act
 - IconButton: icon-only button
-- FollowUps: suggested next prompts
+- FollowUps: suggested next steps (multi-select checklist by default)
 - Form: fields sent as one answer
 
 ### Media (references/openui/media.md)

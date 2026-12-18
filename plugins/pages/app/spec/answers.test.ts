@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { answerLine, formFields, messageFor, replyParts } from "./answers.js";
+import { ADDITIONAL_COMMENTS_FIELD, answerLine, formFields, messageFor, replyParts } from "./answers.js";
 
 const el = (typeName: string, props: Record<string, unknown>) => ({ type: "element", typeName, props, partial: false });
 
@@ -84,6 +84,23 @@ describe("reply text", () => {
       text: "Yes, it shows",
       quote: "Did it work?",
       context: "Reply to a card:\nDid it work? Yes, it shows\n\nContext:\nrollout-v2",
+    });
+  });
+
+  it("formats built-in Additional comments last and isolates Different direction replies", () => {
+    const fields = formFields(parsed);
+    expect(messageFor(event("Send", { [ADDITIONAL_COMMENTS_FIELD]: "Check Safari too", check: "yes" }), fields))
+      .toBe("- Did it work? Yes, it shows\n- Additional comments: Check Safari too");
+    const direction = {
+      humanFriendlyMessage: "Different direction:\nLet's skip this and redesign",
+      formName: "f",
+      formState: { f: { check: { value: "yes" } } },
+      params: { direction: true, answer: "Let's skip this and redesign" },
+    } as never;
+    expect(replyParts(direction, fields, "Launch")).toEqual({
+      text: "Different direction:\nLet's skip this and redesign",
+      quote: "Launch",
+      context: null,
     });
   });
 });

@@ -51,6 +51,20 @@ describe("Decision", () => {
     render(<Fence code={code} streaming log={[]} />);
     expect((await screen.findByRole("button", { name: "Choose Nov 4" })).hasAttribute("disabled")).toBe(true);
   });
+
+  it("includes Additional comments and supports Different direction and Cancel", async () => {
+    const log: ActionEvent[] = [];
+    render(<Fence code={code} log={log} />);
+    const notes = await screen.findByLabelText("Additional comments (optional)");
+    fireEvent.change(notes, { target: { value: "Only after QA signs off" } });
+    fireEvent.click(screen.getByRole("button", { name: "Choose Nov 18" }));
+    expect(log[0]!.params).toEqual({ quote: "Launch date?", answer: "Nov 18\n\nAdditional comments: Only after QA signs off" });
+    fireEvent.click(screen.getByRole("button", { name: "Change" }));
+
+    fireEvent.change(screen.getByLabelText("Additional comments (optional)"), { target: { value: "Let's defer to December" } });
+    fireEvent.click(screen.getByRole("button", { name: "Different direction" }));
+    expect(log[1]!.params).toEqual({ direction: true, quote: "Launch date?", answer: "Let's defer to December" });
+  });
 });
 
 describe("Status", () => {

@@ -31,7 +31,7 @@ function describeSubmission(title: string, value: JsonValue): { title: string; d
 export const ASK_INSTRUCTIONS = `# Using page_ask
 Use page_ask when you need structured input from the user before continuing the current turn: selecting options, filling parameters, confirming settings, or picking from a list. For non-blocking UI in a finished reply, emit an openui-lang fence instead.
 
-\`language\` defaults to \`"openui-lang"\` (recommended: Form with OptionCards, Choice, Checklist, Toggle, Slider, Input, Button). You may also pass \`"app"\` with sandboxed HTML calling \`genui.answer(text)\` (or \`bbPages.answer(text)\`). Programs are validated with \`page_check\` rules before the picker opens.
+\`language\` defaults to \`"openui-lang"\` (recommended: Form with OptionCards, Choice, CheckBoxGroup, Checklist, Toggle, Slider, Input, Button). Use multi-select (\`CheckBoxGroup\`, \`Checklist\`, or \`multiple: true\`) unless options are strictly mutually exclusive. Interactive Forms automatically include Additional comments, image/file attachments, Different direction, and Cancel. You may also pass \`"app"\` with sandboxed HTML calling \`genui.answer(text)\` (or \`bbPages.answer(text)\`). Programs are validated with \`page_check\` rules before the picker opens.
 
 Worked example:
 \`\`\`openui-lang

@@ -974,23 +974,23 @@
  {
   "name": "FollowUps",
   "group": "inputs",
-  "description": "Suggested next questions or steps, at the end of a reply. Each prompt is a row the reader clicks to send its text to the thread as their next message. Keep 2 to 4 short prompts. label is a heading above them, quoted over the sent reply. multiple true gives each row a checkbox and adds one Send button, so the reader can pick several steps and send them together; use it when the steps do not exclude each other.",
+  "description": "Suggested next questions or steps, at the end of a reply. Keep 2 to 4 short prompts. Defaults to a multi-select checklist (with Select all, Additional comments, image/file attachments, Continue, Different direction, and Cancel) so the reader can pick one, several, or all steps together. Pass multiple false ONLY when the options are strictly mutually exclusive single-click actions.",
   "signature": "FollowUps(prompts: string[], label?: string, multiple?: boolean)",
   "examples": [
    {
-    "name": "Prompts",
-    "code": "root = FollowUps([\"Show the slowest queries\", \"Compare with last week\", \"Draft the incident note\"], \"Next\")"
+    "name": "Checklist (default)",
+    "code": "root = FollowUps([\"Draft a note to Jackson\", \"Find our mutual connection\", \"Enrich the backup contacts\"], \"Next steps\")"
    },
    {
-    "name": "Pick several",
-    "code": "root = FollowUps([\"Draft a note to Jackson\", \"Find our mutual connection\", \"Enrich the backup contacts\"], \"Next steps\", true)"
+    "name": "Mutually exclusive",
+    "code": "root = FollowUps([\"Show the slowest queries\", \"Compare with last week\"], \"Pick one view\", false)"
    }
   ]
  },
  {
   "name": "Form",
   "group": "inputs",
-  "description": "Groups fields so a Button sends all their answers to the assistant in one message. A sent Form locks until the reader picks Edit answers.",
+  "description": "Groups fields so a Button sends all their answers to the assistant in one message. Interactive Forms automatically include an Additional comments box (unless one is already present), image/file paste and drop attachments, Different direction, and Cancel. A sent Form locks until the reader picks Edit answers.",
   "signature": "Form(name: string, fields: any[], buttons: (Button | IconButton)[])",
   "examples": [
    {
@@ -1578,7 +1578,7 @@
  {
   "name": "Decision",
   "group": "manage",
-  "description": "Options for one decision, each with pros, cons, and a note. recommend is the name of the option you recommend; it is marked. Give name to let the reader choose: each option gets a Choose button that replies to the thread with that option, quoting the question, then locks. Without name it is read-only.",
+  "description": "Options for one decision, each with pros, cons, and a note. recommend is the name of the option you recommend; it is marked. Give name to let the reader choose (with Additional comments, image/file attachments, Different direction, and Cancel). Without name it is read-only.",
   "signature": "Decision(question: string, options: {name: string, pros?: string[], cons?: string[], note?: string}[], recommend?: string, name?: string)",
   "examples": [
    {

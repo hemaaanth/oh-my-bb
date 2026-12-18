@@ -5,7 +5,8 @@ import { z } from "zod";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { ArrowRight, Check, Ellipsis, TriangleAlert } from "../icons.generated.js";
 import { PORTAL_SCOPE, menuContent, menuItem } from "../../ui.js";
-import { ReadOnlyNote, SentContext, SentNote, focusRing, sentControl, useReadOnly, useSpill, type Group } from "../kit.js";
+import { AttachButton, AttachmentScopeContext, AttachmentTray, useAttachmentDropZone, useScopeAttachments } from "../attachments.js";
+import { CANCELLED_SENTINEL, ReadOnlyNote, SentContext, SentNote, field, focusRing, sentControl, useReadOnly, useSpill, type Group } from "../kit.js";
 import { axisShare, boardColumns, estimateTask, estimateTotals, formatAmount, formatDay, localDay, parseDay, moveCards, placeCard, readRoadmap, statusKey, type BoardOrder, type RoadmapStatus } from "./manage-logic.js";
 import { useBoardDrag } from "./board-drag.js";
 import { answerLine } from "../answers.js";
@@ -96,36 +97,132 @@ const Decision = defineComponent({
     recommend: z.string().optional(),
     name: z.string().optional(),
   }),
-  description: 'Options for one decision, each with pros, cons, and a note. recommend is the name of the option you recommend; it is marked. Give name to let the reader choose: each option gets a Choose button that replies to the thread with that option, quoting the question, then locks. Without name it is read-only.',
+  description: 'Options for one decision, each with pros, cons, and a note. recommend is the name of the option you recommend; it is marked. Give name to let the reader choose (with Additional comments, image/file attachments, Different direction, and Cancel). Without name it is read-only.',
   component: ({ props }) => {
     const trigger = useTriggerAction();
     const streaming = useIsStreaming();
-    const { sent } = useContext(SentContext);
+    const sentCtx = useContext(SentContext);
     // Where a choice cannot be sent, the options read like a Decision without a name, plus the note.
     const readOnly = useReadOnly();
     const form = readOnly ? undefined : props.name;
-    const sentText = form ? sent[form] : undefined;
-    const message = (option: string) => answerLine(props.question, option);
-    return <div className="flex min-w-0 flex-col gap-3">
-      <h3 className="m-0 font-semibold text-foreground">{props.question}</h3>
-      <div className="grid grid-cols-[repeat(auto-fit,minmax(14rem,1fr))] gap-4">{ready(props.options, "name").map((option) => {
-        const recommended = option.name === props.recommend;
-        const chosen = sentText === message(option.name);
-        return <div key={option.name} className={`flex flex-col gap-1.5 border-l-2 pl-3 transition-opacity ${chosen || (recommended && sentText === undefined) ? "border-primary" : "border-border-hairline"} ${sentText !== undefined && !chosen ? "opacity-50" : ""}`}>
-          <p className="m-0 flex flex-wrap items-baseline gap-x-2"><span className="font-semibold text-foreground">{option.name}</span>{recommended ? <span className="text-xs font-medium text-primary">Recommended</span> : null}</p>
-          {option.note ? <p className="m-0 text-muted-foreground">{option.note}</p> : null}
-          {texts(option.pros).length || texts(option.cons).length ? <ul className="m-0 flex list-none flex-col gap-0.5 p-0">
-            {texts(option.pros).map((pro, i) => <li key={`p${i}`} className="flex gap-2 text-foreground"><span aria-label="Pro" className="text-success">+</span>{pro}</li>)}
-            {texts(option.cons).map((con, i) => <li key={`c${i}`} className="flex gap-2 text-foreground"><span aria-label="Con" className="text-destructive">−</span>{con}</li>)}
-          </ul> : null}
-          {!form ? null : sentText === undefined ? <button type="button" disabled={streaming} onClick={() => void trigger(message(option.name), form, { params: { quote: props.question, answer: option.name } })} className={`mt-1 inline-flex w-fit cursor-pointer items-center gap-1.5 rounded-md px-3 py-1 font-medium disabled:cursor-default disabled:opacity-60 ${focusRing} ${recommended ? "border border-primary text-primary enabled:hover:bg-state-hover" : "border border-input text-foreground enabled:hover:bg-state-hover"}`}>{`Choose ${option.name}`}</button>
-            // Sent: only the chosen option keeps a (flat, disabled) control; the others drop theirs.
-            : chosen ? <button type="button" aria-pressed disabled className={`mt-1 inline-flex w-fit items-center gap-1.5 rounded-md px-3 py-1 font-medium ${sentControl(true)}`}><Check aria-hidden className="size-3.5 text-success" />Chosen</button> : null}
-        </div>;
-      })}</div>
-      {form && sentText !== undefined ? <SentNote form={form} /> : null}
-      {readOnly && props.name ? <ReadOnlyNote /> : null}
-    </div>;
+    const sentText = form ? sentCtx.sent[form] : undefined;
+    const [localCancelled, setLocalCancelled] = useState(false);
+    const [notes, setNotes] = useState("");
+    const [directionMode, setDirectionMode] = useState(false);
+    const notesRef = useRef<HTMLTextAreaElement>(null);
+    const scope = form ?? "";
+    const locked = streaming || sentText !== undefined || localCancelled || !form;
+    const attachments = useScopeAttachments(scope);
+    const drop = useAttachmentDropZone(scope, locked);
+
+    const message = (option: string) => {
+      const base = answerLine(props.question, option);
+      const extra = notes.trim();
+      return extra ? `${base}\n\nAdditional comments: ${extra}` : base;
+    };
+
+    const choose = (optionName: string) => {
+      if (!form || attachments.uploading > 0) return;
+      const extra = notes.trim();
+      const answer = extra ? `${optionName}\n\nAdditional comments: ${extra}` : optionName;
+      setDirectionMode(false);
+      void trigger(message(optionName), form, { params: { quote: props.question, answer } });
+    };
+
+    const sendDirection = () => {
+      if (!form || attachments.uploading > 0) return;
+      const extra = notes.trim();
+      if (!extra && attachments.items.length === 0) {
+        setDirectionMode(true);
+        requestAnimationFrame(() => notesRef.current?.focus());
+        return;
+      }
+      setDirectionMode(false);
+      const msg = extra ? `Different direction:\n${extra}` : "Different direction";
+      void trigger(msg, form, { params: { direction: true, quote: props.question, answer: extra } });
+    };
+
+    const cancel = () => {
+      if (!form) return;
+      setDirectionMode(false);
+      if (sentCtx.cancel) sentCtx.cancel(form);
+      else setLocalCancelled(true);
+    };
+
+    const reopenLocal = () => {
+      setLocalCancelled(false);
+      if (form) sentCtx.unlock(form);
+    };
+
+    const hasDirectionContent = notes.trim().length > 0 || attachments.items.length > 0;
+    const isCancelled = sentText === CANCELLED_SENTINEL || localCancelled;
+
+    return <AttachmentScopeContext.Provider value={form ?? null}>
+      <div
+        {...drop.dropProps}
+        onPaste={drop.onPaste}
+        className={`flex min-w-0 flex-col gap-3 rounded-md transition-colors ${drop.dragging ? "bg-primary/5 ring-1 ring-primary" : ""}`}
+      >
+        <h3 className="m-0 font-semibold text-foreground">{props.question}</h3>
+        <div className="grid grid-cols-[repeat(auto-fit,minmax(14rem,1fr))] gap-4">{ready(props.options, "name").map((option) => {
+          const recommended = option.name === props.recommend;
+          const chosen = !isCancelled && sentText !== undefined && (sentText === answerLine(props.question, option.name) || sentText.startsWith(`${answerLine(props.question, option.name)}\n`));
+          return <div key={option.name} className={`flex flex-col gap-1.5 border-l-2 pl-3 transition-opacity ${chosen || (recommended && sentText === undefined && !localCancelled) ? "border-primary" : "border-border-hairline"} ${(sentText !== undefined || localCancelled) && !chosen ? "opacity-50" : ""}`}>
+            <p className="m-0 flex flex-wrap items-baseline gap-x-2"><span className="font-semibold text-foreground">{option.name}</span>{recommended ? <span className="text-xs font-medium text-primary">Recommended</span> : null}</p>
+            {option.note ? <p className="m-0 text-muted-foreground">{option.note}</p> : null}
+            {texts(option.pros).length || texts(option.cons).length ? <ul className="m-0 flex list-none flex-col gap-0.5 p-0">
+              {texts(option.pros).map((pro, i) => <li key={`p${i}`} className="flex gap-2 text-foreground"><span aria-label="Pro" className="text-success">+</span>{pro}</li>)}
+              {texts(option.cons).map((con, i) => <li key={`c${i}`} className="flex gap-2 text-foreground"><span aria-label="Con" className="text-destructive">−</span>{con}</li>)}
+            </ul> : null}
+            {!form ? null : sentText === undefined && !localCancelled ? <button type="button" disabled={streaming || attachments.uploading > 0} onClick={() => choose(option.name)} className={`mt-1 inline-flex w-fit cursor-pointer items-center gap-1.5 rounded-md px-3 py-1 font-medium disabled:cursor-default disabled:opacity-60 ${focusRing} ${recommended ? "border border-primary text-primary enabled:hover:bg-state-hover" : "border border-input text-foreground enabled:hover:bg-state-hover"}`}>{`Choose ${option.name}`}</button>
+              : chosen ? <button type="button" aria-pressed disabled className={`mt-1 inline-flex w-fit items-center gap-1.5 rounded-md px-3 py-1 font-medium ${sentControl(true)}`}><Check aria-hidden className="size-3.5 text-success" />Chosen</button> : null}
+          </div>;
+        })}</div>
+        {form && (!locked || notes.trim().length > 0) ? (
+          <label className="flex min-w-0 flex-col gap-1">
+            <span className="text-xs text-muted-foreground">
+              {directionMode ? "What direction should we take instead?" : "Additional comments (optional)"}
+            </span>
+            <textarea
+              ref={notesRef}
+              rows={2}
+              value={notes}
+              disabled={locked}
+              placeholder={directionMode ? "Describe what you want instead — paste screenshots or drop files here…" : "Add notes, extra context, or paste/drop screenshots…"}
+              onChange={(event) => setNotes(event.target.value)}
+              className={`${field} min-h-14 resize-y text-sm ${directionMode ? "border-primary" : ""}`}
+            />
+          </label>
+        ) : null}
+        {form ? <AttachmentTray scope={form} disabled={locked} /> : null}
+        {form ? <input ref={drop.fileInputRef} {...drop.fileInputProps} /> : null}
+        {form && !locked ? (
+          <div className="flex flex-wrap items-center gap-2">
+            {directionMode ? (
+              <>
+                <button type="button" disabled={!hasDirectionContent || attachments.uploading > 0} onClick={sendDirection} className={`inline-flex w-fit cursor-pointer items-center gap-1.5 rounded-md bg-primary px-3 py-1.5 font-medium text-primary-foreground enabled:hover:opacity-90 disabled:cursor-default disabled:opacity-60 ${focusRing}`}>Send direction</button>
+                <button type="button" onClick={() => setDirectionMode(false)} className={`inline-flex w-fit cursor-pointer items-center gap-1.5 rounded-md border border-input px-3 py-1.5 font-medium text-foreground enabled:hover:bg-state-hover ${focusRing}`}>Back</button>
+                <button type="button" onClick={cancel} className={`inline-flex w-fit cursor-pointer items-center gap-1.5 rounded-md px-2.5 py-1.5 font-medium text-muted-foreground enabled:hover:bg-state-hover enabled:hover:text-foreground ${focusRing}`}>Cancel</button>
+              </>
+            ) : (
+              <>
+                <button type="button" disabled={attachments.uploading > 0} onClick={sendDirection} className={`inline-flex w-fit cursor-pointer items-center gap-1.5 rounded-md border border-input px-3 py-1.5 font-medium text-foreground enabled:hover:bg-state-hover disabled:opacity-60 ${focusRing}`}>Different direction</button>
+                <button type="button" onClick={cancel} className={`inline-flex w-fit cursor-pointer items-center gap-1.5 rounded-md px-2.5 py-1.5 font-medium text-muted-foreground enabled:hover:bg-state-hover enabled:hover:text-foreground ${focusRing}`}>Cancel</button>
+              </>
+            )}
+            {drop.enabled ? <span className="ml-auto"><AttachButton disabled={locked} onClick={drop.openPicker} /></span> : null}
+          </div>
+        ) : null}
+        {localCancelled ? (
+          <p role="status" className="m-0 flex flex-wrap items-center gap-1.5 text-muted-foreground">
+            Cancelled
+            <span aria-hidden>·</span>
+            <button type="button" onClick={reopenLocal} className={`cursor-pointer rounded-sm text-foreground underline underline-offset-2 ${focusRing}`}>Reopen</button>
+          </p>
+        ) : form && sentText !== undefined ? <SentNote form={form} /> : null}
+        {readOnly && props.name ? <ReadOnlyNote /> : null}
+      </div>
+    </AttachmentScopeContext.Provider>;
   },
 });
 

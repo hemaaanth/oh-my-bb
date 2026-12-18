@@ -39,8 +39,8 @@ components in one `Stack`, and vary them. Do not reuse one layout every time.
 | --- | --- |
 | Explaining how something works, an architecture, flow, or dependency | `Diagram`; sequences, states, schemas → `Mermaid`; structure → `Tree`; order of events → `Timeline` |
 | Comparing two or more options, tools, or approaches | `Compare`, `Table`; with a recommendation → `Decision` |
-| Needing the user's choice, priorities, ratings, or feedback | `Form` with `OptionCards`, `Radio`, `Checklist`, `Rating`, `Slider`, `TextArea` |
-| Likely next asks | `FollowUps`, 2–4 prompts at the end; `multiple` true when the reader may want several |
+| Needing the user's choice, priorities, ratings, or feedback | `Form` with `OptionCards`, `Radio`, `CheckBoxGroup`, `Checklist`, `Rating`, `Slider`, `TextArea` (use multi-select unless options are strictly mutually exclusive; interactive Forms automatically include Additional comments, attachments, Different direction, and Cancel) |
+| Likely next asks | `FollowUps`, 2–4 prompts at the end; multi-select checklist by default (pass `false` only when options are strictly mutually exclusive) |
 | Numbers, trends, shares, limits | `Stats`, `Chart`, `Sparkline`, `SegmentedBar`, `Gauge`, `CalendarHeatmap` |
 | How-to, setup, or a key caveat | `Steps`, `Snippet`, `Callout` |
 | Status or readiness with two or more checks | `Status` + `Acceptance` in one fence; `Provenance` for build identity |

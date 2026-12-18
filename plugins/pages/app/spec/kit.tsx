@@ -80,8 +80,11 @@ export type Entry = { component: DefinedComponent<any>; summary: string; example
 /** One group of the catalog: one file in groups/, one section of the gallery, one reference file `references/openui/<id>.md`. */
 export type Group = { id: string; name: string; notes?: string[]; entries: Entry[] };
 
-/** What this fence has sent: the clicked label per Form name. Buttons outside a Form share the key "". */
-export type Sent = { sent: Record<string, string>; unlock: (form: string) => void };
+/** Sentinel value stored in `Sent.sent[form]` when the user cancels/dismisses an inline card locally. */
+export const CANCELLED_SENTINEL = "__bb_pages_cancelled__";
+
+/** What this fence has sent: the clicked label (or CANCELLED_SENTINEL) per Form name. Controls outside a Form share the key "". */
+export type Sent = { sent: Record<string, string>; unlock: (form: string) => void; cancel?: (form: string) => void };
 export const SentContext = createContext<Sent>({ sent: {}, unlock: () => {} });
 
 /** True where nothing can be sent to the thread: a published page or shared site. */
@@ -100,14 +103,15 @@ export const sentControl = (chosen: boolean) => chosen
   ? "cursor-default border border-transparent bg-muted text-foreground"
   : "cursor-default opacity-40";
 
-/** The line under a sent control: a check, "Sent to the thread", and the action that unlocks it. */
+/** The line under a sent or cancelled control: status text and the action that unlocks it. */
 export function SentNote({ form, action = "Change", children }: { form: string; action?: string; children?: ReactNode }) {
-  const { unlock } = useContext(SentContext);
+  const { sent, unlock } = useContext(SentContext);
+  const cancelled = sent[form] === CANCELLED_SENTINEL;
   return <p role="status" className="m-0 flex flex-wrap items-center gap-1.5 text-muted-foreground">
-    <Check aria-hidden className="size-3.5 shrink-0 text-success" />
-    {children ?? "Sent to the thread"}
+    {cancelled ? null : <Check aria-hidden className="size-3.5 shrink-0 text-success" />}
+    {cancelled ? "Cancelled" : (children ?? "Sent to the thread")}
     <span aria-hidden>·</span>
-    <button type="button" onClick={() => unlock(form)} className={`cursor-pointer rounded-sm text-foreground underline underline-offset-2 ${focusRing}`}>{action}</button>
+    <button type="button" onClick={() => unlock(form)} className={`cursor-pointer rounded-sm text-foreground underline underline-offset-2 ${focusRing}`}>{cancelled ? "Reopen" : action}</button>
   </p>;
 }
 

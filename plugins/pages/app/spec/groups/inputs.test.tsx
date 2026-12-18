@@ -1,11 +1,12 @@
 // @vitest-environment jsdom
 // Field rules, ported from GenUI ui/components/fieldLogic.test.ts and choose-logic.test.ts (Apache-2.0), and what a Form sends.
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { Renderer, type ActionEvent } from "@openuidev/react-lang";
+import { AttachmentsProvider, type AttachmentsHandle } from "../attachments.js";
 import { specLibrary } from "../catalog.js";
-import { fallbackHost, HostContext } from "../host.js";
-import { SentContext } from "../kit.js";
+import { fallbackHost, HostContext, type UploadedAttachment } from "../host.js";
+import { CANCELLED_SENTINEL, SentContext } from "../kit.js";
 import { blankRow, decimals, followUpMessage, followUpPrompts, isoDate, sentFollowUps, itemProblem, optionsOf, parseNumberInput, ratingMax, replaceItem, stepBy, stepRange, stepperValue, swatchColors, tableColumns } from "./inputs.js";
 
 // A host that can send to the thread, like chat. The default host is a page, where sending is read-only.
@@ -91,11 +92,14 @@ describe("field values", () => {
     expect(followUpPrompts([" Why? ", "", { text: "x" }, 3, "Why?"])).toEqual(["Why?", "3"]);
   });
 
-  it("sends picked follow-ups as one message and reads them back", () => {
+  it("sends picked follow-ups as one message with optional comments and reads them back", () => {
     expect(followUpMessage(["Why?"])).toBe("Why?");
     expect(followUpMessage(["Why?", "How?"])).toBe("- Why?\n- How?");
+    expect(followUpMessage(["Why?", "How?"], "Open PRs too")).toBe("- Why?\n- How?\n\nAdditional comments: Open PRs too");
+    expect(followUpMessage([], "Just a note")).toBe("Just a note");
     expect([...sentFollowUps("- Why?\n- How?", ["Why?", "How?", "When?"])]).toEqual(["Why?", "How?"]);
     expect([...sentFollowUps("When?", ["Why?", "When?"])]).toEqual(["When?"]);
+    expect([...sentFollowUps(CANCELLED_SENTINEL, ["Why?", "When?"])]).toEqual([]);
   });
 });
 
@@ -114,32 +118,136 @@ describe("Form", () => {
     expect(values).toEqual({ note: "ship it", seats: 3, steps: ["Plan"], rows: '[{"item":"Tea"}]' });
   });
 
-  it("sends a follow-up prompt alone", async () => {
+  it("sends a follow-up prompt alone only when multiple is explicitly false", async () => {
     const events: ActionEvent[] = [];
-    render(<HostContext.Provider value={chat}><Renderer response={`root = FollowUps(["Why?", "How?"])`} library={specLibrary} isStreaming={false} onAction={(event) => events.push(event)} /></HostContext.Provider>);
+    render(<HostContext.Provider value={chat}><Renderer response={`root = FollowUps(["Why?", "How?"], null, false)`} library={specLibrary} isStreaming={false} onAction={(event) => events.push(event)} /></HostContext.Provider>);
     fireEvent.click(await screen.findByRole("button", { name: "How?" }));
     await waitFor(() => expect(events.map((event) => [event.humanFriendlyMessage, event.formName])).toEqual([["How?", undefined]]));
   });
 
-  it("sends several picked follow-ups together, quoting the label", async () => {
+  it("defaults FollowUps to a multi-select checklist with Select all, Additional comments, Different direction, and Cancel", async () => {
     const events: ActionEvent[] = [];
-    render(<HostContext.Provider value={chat}><Renderer response={`root = FollowUps(["Why?", "How?", "When?"], "Next steps", true)`} library={specLibrary} isStreaming={false} onAction={(event) => events.push(event)} /></HostContext.Provider>);
-    const send = await screen.findByRole("button", { name: "Send" });
-    expect(send.hasAttribute("disabled")).toBe(true);
-    fireEvent.click(screen.getByRole("checkbox", { name: "When?" }));
-    fireEvent.click(screen.getByRole("checkbox", { name: "Why?" }));
-    // Sent in the order shown, not the order picked.
-    fireEvent.click(screen.getByRole("button", { name: "Send 2" }));
+    render(<HostContext.Provider value={chat}><Renderer response={`root = FollowUps(["Why?", "How?", "When?"], "Next steps")`} library={specLibrary} isStreaming={false} onAction={(event) => events.push(event)} /></HostContext.Provider>);
+    const cont = await screen.findByRole("button", { name: "Continue" });
+    expect(cont.hasAttribute("disabled")).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Select all" }));
+    expect(screen.getByRole("button", { name: "Continue (3)" }).hasAttribute("disabled")).toBe(false);
+    fireEvent.click(screen.getByRole("checkbox", { name: "How?" }));
+    fireEvent.change(screen.getByLabelText("Additional comments (optional)"), { target: { value: "Include tests" } });
+    // Sent in the order shown, not the order picked, with comments appended.
+    fireEvent.click(screen.getByRole("button", { name: "Continue (2)" }));
     await waitFor(() => expect(events).toHaveLength(1));
-    expect([events[0]!.humanFriendlyMessage, events[0]!.formName, events[0]!.params]).toEqual(["- Why?\n- When?", undefined, { quote: "Next steps", answer: "- Why?\n- When?" }]);
+    expect([events[0]!.humanFriendlyMessage, events[0]!.formName, events[0]!.params]).toEqual([
+      "- Why?\n- When?\n\nAdditional comments: Include tests",
+      undefined,
+      { quote: "Next steps", answer: "- Why?\n- When?\n\nAdditional comments: Include tests" },
+    ]);
   });
 
-  it("keeps the sent picks checked and locked after a reload", async () => {
+  it("supports Different direction and Cancel on FollowUps", async () => {
+    const events: ActionEvent[] = [];
+    const cancel = vi.fn();
+    render(
+      <HostContext.Provider value={chat}>
+        <SentContext.Provider value={{ sent: {}, unlock: () => undefined, cancel }}>
+          <Renderer response={`root = FollowUps(["Step A", "Step B"], "Next")`} library={specLibrary} isStreaming={false} onAction={(event) => events.push(event)} />
+        </SentContext.Provider>
+      </HostContext.Provider>,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Different direction" }));
+    const box = screen.getByLabelText("What direction should we take instead?");
+    fireEvent.change(box, { target: { value: "Focus on performance first" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send direction" }));
+    await waitFor(() => expect(events).toHaveLength(1));
+    expect(events[0]!.params).toEqual({ quote: "Next", answer: "Focus on performance first", direction: true });
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(cancel).toHaveBeenCalledWith("");
+  });
+
+  it("keeps the sent picks checked and locked after a reload, and shows Cancelled when dismissed", async () => {
     const sent = { sent: { "": "- Why?\n- When?" }, unlock: () => undefined };
-    render(<HostContext.Provider value={chat}><SentContext.Provider value={sent}><Renderer response={`root = FollowUps(["Why?", "How?", "When?"], null, true)`} library={specLibrary} isStreaming={false} /></SentContext.Provider></HostContext.Provider>);
+    render(<HostContext.Provider value={chat}><SentContext.Provider value={sent}><Renderer response={`root = FollowUps(["Why?", "How?", "When?"])`} library={specLibrary} isStreaming={false} /></SentContext.Provider></HostContext.Provider>);
     const boxes = await screen.findAllByRole("checkbox");
     expect(boxes.map((box) => [(box as HTMLInputElement).checked, box.hasAttribute("disabled")])).toEqual([[true, true], [false, true], [true, true]]);
-    expect(screen.getByRole("button", { name: "Sent" }).hasAttribute("disabled")).toBe(true);
+    expect(screen.getByRole("status").textContent).toContain("Sent to the thread");
+    cleanup();
+    const cancelled = { sent: { "": CANCELLED_SENTINEL }, unlock: () => undefined };
+    render(<HostContext.Provider value={chat}><SentContext.Provider value={cancelled}><Renderer response={`root = FollowUps(["Why?", "How?"])`} library={specLibrary} isStreaming={false} /></SentContext.Provider></HostContext.Provider>);
+    expect((await screen.findByRole("status")).textContent).toContain("Cancelled");
+    expect(screen.getByRole("button", { name: "Reopen" })).toBeTruthy();
+  });
+
+  it("auto-adds Additional comments, Different direction (bypassing validation), and Cancel to interactive Forms without duplicating notes", async () => {
+    const events: ActionEvent[] = [];
+    const cancel = vi.fn();
+    const code = `root = Form("plan", [Choice("env", ["Staging", "Prod"], "Env", false, null, {required: true})], [Button("Start")])`;
+    render(
+      <HostContext.Provider value={chat}>
+        <SentContext.Provider value={{ sent: {}, unlock: () => undefined, cancel }}>
+          <Renderer response={code} library={specLibrary} isStreaming={false} onAction={(event) => events.push(event)} />
+        </SentContext.Provider>
+      </HostContext.Provider>,
+    );
+    const notes = await screen.findByLabelText("Additional comments (optional)");
+    fireEvent.change(notes, { target: { value: "Actually let's pause and rethink" } });
+    // Different direction bypasses required validation on Choice("env")
+    fireEvent.click(screen.getByRole("button", { name: "Different direction" }));
+    await waitFor(() => expect(events).toHaveLength(1));
+    expect(events[0]!.params).toEqual({ direction: true, answer: "Actually let's pause and rethink" });
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(cancel).toHaveBeenCalledWith("plan");
+
+    // A Form that already has a notes TextArea does not render a duplicate Additional comments box.
+    cleanup();
+    const withNotes = `root = Form("plan2", [Choice("env", ["Staging", "Prod"], "Env"), TextArea("notes", "Anything else?")], [Button("Start")])`;
+    render(<HostContext.Provider value={chat}><Renderer response={withNotes} library={specLibrary} isStreaming={false} /></HostContext.Provider>);
+    expect(await screen.findByLabelText("Anything else?")).toBeTruthy();
+    expect(screen.queryByLabelText("Additional comments (optional)")).toBeNull();
+  });
+
+  it("accepts pasted images and dropped files in inline Form inputs and exposes them via AttachmentsProvider", async () => {
+    const uploadAttachment = vi.fn(async (file: File): Promise<UploadedAttachment> => ({
+      type: file.type.startsWith("image/") ? "localImage" : "localFile",
+      path: `uploaded/${file.name}`,
+      name: file.name,
+      mimeType: file.type,
+      sizeBytes: file.size,
+      previewUrl: file.type.startsWith("image/") ? "blob:preview-1" : undefined,
+    }));
+    const handleRef: { current: AttachmentsHandle | null } = { current: null };
+    const code = `root = Form("feedback", [Choice("status", ["Good", "Needs work"], "Look")], [Button("Continue")])`;
+    render(
+      <HostContext.Provider value={{ ...chat, uploadAttachment }}>
+        <AttachmentsProvider handleRef={handleRef}>
+          <Renderer response={code} library={specLibrary} isStreaming={false} />
+        </AttachmentsProvider>
+      </HostContext.Provider>,
+    );
+    const textarea = await screen.findByLabelText("Additional comments (optional)");
+    const shot = new File([new Uint8Array([1, 2, 3])], "screenshot.png", { type: "image/png" });
+    fireEvent.paste(textarea, {
+      clipboardData: {
+        items: [{ kind: "file", getAsFile: () => shot }],
+        files: [shot],
+        getData: () => "",
+      },
+    });
+    await waitFor(() => expect(uploadAttachment).toHaveBeenCalledTimes(1));
+    expect(await screen.findByText("screenshot.png")).toBeTruthy();
+    expect(handleRef.current?.getItems("feedback")).toHaveLength(1);
+
+    const logFile = new File(["error line"], "trace.log", { type: "text/plain" });
+    fireEvent.drop(screen.getByRole("form", { name: "feedback" }), {
+      dataTransfer: { files: [logFile], types: ["Files"] },
+    });
+    await waitFor(() => expect(uploadAttachment).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText("trace.log")).toBeTruthy();
+    expect(handleRef.current?.getItems("feedback")).toHaveLength(2);
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove screenshot.png" }));
+    expect(screen.queryByText("screenshot.png")).toBeNull();
+    expect(handleRef.current?.getItems("feedback")).toHaveLength(1);
   });
 
   it("blocks Form submission when built-in rules fail and submits once corrected", async () => {

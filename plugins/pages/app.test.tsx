@@ -798,6 +798,114 @@ describe("Pages actions, commands, and page-ask picker", () => {
     await waitFor(() => expect(cancel).toHaveBeenCalledTimes(1));
     slot.lifecycle.unmount();
   });
+
+  it("uploads pasted images and dropped files in inline SpecFence Forms and sends localImage/localFile parts, and cancels locally without sending", async () => {
+    const send = vi.fn().mockResolvedValue({});
+    const get = vi.fn().mockResolvedValue({ projectId: "proj-1" });
+    const updatePluginMetadata = vi.fn().mockResolvedValue({});
+    const upload = vi.fn(async ({ filename, mimeType }: { filename: string; mimeType?: string }) => ({
+      type: mimeType?.startsWith("image/") ? ("localImage" as const) : ("localFile" as const),
+      path: `att/${filename}`,
+      name: filename,
+      mimeType,
+      sizeBytes: 128,
+      sourceProjectId: "proj-1",
+    }));
+    const fence = app.codeFenceRenderers.find(({ id }) => id === "pages-spec")!;
+    const Original = () => <pre>orig</pre>;
+    const formCode = 'root = Form("review", [OptionCards("status", ["Looks good", "Needs changes"], "Review", true)], [Button("Continue")])';
+    const slot = renderSlot(
+      fence,
+      { code: formCode, language: "openui-lang", status: "closed", index: 0, message, Original },
+      { sdk: { threads: { send, get, updatePluginMetadata }, projects: { attachments: { upload } } } as never },
+    );
+
+    const notes = await slot.findByLabelText("Additional comments (optional)");
+    fireEvent.click(slot.getByText("Needs changes"));
+    fireEvent.change(notes, { target: { value: "See screenshot of spacing bug" } });
+
+    const shot = new File([new Uint8Array([1, 2, 3])], "spacing.png", { type: "image/png" });
+    fireEvent.paste(notes, {
+      clipboardData: { items: [{ kind: "file", getAsFile: () => shot }], files: [shot], getData: () => "" },
+    });
+    const log = new File(["trace"], "debug.txt", { type: "text/plain" });
+    fireEvent.drop(slot.getByRole("form", { name: "review" }), {
+      dataTransfer: { files: [log], types: ["Files"] },
+    });
+
+    expect(await slot.findByText("spacing.png")).toBeTruthy();
+    expect(await slot.findByText("debug.txt")).toBeTruthy();
+    fireEvent.click(slot.getByRole("button", { name: "Continue" }));
+
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    const [{ input }] = send.mock.calls[0];
+    expect(input).toEqual(expect.arrayContaining([
+      { type: "text", text: expect.stringContaining("Additional comments: See screenshot of spacing bug"), mentions: [] },
+      { type: "localImage", path: "att/spacing.png", sourceProjectId: "proj-1" },
+      { type: "localFile", path: "att/debug.txt", name: "debug.txt", mimeType: "text/plain", sizeBytes: 128, sourceProjectId: "proj-1" },
+    ]));
+    slot.lifecycle.unmount();
+
+    // Cancel dismisses the card locally without firing sdk.threads.send.
+    localStorage.clear();
+    send.mockClear();
+    const cancelSlot = renderSlot(
+      fence,
+      { code: formCode, language: "openui-lang", status: "closed", index: 1, message, Original },
+      { sdk: { threads: { send, get, updatePluginMetadata }, projects: { attachments: { upload } } } as never },
+    );
+    fireEvent.click(await cancelSlot.findByRole("button", { name: "Cancel" }));
+    expect(send).not.toHaveBeenCalled();
+    expect((await cancelSlot.findByRole("status")).textContent).toContain("Cancelled");
+    fireEvent.click(cancelSlot.getByRole("button", { name: "Reopen" }));
+    expect(cancelSlot.getByRole("button", { name: "Continue" }).hasAttribute("disabled")).toBe(false);
+    cancelSlot.lifecycle.unmount();
+  });
+
+  it("forwards built-in Cancel, Additional comments, and attachments from page-ask forms", async () => {
+    const askSlot = app.pendingInteractions.find(({ id }) => id === "page-ask")!;
+    const submit = vi.fn().mockResolvedValue(undefined);
+    const cancel = vi.fn().mockResolvedValue(undefined);
+    const get = vi.fn().mockResolvedValue({ projectId: "proj-1" });
+    const upload = vi.fn(async ({ filename }: { filename: string }) => ({
+      type: "localImage" as const,
+      path: `att/${filename}`,
+      name: filename,
+      mimeType: "image/png",
+      sizeBytes: 64,
+      sourceProjectId: "proj-1",
+    }));
+    const formCode = 'root = Form("pick", [Choice("env", ["Staging", "Prod"], "Environment")], [Button("Continue")])';
+    const slot = renderSlot(
+      askSlot,
+      {
+        interaction: { id: "ask-2", threadId: "thread-a", title: "Pick env", payload: { language: "openui-lang", code: formCode }, createdAt: 1, expiresAt: null },
+        submit,
+        cancel,
+      },
+      { sdk: { threads: { get }, projects: { attachments: { upload } } } as never },
+    );
+
+    const notes = await slot.findByLabelText("Additional comments (optional)");
+    fireEvent.click(slot.getByText("Staging"));
+    fireEvent.change(notes, { target: { value: "Verify banner first" } });
+    const shot = new File([new Uint8Array([9])], "banner.png", { type: "image/png" });
+    fireEvent.paste(notes, {
+      clipboardData: { items: [{ kind: "file", getAsFile: () => shot }], files: [shot], getData: () => "" },
+    });
+    expect(await slot.findByText("banner.png")).toBeTruthy();
+
+    fireEvent.click(slot.getByRole("button", { name: "Continue" }));
+    await waitFor(() => expect(submit).toHaveBeenCalledWith(expect.objectContaining({
+      button: "Continue",
+      values: { env: "Staging", additionalComments: "Verify banner first" },
+      attachments: [{ type: "localImage", path: "att/banner.png", name: "banner.png", mimeType: "image/png", sizeBytes: 64, sourceProjectId: "proj-1" }],
+    })));
+
+    fireEvent.click(slot.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(cancel).toHaveBeenCalledTimes(1));
+    slot.lifecycle.unmount();
+  });
 });
 
 describe("Wave 2 live state, polling, and pinned cards", () => {
