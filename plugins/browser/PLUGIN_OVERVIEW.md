@@ -4,10 +4,12 @@ cookies while that browser stays open. A toolbar popup shows connection and sync
 health. Authentication sharing is off until enabled.
 
 Watch a sandbox's private browser desktop inside chat with the optional Sandboxes
-integration. Login, OAuth and bot-check handoffs pause automation and open the
-same desktop for mouse and keyboard input. Its fixed 1920×1080 screen scales
-without cropping. Only one viewer streams at once. Pop-out transfers ownership;
-**View here** returns it. Fullscreen keeps the same connection.
+integration (with a direct **Open in browser** fallback if the inline frame
+stalls). Login, OAuth and bot-check handoffs pause automation and open the same
+desktop in a new browser tab for mouse and keyboard input. Its fixed 1920×1080
+screen scales without cropping. Only one viewer streams at once. Pop-out
+transfers ownership; **View here** returns it. Fullscreen keeps the same
+connection.
 
 Without desktop integration, relay and scratch headless handoffs offer page-only controls. Browser chrome
 and OS dialogs are unavailable there. Native placement follows `BB_BROWSER_DISPLAY=auto|desktop|private`. Auto uses a private display when you have recent remote activity or when the screen is off/locked with remote presence, and otherwise uses the configured local workspace. A running browser keeps its placement until it closes. Desktop placement never focuses the window. On your own computer, desktop-placed handoffs name the workspace with no remote page viewer; private-display handoffs stream through Sandboxes in a new tab. Existing native profiles are preserved, not copied.

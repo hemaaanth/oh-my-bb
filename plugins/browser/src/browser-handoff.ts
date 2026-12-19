@@ -30,7 +30,7 @@ export function browserThreadControl(input: { threadId: string; action: "pause" 
   });
 }
 
-export const BROWSER_AGENT_INSTRUCTIONS = 'Use bb-browser for browser work. Keep BB_THREAD_ID set so the thread owns its windows. Threads using the same native project and BB_BROWSER_PROFILE share sign-ins and storage. Each thread owns its window and named tab group. Set BB_BROWSER_NATIVE_PROFILE_MODE=isolated for disposable sign-ins and storage. Native placement follows BB_BROWSER_DISPLAY=auto|desktop|private: auto uses a private display when bb Connect has recent remote activity or when the host screen is locked/off with remote presence, and otherwise uses the local workspace. A running browser keeps its placement until it closes. Honor an explicit local workspace request with BB_BROWSER_DISPLAY=desktop and keep BB_THREAD_ID intact. Isolated sessions use private desktops. Use browser_handoff when login, OAuth, a bot check, or another manual browser action needs the user, or when the user should see or use a window. The thread browser closes when the turn ends unless browser_handoff holds it, so never point the user at a workspace window without one. It pauses automation until Done, Reply or Cancel. On sandbox hosts with the optional Sandboxes integration, browser_handoff and browser_live embed isolated private desktops. On the user\'s own computer, browser_live is unavailable; desktop-placed handoffs name the workspace with no remote page viewer, while private-display handoffs stream through Sandboxes in a new browser tab. Native desktop placement uses the configured workspace without focusing it; private placement stays off the user workspace. Never activate windows, change workspaces, or capture the user desktop. Relay/existing keep their supported page-only behavior. After opening a page with bb-browser, show a view-only browser_live card by default and immediately emit ::browser-live{} once on its own line in a progress message before continuing browser actions. Reuse the existing card during that browser session rather than posting one per action. Respect a user-closed view or a request to keep browsing hidden; do not reopen it automatically. If desktop streaming is unavailable, continue without enabling integrations or repeatedly retrying the viewer. Close owned browser sessions with bb-browser close --all when finished unless the user is still watching.';
+export const BROWSER_AGENT_INSTRUCTIONS = 'Use bb-browser for browser work. Keep BB_THREAD_ID set so the thread owns its windows. Threads using the same native project and BB_BROWSER_PROFILE share sign-ins and storage. Each thread owns its window and named tab group. Set BB_BROWSER_NATIVE_PROFILE_MODE=isolated for disposable sign-ins and storage. Native placement follows BB_BROWSER_DISPLAY=auto|desktop|private: auto uses a private display when bb Connect has recent remote activity or when the host screen is locked/off with remote presence, and otherwise uses the local workspace. A running browser keeps its placement until it closes. Honor an explicit local workspace request with BB_BROWSER_DISPLAY=desktop and keep BB_THREAD_ID intact. Isolated sessions use private desktops. Use browser_handoff when login, OAuth, a bot check, or another manual browser action needs the user, or when the user should see or use a window. The thread browser closes when the turn ends unless browser_handoff holds it, so never point the user at a workspace window without one. It pauses automation until Done, Reply or Cancel. On sandbox hosts with the optional Sandboxes integration, browser_handoff streams isolated private desktops in a new browser tab and browser_live embeds a view-only preview. On the user\'s own computer, browser_live is unavailable; desktop-placed handoffs name the workspace with no remote page viewer, while private-display handoffs stream through Sandboxes in a new browser tab. Native desktop placement uses the configured workspace without focusing it; private placement stays off the user workspace. Never activate windows, change workspaces, or capture the user desktop. Relay/existing keep their supported page-only behavior. After opening a page with bb-browser, show a view-only browser_live card by default and immediately emit ::browser-live{} once on its own line in a progress message before continuing browser actions. Reuse the existing card during that browser session rather than posting one per action. Respect a user-closed view or a request to keep browsing hidden; do not reopen it automatically. If desktop streaming is unavailable, continue without enabling integrations or repeatedly retrying the viewer. Close owned browser sessions with bb-browser close --all when finished unless the user is still watching.';
 
 const VIEWER_TTL_MS = 15 * 60_000;
 const LOCAL_HANDOFF_TIMEOUT_MS = 24 * 60 * 60_000;
@@ -90,10 +90,11 @@ export function registerBrowserHandoff(bb: BbPluginApi, idle?: { hold(hostId: st
     meta: { hostId: string; sandbox: boolean; localDesktop: boolean; localPrivate: boolean },
   ): Promise<{ viewerUrl?: string; viewerExpiresAt?: number; inlineViewer: boolean }> => {
     const desktopUrl = meta.localDesktop ? null : await idle?.openDesktop?.(meta.hostId, threadId);
-    // Sandbox desktops embed inline; local private displays open in a new tab
-    // because per-port getbb.app shares cannot complete sign-in inside an iframe.
+    // Per-port getbb.app desktop shares cannot complete BB Connect sign-in inside
+    // an iframe (and race tunnel setup on mount), so open handoff desktops in a
+    // new browser tab on both sandbox and local private displays.
     // Local desktop windows never expose the /viewer screenshot fallback.
-    const inlineViewer = !!desktopUrl && meta.sandbox;
+    const inlineViewer = false;
     const viewerUrl = desktopUrl ?? (meta.localDesktop || meta.localPrivate ? undefined : await viewer.issue(threadId, meta.hostId));
     const viewerExpiresAt = viewerUrl ? Date.now() + VIEWER_TTL_MS : undefined;
     return { inlineViewer, ...(viewerUrl ? { viewerUrl } : {}), ...(viewerExpiresAt ? { viewerExpiresAt } : {}) };
@@ -168,10 +169,10 @@ export function registerBrowserHandoff(bb: BbPluginApi, idle?: { hold(hostId: st
         const localPrivate = !sandbox && paused.placement === "private";
         const meta = { hostId, sandbox, localDesktop, localPrivate };
         const { inlineViewer, viewerUrl, viewerExpiresAt } = await openHandoffViewer(context.threadId, meta);
-        const hasDesktopStream = !!viewerUrl && (inlineViewer || localPrivate || !viewerUrl.startsWith("/api/v1/plugins/browser/http/viewer"));
+        const hasDesktopStream = !!viewerUrl && !viewerUrl.startsWith("/api/v1/plugins/browser/http/viewer");
         const viewerNotice = localDesktop
           ? `The browser window is on workspace ${paused.workspace ?? "8"} of ${host.name}. Use it there, then select Done.`
-          : localPrivate && hasDesktopStream
+          : hasDesktopStream && !inlineViewer
             ? "Open the browser session in a new tab to act in the browser, then select Done here."
             : localPrivate
               ? `Remote browser streaming requires Sandboxes integration in Browser settings. Enable it and retry, or use BB_BROWSER_DISPLAY=desktop at ${host.name}.`

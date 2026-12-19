@@ -10,7 +10,7 @@ import type {
   browserHandoffRpcContract,
   BrowserLiveState,
 } from "../src/browser-handoff-contract";
-import { BrowserFrame } from "./browser-live";
+import { BrowserFrame, ViewerStallNotice } from "./browser-live";
 import { acquireDockedBrowser } from "./docked-view";
 import { useViewerPopout } from "./viewer-controls";
 
@@ -49,6 +49,7 @@ export function BrowserLiveTab({
   const [view, setView] = useState<BrowserLiveState | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
   const frame = useRef<HTMLIFrameElement>(null);
 
   useEffect(() => acquireDockedBrowser(threadId), [threadId]);
@@ -87,7 +88,7 @@ export function BrowserLiveTab({
   };
 
   const watching = view?.kind === "watch" && view.url ? view.url : null;
-  const popout = useViewerPopout(frame, watching);
+  const popout = useViewerPopout(frame, watching, attempt);
 
   const statusText = error
     ? error
@@ -125,7 +126,7 @@ export function BrowserLiveTab({
             <TabIconButton
               label="Open in new tab"
               icon="ExternalLink"
-              disabled={!popout.ready}
+              disabled={!popout.canOpen}
               onClick={() => {
                 try {
                   popout.open();
@@ -152,9 +153,26 @@ export function BrowserLiveTab({
           />
         ) : null}
       </header>
+      {watching && popout.stalled ? (
+        <ViewerStallNotice
+          onOpen={() => {
+            try {
+              popout.openInBrowser();
+            } catch (cause) {
+              setError(
+                cause instanceof Error ? cause.message : "Couldn’t open the session.",
+              );
+            }
+          }}
+          onRetry={() => {
+            setError(null);
+            setAttempt((n) => n + 1);
+          }}
+        />
+      ) : null}
       <div className="min-h-0 flex-1">
         {watching ? (
-          <BrowserFrame url={watching} frameRef={frame} fill />
+          <BrowserFrame key={attempt} url={watching} frameRef={frame} fill />
         ) : (
           <div className="flex h-full items-center justify-center p-4 text-center">
             <div className="max-w-xs space-y-2">

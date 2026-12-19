@@ -23,35 +23,54 @@ export async function viewerRequest(frame:HTMLIFrameElement,action:'transfer'|'t
  return promise;
 }
 /** Preparation never yields ownership. The SDK launch must stay in the click. */
-export function useViewerPopout(frameRef:RefObject<HTMLIFrameElement|null>,sessionUrl:string|null){
+export function useViewerPopout(frameRef:RefObject<HTMLIFrameElement|null>,sessionUrl:string|null,attempt=0){
  const navigate=useBbNavigate();
  type Prepared={frame:HTMLIFrameElement;sessionUrl:string;url:string;expires:number};
  const [prepared,setPrepared]=useState<Prepared|null>(null),current=useRef<Prepared|null>(null);
+ const [stalledUrl,setStalledUrl]=useState<string|null>(null);
  useEffect(()=>{
-  let timer:number|undefined,cancelled=false;
+  let timer:number|undefined,responseTimer:number|undefined,cancelled=false;
   const save=(value:Prepared|null)=>{window.clearTimeout(timer);current.current=value;setPrepared(value);if(value)timer=window.setTimeout(()=>save(null),value.expires-Date.now());};
-  save(null);const frame=frameRef.current;if(!frame||!sessionUrl)return;
+  const expectResponse=()=>{window.clearTimeout(responseTimer);setStalledUrl(null);if(sessionUrl)responseTimer=window.setTimeout(()=>setStalledUrl(sessionUrl),6000);};
+  const responded=()=>{window.clearTimeout(responseTimer);setStalledUrl(null);};
+  save(null);setStalledUrl(null);const frame=frameRef.current;if(!frame||!sessionUrl)return;
+  expectResponse();
   const controller=new AbortController();
   const expected=new URL(frame.src,location.href),origin=expected.origin;
   const accept=(value:{url?:unknown;expires?:unknown})=>{
    if(cancelled||frameRef.current!==frame)return;
-   try{const url=new URL(String(value.url));if(url.protocol!=='https:'||url.origin!==origin||url.hash.split('&')[0]!==expected.hash.split('&')[0]||typeof value.expires!=='number'||!Number.isFinite(value.expires)||value.expires<=Date.now())return;save({frame,sessionUrl,url:url.href,expires:value.expires});}catch{}
+   try{const url=new URL(String(value.url));if(url.protocol!=='https:'||url.origin!==origin||url.hash.split('&')[0]!==expected.hash.split('&')[0]||typeof value.expires!=='number'||!Number.isFinite(value.expires)||value.expires<=Date.now())return;responded();save({frame,sessionUrl,url:url.href,expires:value.expires});}catch{}
   };
   const receive=(event:MessageEvent)=>{
    if(event.source!==frame.contentWindow||event.origin!==origin||event.data?.protocol!=='bb-desktop-v1')return;
-   if(event.data.state==='ready')accept(event.data);else if(event.data.state)save(null);
+   if(event.data.state==='ready')accept(event.data);else if(event.data.state){responded();save(null);}
   };
   const request=()=>{void viewerRequest(frame,'transfer',5000,controller.signal).then(accept).catch(()=>{});};
-  const load=()=>{save(null);request();};
+  const load=()=>{save(null);expectResponse();request();};
   window.addEventListener('message',receive);frame.addEventListener('load',load);request();
-  return()=>{cancelled=true;controller.abort();window.clearTimeout(timer);current.current=null;window.removeEventListener('message',receive);frame.removeEventListener('load',load);};
- },[frameRef,sessionUrl]);
+  return()=>{cancelled=true;controller.abort();window.clearTimeout(timer);window.clearTimeout(responseTimer);current.current=null;window.removeEventListener('message',receive);frame.removeEventListener('load',load);};
+ },[frameRef,sessionUrl,attempt]);
+ const ready=!!prepared&&prepared.sessionUrl===sessionUrl&&prepared.frame===frameRef.current&&prepared.expires>Date.now();
+ const stalled=sessionUrl!==null&&stalledUrl===sessionUrl;
+ const openInBrowser=()=>{
+  if(!sessionUrl)throw Error('Session is closed.');
+  const parsed=new URL(sessionUrl);
+  if(parsed.protocol!=='https:'||parsed.username||parsed.password)throw Error('Invalid session URL.');
+  if(!navigate.openUrl(parsed.href))throw Error('Couldn’t open the session in your browser.');
+ };
  return {
-  ready:!!prepared&&prepared.sessionUrl===sessionUrl&&prepared.frame===frameRef.current&&prepared.expires>Date.now(),
+  ready,
+  stalled,
+  canOpen:ready||stalled,
+  openInBrowser,
   open(){
    const value=current.current;
-   if(!value||value.sessionUrl!==sessionUrl||value.frame!==frameRef.current||value.expires<=Date.now())throw Error('Session is not ready to open. Use View here first.');
-   if(!navigate.openUrl(value.url))throw Error('Couldn’t open the session. The inline view is still active.');
+   if(value&&value.sessionUrl===sessionUrl&&value.frame===frameRef.current&&value.expires>Date.now()){
+    if(!navigate.openUrl(value.url))throw Error('Couldn’t open the session. The inline view is still active.');
+    return;
+   }
+   if(stalled){openInBrowser();return;}
+   throw Error('Session is not ready to open. Use View here first.');
   },
  };
 }

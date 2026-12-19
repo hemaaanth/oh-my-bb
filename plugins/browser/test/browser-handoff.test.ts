@@ -129,10 +129,10 @@ it('does not fall back to /viewer when a local private display cannot stream',as
  expect(harness.pendingInteractions[0].payload).not.toHaveProperty('viewerUrl');
  harness.behavior.submitInteraction(harness.pendingInteractions[0].id,{done:true});await done;
 });
-it('revokes watching before an interactive inline handoff and prevents watch reopening while pending',async()=>{
+it('revokes watching before an interactive sandbox handoff, opens in a new tab, and prevents watch reopening while pending',async()=>{
  const order:string[]=[],openDesktop=vi.fn(async(_host:string,_thread:string,watch?:boolean)=>{order.push(watch?'watch':'interact');return 'https://sandbox--1234.getbb.app/#grant';}),closeDesktop=vi.fn(async()=>{order.push('close');});
  const {harness,thread,start}=setup({openDesktop,closeDesktop},true);await harness.behavior.callRpc('openBrowserView',{threadId:thread.id});
- const result=start();await vi.waitFor(()=>expect(harness.pendingInteractions).toHaveLength(1));expect(order).toEqual(['watch','close','interact']);expect(harness.pendingInteractions[0].payload).toMatchObject({inlineViewer:true});
+ const result=start();await vi.waitFor(()=>expect(harness.pendingInteractions).toHaveLength(1));expect(order).toEqual(['watch','close','interact']);expect(harness.pendingInteractions[0].payload).toMatchObject({inlineViewer:false,viewerUrl:'https://sandbox--1234.getbb.app/#grant',viewerNotice:expect.stringContaining('new tab')});
  expect(await harness.behavior.callRpc('openBrowserView',{threadId:thread.id})).toEqual({kind:'handoff'});expect(openDesktop).toHaveBeenCalledTimes(2);
  harness.behavior.submitInteraction(harness.pendingInteractions[0].id,{done:true});await result;
 });

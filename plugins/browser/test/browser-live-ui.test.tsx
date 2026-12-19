@@ -153,3 +153,31 @@ it('reopens a closed browser session from the Live browser side tab',async()=>{
  await waitFor(()=>expect(openBrowserView).toHaveBeenCalledWith({threadId:'thr_reopen'}));
  expect(await tabSlot.findByTitle('Browser session')).toBeTruthy();
 });
+
+it('offers Open in browser and Retry when the live viewer iframe stalls without bb-desktop-v1 messages',async()=>{
+ vi.useFakeTimers();
+ const url='https://sandbox--1234.getbb.app/#grant',openUrl=vi.fn(()=>true);
+ const slot=renderSlot(
+  app.messageDirectives.find(v=>v.id==='browser-live')!,
+  {attributes:{},message:{threadId:'thr_stalled'},source:'::browser-live{}',openWorkspaceFile:null} as never,
+  {rpc:{getBrowserView:async()=>({kind:'watch',url})} as never,openUrl},
+ );
+ await act(async()=>{});
+ const frame=slot.getByTitle('Browser session') as HTMLIFrameElement;
+ const button=slot.getByRole('button',{name:'Open in new tab'}) as HTMLButtonElement;
+ expect(button.disabled).toBe(true);
+ act(()=>{vi.advanceTimersByTime(6000);});
+ expect(button.disabled).toBe(false);
+ fireEvent.click(slot.getByRole('button',{name:'Open in browser'}));
+ expect(openUrl).toHaveBeenCalledExactlyOnceWith(url);
+ fireEvent.click(button);
+ expect(openUrl).toHaveBeenCalledTimes(2);
+ fireEvent.click(slot.getByRole('button',{name:'Retry'}));
+ expect(slot.queryByRole('button',{name:'Open in browser'})).toBeNull();
+ const retried=slot.getByTitle('Browser session') as HTMLIFrameElement;
+ expect(retried).not.toBe(frame);
+ act(()=>{vi.advanceTimersByTime(6000);});
+ expect(slot.getByRole('button',{name:'Open in browser'})).toBeTruthy();
+ announce(retried,{state:'viewing'});
+ expect(slot.queryByRole('button',{name:'Open in browser'})).toBeNull();
+});

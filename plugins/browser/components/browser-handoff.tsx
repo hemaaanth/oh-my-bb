@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { experimental_Icon as Icon, experimental_useQuestionFormHost, useRpc, type PluginPendingInteractionProps } from "@get-bb/plugin-sdk/app";
 import type { browserHandoffRpcContract } from "../src/browser-handoff-contract";
-import { BrowserFrame } from "./browser-live";
+import { BrowserFrame, ViewerStallNotice } from "./browser-live";
 import { ActivityMotion } from "./ui/activity-motion";
 import { Button } from "./ui/button";
 import {useViewerPopout} from "./viewer-controls";
@@ -29,6 +29,7 @@ export function BrowserHandoff({ interaction, submit }: PluginPendingInteraction
   const [reply, setReply] = useState("");
   const frame=useRef<HTMLIFrameElement>(null);
   const [viewerError,setViewerError]=useState<string|null>(null);
+  const [attempt,setAttempt]=useState(0);
   const payload = interaction.payload as { instructions?: unknown; host?: unknown; viewerUrl?: unknown; viewerExpiresAt?: unknown; inlineViewer?: unknown; viewerNotice?:unknown } | null;
   const initialViewerUrl = typeof payload?.viewerUrl === "string" ? payload.viewerUrl : null;
   const initialExpiresAt = typeof payload?.viewerExpiresAt === "number" && Number.isFinite(payload.viewerExpiresAt) ? payload.viewerExpiresAt : null;
@@ -79,7 +80,7 @@ export function BrowserHandoff({ interaction, submit }: PluginPendingInteraction
   }, [interaction.threadId, refreshingViewer, rpc]);
 
   const activeViewerUrl = viewerExpired ? null : viewerState.url;
-  const popout=useViewerPopout(frame,viewerState.inline&&activeViewerUrl?activeViewerUrl:null);
+  const popout=useViewerPopout(frame,viewerState.inline&&activeViewerUrl?activeViewerUrl:null,attempt);
   const instructions = typeof payload?.instructions === "string" && payload.instructions.trim() ? payload.instructions.trim() : "Complete the browser action.";
   const firstSentence = instructions.replace(/\s+/g, " ").split(/(?<=[.!?])\s+/u, 1)[0];
   const summary = firstSentence.length > 100 ? `${firstSentence.slice(0, 97).trimEnd()}…` : firstSentence;
@@ -101,8 +102,8 @@ export function BrowserHandoff({ interaction, submit }: PluginPendingInteraction
         {viewerState.url && (viewerExpired
           ? <button type="button" disabled={refreshingViewer || busy} className="grid size-8 place-items-center rounded-md text-muted-foreground hover:bg-state-hover disabled:opacity-50" aria-label="Refresh session link" title="Session link expired — refresh to reopen" onClick={() => void refreshViewer()}><ActivityMotion motion="spin" active={refreshingViewer} icon="RotateCcw" aria-hidden className="size-4" /></button>
           : viewerState.inline
-            ?<button type="button" disabled={!popout.ready} className="grid size-8 place-items-center rounded-md text-muted-foreground hover:bg-state-hover disabled:opacity-50" aria-label="Open session" title={popout.ready?"Open browser session":"Preparing session link; use View here if viewing elsewhere"} onClick={()=>{try{popout.open();}catch(cause){setViewerError(cause instanceof Error?cause.message:'Couldn’t open the session.');}}}><ActionIcon name="external"/></button>
-            :<a className="grid size-8 place-items-center rounded-md text-muted-foreground hover:bg-state-hover" href={viewerState.url} target="_blank" rel="noreferrer" aria-label="Open session" title="Open browser session"><ActionIcon name="external" /></a>)}
+            ?<button type="button" disabled={!popout.canOpen} className="grid size-8 place-items-center rounded-md text-muted-foreground hover:bg-state-hover disabled:opacity-50" aria-label="Open session" title={popout.canOpen?"Open browser session":"Preparing session link; use View here if viewing elsewhere"} onClick={()=>{try{popout.open();}catch(cause){setViewerError(cause instanceof Error?cause.message:'Couldn’t open the session.');}}}><ActionIcon name="external"/></button>
+            :<a className="grid size-8 place-items-center rounded-md text-muted-foreground hover:bg-state-hover" href={viewerState.url} target="_blank" rel="noopener noreferrer" aria-label="Open session" title="Open browser session"><ActionIcon name="external" /></a>)}
         <span title="Done — action completed"><Button size="icon" className="size-8" disabled={busy} aria-label="Done" onClick={() => answer({ done: true })}><ActionIcon name="done" /></Button></span>
         <span title="Reply to agent"><Button size="icon" className="size-8" variant="ghost" disabled={busy} aria-label="Reply to agent" aria-expanded={replyOpen} onClick={() => setReplyOpen(!replyOpen)}><ActionIcon name="reply" /></Button></span>
         <span title="Cancel browser task"><Button size="icon" className="size-8" variant="ghost" disabled={busy} aria-label="Cancel" onClick={() => answer({ done: false })}><ActionIcon name="cancel" /></Button></span>
@@ -122,7 +123,8 @@ export function BrowserHandoff({ interaction, submit }: PluginPendingInteraction
       }} />
       <span title="Send reply (Ctrl/⌘ Enter)"><Button size="icon" className="size-8 shrink-0" type="submit" disabled={busy || !reply.trim()} aria-label="Send reply"><ActionIcon name="send" /></Button></span>
     </form>}
-    {viewerState.inline && activeViewerUrl && <BrowserFrame url={activeViewerUrl} frameRef={frame}/>}
+    {viewerState.inline && activeViewerUrl && popout.stalled && <div className="overflow-hidden rounded-md border border-border"><ViewerStallNotice onOpen={()=>{try{popout.openInBrowser();}catch(cause){setViewerError(cause instanceof Error?cause.message:'Couldn’t open the session.');}}} onRetry={()=>{setViewerError(null);setAttempt(n=>n+1);}}/></div>}
+    {viewerState.inline && activeViewerUrl && <BrowserFrame key={attempt} url={activeViewerUrl} frameRef={frame}/>}
     {viewerError&&<p role="alert" className="text-xs text-destructive">{viewerError}</p>}
     {error && <p role="alert" className="text-xs text-destructive">Couldn’t save your answer. Try again.</p>}
   </div>;

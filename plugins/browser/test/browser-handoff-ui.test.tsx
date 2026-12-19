@@ -58,6 +58,30 @@ it('keeps the inline viewer mounted when the SDK cannot launch the prepared sess
 it('does not embed local handoff viewers',()=>{
  const {slot}=render('Sign in.',undefined,{inlineViewer:false,viewerUrl:'https://server.getbb.app/viewer'});expect(slot.queryByTitle('Browser session')).toBeNull();
 });
+it('unlocks Open session and offers browser recovery when an inline handoff frame stalls',()=>{
+ vi.useFakeTimers();
+ try {
+  const openUrl=vi.fn(()=>true);
+  const slot=renderSlot(app.pendingInteractions.find(entry=>entry.id==='browser-handoff')!,{
+   interaction:{threadId:'thr_browser',payload:{instructions:'Sign in.',host:'Daytona',inlineViewer:true,viewerUrl:'https://sandbox--1234.getbb.app/#grant'}},
+   submit:vi.fn(async()=>undefined),cancel:async()=>undefined,
+  } as never,{openUrl});
+  const button=slot.getByRole('button',{name:'Open session'}) as HTMLButtonElement;
+  expect(button.disabled).toBe(true);
+  act(()=>{vi.advanceTimersByTime(6000);});
+  expect(button.disabled).toBe(false);
+  fireEvent.click(slot.getByRole('button',{name:'Open in browser'}));
+  expect(openUrl).toHaveBeenCalledWith('https://sandbox--1234.getbb.app/#grant');
+  fireEvent.click(button);
+  expect(openUrl).toHaveBeenCalledTimes(2);
+  const before=slot.getByTitle('Browser session');
+  fireEvent.click(slot.getByRole('button',{name:'Retry'}));
+  expect(slot.queryByRole('button',{name:'Open in browser'})).toBeNull();
+  expect(slot.getByTitle('Browser session')).not.toBe(before);
+ } finally {
+  vi.useRealTimers();
+ }
+});
 
 it("returns a comment without marking the action done, retaining the draft after a failed send", async () => {
   const submit = vi.fn().mockRejectedValueOnce(Error("transport")).mockResolvedValue(undefined);
