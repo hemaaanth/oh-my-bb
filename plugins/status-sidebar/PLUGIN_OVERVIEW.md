@@ -26,4 +26,4 @@ Explicit Oh My BB switches in plugin settings enable Agents, Projects, or Tasks.
 
 ## Requirements
 
-BB 0.46.1 or later. Choose Status Sidebar under Settings → Appearance → Sidebar. Expand More → Setup guide in Status Sidebar's plugin settings. Native Thread list preferences are not rewritten.
+BB 0.52.0 or later. Choose Status Sidebar under Settings → Appearance → Sidebar. Expand More → Setup guide in Status Sidebar's plugin settings. Native Thread list preferences are not rewritten.

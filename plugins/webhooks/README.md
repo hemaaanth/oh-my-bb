@@ -102,7 +102,7 @@ bb plugin install git:https://github.com/hemaaanth/oh-my-bb.git@^0.1.0 \
 
 ## First-time requirements
 
-- BB 0.46.1 or later, kept running on the receiving machine.
+- BB 0.52.0 or later, kept running on the receiving machine.
 - A configured agent and a thread or project for thread actions.
 - A stable public HTTPS hostname, routed through a tunnel or reverse proxy.
   Cloudflare is optional. Its named tunnels need a Cloudflare account, a

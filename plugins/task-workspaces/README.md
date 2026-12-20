@@ -89,7 +89,7 @@ npm run build
 bb plugin types --check
 ```
 
-Use BB 0.46.1 or later on PATH. A production-only installation also supports `npm ci --omit=dev && npm run build`; BB supplies its documented runtime-shimmed packages. Reload only the explicitly selected installation after approval. Validate providers with disposable fixtures, not real syncs, writes, messages, model requests, or printing.
+Use BB 0.52.0 or later on PATH. A production-only installation also supports `npm ci --omit=dev && npm run build`; BB supplies its documented runtime-shimmed packages. Reload only the explicitly selected installation after approval. Validate providers with disposable fixtures, not real syncs, writes, messages, model requests, or printing.
 
 ## Migration
 

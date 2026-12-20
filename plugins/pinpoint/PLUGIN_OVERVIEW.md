@@ -24,4 +24,4 @@ Preview pages run in an opaque sandbox without BB login cookies. Actions request
 
 ## Requirements
 
-BB 0.46.1 or later. No required suite plugin, external account, or additional API key. The thread's configured agent may have its normal provider costs.
+BB 0.52.0 or later. No required suite plugin, external account, or additional API key. The thread's configured agent may have its normal provider costs.

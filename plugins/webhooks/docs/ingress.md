@@ -16,7 +16,7 @@ tunnel or a reverse proxy in front of one of two local targets:
 
 ## Fresh-machine checklist
 
-- Install Webhooks in BB 0.46.1 or later. Keep BB running on the receiving
+- Install Webhooks in BB 0.52.0 or later. Keep BB running on the receiving
   machine. Thread actions need a working agent and an existing thread or project.
 - Choose **one** ingress option. Cloudflare is optional. A Cloudflare named
   tunnel needs a Cloudflare account, a domain managed by Cloudflare, and the

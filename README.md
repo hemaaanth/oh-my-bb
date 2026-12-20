@@ -136,8 +136,12 @@ publication is not permission to move DMs, rewrite memory, or activate an unfini
 
 ## Validate the repository
 
+CI uses Node.js 22 and BB 0.52.0 with Plugin SDK 0.6.255. With that version
+of `bb` on your PATH, set `BB_CLI` before npm runs so every package uses
+the same builder. No running BB server is needed.
+
 ```sh
-./scripts/check.sh
+BB_CLI="$(command -v bb)" ./scripts/check.sh
 ```
 
 The same package-local checks run in CI. `scripts/packages.txt` is the one list of

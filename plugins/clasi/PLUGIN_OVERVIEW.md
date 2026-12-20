@@ -22,4 +22,4 @@ Clasi runs without other Oh My BB packages. Separately installed Pinpoint can sa
 
 ## Requirements
 
-BB 0.46.1 or later. No API key, external account, or paid model service is required by Clasi. Records and settings remain local to the BB server.
+BB 0.52.0 or later. No API key, external account, or paid model service is required by Clasi. Records and settings remain local to the BB server.

@@ -6,7 +6,7 @@ Journal keeps lifecycle events and a separate dated history of work in BB thread
 
 ## Install
 
-Requires BB 0.46.1 or later. Install from this package directory:
+Requires BB 0.52.0 or later. Install from this package directory:
 
 ```sh
 npm ci

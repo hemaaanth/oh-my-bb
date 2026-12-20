@@ -30,4 +30,4 @@ An optional receipt printer uses your configured HTTPS endpoint and existing pri
 
 ## Requirements
 
-BB 0.46.1 or later and Plugin SDK 0.6.104 or later. Each provider needs its own account and credential. Install and build from this package directory. No repository-root runtime dependencies are required.
+BB 0.52.0 or later and Plugin SDK 0.6.255 or later. Each provider needs its own account and credential. Install and build from this package directory. No repository-root runtime dependencies are required.

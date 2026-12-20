@@ -4,7 +4,7 @@ Share temporary password-protected BB session viewers through Cloudflare Tunnel.
 
 ## Package-local development
 
-Requires BB 0.46.1 or newer and Node 22.15 or newer. Run from this package directory:
+Requires BB 0.52.0 or newer and Node 22.15 or newer. Run from this package directory:
 
 ```sh
 npm ci

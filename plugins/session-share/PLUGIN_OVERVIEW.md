@@ -12,6 +12,6 @@ Reviewed apps run in opaque sandboxed previews. BB and guest cookies, Authorizat
 
 ## Requirements and private state
 
-Requires BB 0.46.1 or newer, Node 22.15 or newer, and cloudflared installed on the BB server. Cloudflare Tunnel carries the connection. A custom hostname needs an existing named tunnel and its account configuration. Session Share does not install cloudflared or change ingress. A fresh install starts no tunnel. No paid model service is required.
+Requires BB 0.52.0 or newer, Node 22.15 or newer, and cloudflared installed on the BB server. Cloudflare Tunnel carries the connection. A custom hostname needs an existing named tunnel and its account configuration. Session Share does not install cloudflared or change ingress. A fresh install starts no tunnel. No paid model service is required.
 
 Use native Configuration for tunnel settings. Setup help starts collapsed under More > Setup guide. Access codes remain in the local plugin database so the owner can copy them again. Protect that database and its backups as credentials.

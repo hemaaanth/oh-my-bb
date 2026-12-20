@@ -80,8 +80,8 @@ or private proof archives. The owner grants MIT rights to owned Agents/Hempi cod
 upstream/helper notices remain separate. Original replacement prompt wording and
 local provenance are retained without a vendor refresh or blanket relicense.
 
-The manifest retains its existing SDK floor. Builds and disposable runtime
-fixtures used SDK 0.6.49; a lower native loader is not certified by those checks.
+Agents now requires BB 0.52.0 or later and Plugin SDK 0.6.255 or later.
+The original migration builds and disposable runtime fixtures used SDK 0.6.49.
 Component and fake-Pi tests do not certify paid model quality, every installed
 extension or a completed native live migration. See the package's
 [privacy](../../plugins/agent-profiles/PRIVACY.md),

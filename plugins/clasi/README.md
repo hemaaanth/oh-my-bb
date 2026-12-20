@@ -6,7 +6,7 @@ Clasi stores Context, Napkins, and Papercuts in BB's private plugin SQLite datab
 
 ## Install and check
 
-Requires BB 0.46.1 or later, Node.js with TypeScript stripping support, and npm.
+Requires BB 0.52.0 or later, Node.js with TypeScript stripping support, and npm.
 
 Install from the public main branch; this does not require a release tag:
 

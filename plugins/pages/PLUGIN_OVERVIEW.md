@@ -43,7 +43,7 @@ or shared site, read-only, with their data saved when you publish.
 
 ## Standalone by default
 
-Pages needs BB 0.46.1 or later and no setup. Sharing (a Here.now API key) and a
+Pages needs BB 0.52.0 or later and no setup. Sharing (a Here.now API key) and a
 Mapbox token are optional settings. Without a Mapbox token, maps fall back to
 OpenStreetMap tiles. The Share popover says when sharing is not set up. Pages does not require another BB plugin. If PR Review is installed separately,
 it can publish structured review documents and receive actions from their page

@@ -122,7 +122,7 @@ bb plugin install git:https://github.com/hemaaanth/oh-my-bb.git@^0.6.0 \
   --tag-prefix pages/
 ```
 
-Pages needs BB 0.46.1 or later.
+Pages needs BB 0.52.0 or later.
 
 ## Settings
 

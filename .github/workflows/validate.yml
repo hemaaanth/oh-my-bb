@@ -34,6 +34,11 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: ${{ matrix.package }}/package-lock.json
-      # Package builds run `bb plugin build`, which needs no running bb server.
-      - run: npm install --global --no-audit --no-fund bb-app@0.48.1
+      - name: Install BB CLI
+        run: |
+          npm install --global --no-audit --no-fund bb-app@0.52.0
+          # npm scripts put each package's node_modules/.bin first on PATH.
+          bb_cli="$(npm prefix --global)/bin/bb"
+          "$bb_cli" --version
+          echo "BB_CLI=$bb_cli" >> "$GITHUB_ENV"
       - run: scripts/check-package.sh ${{ matrix.package }}

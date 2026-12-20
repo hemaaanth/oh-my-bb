@@ -17,7 +17,7 @@ npm pack
 
 The source build uses development tools, including TypeScript for the exact embedded-source check. Keep development dependencies for this build stage, even when producing production artifacts. The prebuilt runtime pack does not need the source compiler. `prepack` rebuilds and sanitizes source maps. Build and test only this package, not a workspace root.
 
-The manifest declares BB >=0.46 and public SDK >=0.6.37. Its development SDK pin remains 0.6.37. The checkpoint build uses BB 0.46.1 with its SDK 0.6.49; this does not certify every declared version or update the pin.
+Agents requires BB 0.52.0 or later and Plugin SDK 0.6.255 or later. The development SDK is pinned to 0.6.255.
 
 The runtime pack contains `dist`, assets, skills and notices. It is not a source checkout. Use the reviewed Git tree and lockfile for a rebuild. Never publish private retained Git history or removed-text diffs. See [the local prompt patch](provider/vendor/hempi/LOCAL_PATCH.md).
 

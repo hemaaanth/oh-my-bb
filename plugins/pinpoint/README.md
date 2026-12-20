@@ -6,7 +6,7 @@ Open Pinpoint from a thread's panel launcher. Pick an element, select text, or e
 
 ## Requirements
 
-BB 0.46.1 or later and Plugin SDK 0.6.49 or later. No API key or other Oh My BB package is required. Dispatch uses the thread's configured BB agent. Its normal provider costs and permissions still apply.
+BB 0.52.0 or later and Plugin SDK 0.6.255 or later. No API key or other Oh My BB package is required. Dispatch uses the thread's configured BB agent. Its normal provider costs and permissions still apply.
 
 Preview pages run in an opaque-origin sandbox. They cannot use the BB page's origin or storage. Feedback requested from inside a preview must be confirmed in BB.
 
