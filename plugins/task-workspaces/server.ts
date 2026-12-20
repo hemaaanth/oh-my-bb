@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
@@ -194,8 +194,21 @@ const createTaskDestinationSchema = z.object({
   id: z.string(),
   label: z.string(),
   detail: z.string().nullable(),
+  linear: z.object({
+    projectId: z.string().nullable(),
+    teamName: z.string(),
+    teamKey: z.string().nullable(),
+  }).optional(),
   /** The bb project a task created here lands in. Null when the source is not mapped. */
   projectId: z.string().nullable(),
+});
+type CreationDestination = Omit<z.infer<typeof createTaskDestinationSchema>, "projectId">;
+
+// Projects is optional. Only accept the routing fields Tasks needs.
+const projectSuggestionSchema = z.object({
+  suggestion: z.object({ id: z.string().min(1), probability: z.number().min(0).max(1) }).nullable(),
+  noProject: z.object({ probability: z.number().min(0).max(1) }).nullable(),
+  autoApply: z.boolean(),
 });
 const createTaskOptionsSchema = z.object({
   providers: z.array(z.object({
@@ -432,6 +445,10 @@ export const rpcContract = defineRpcContract({
       lastOkAt: z.string().nullable(),
     })),
   },
+  suggestTaskProject: {
+    input: z.object({ prompt: z.string().trim().min(10).max(20_000) }).strict(),
+    output: projectSuggestionSchema.nullable(),
+  },
   createTaskOptions: {
     input: z.null(),
     output: createTaskOptionsSchema,
@@ -544,6 +561,7 @@ const PRIORITY_LABEL_PREFIX = "priority:";
 const priorityNames: readonly Priority[] = ["urgent", "high", "medium", "low"];
 const priorityRank: Record<Priority, number> = { urgent: 0, high: 1, medium: 2, low: 3 };
 type CreateTaskInput = z.infer<typeof createTaskInputSchema>;
+class DestinationUnavailableError extends Error {}
 
 // A task's effective priority is the strongest across its linked sources.
 function taskPriority(task: { refs: Array<{ priority: Priority | null }> }): Priority | null {
@@ -747,7 +765,9 @@ export default async function plugin(bb: BbPluginApi) {
   });
   let settingsSnapshot = await settings.get();
   let agentWrites = settingsSnapshot.agentWrites;
+  let githubIssueTargets: { names: Set<string>; expiresAt: number } | null = null;
   settings.onChange((next) => {
+    if (next.githubToken !== settingsSnapshot.githubToken) githubIssueTargets = null;
     settingsSnapshot = next;
     agentWrites = next.agentWrites;
     bb.realtime.publish("tasks-changed", { reason: "settings" });
@@ -1915,18 +1935,28 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
 
+  // Keep creation eligibility separate from sync. Opening the picker must never prune saved tasks.
+  async function readGithubRepositories(token: string) {
+    const names = new Set<string>();
+    const repositories = (await githubPages("https://api.github.com/user/repos", token)).flatMap((raw) => {
+      const { full_name: fullName, has_issues, archived, disabled } = jsonRecord(raw);
+      if (typeof fullName !== "string") return [];
+      if (has_issues === true && !archived && !disabled) names.add(fullName.toLowerCase());
+      return [{ fullName, url: `https://github.com/${fullName}` }];
+    });
+    if (token === settingsSnapshot.githubToken) githubIssueTargets = { names, expiresAt: Date.now() + 5 * 60_000 };
+    return { repositories, names };
+  }
+
+  async function githubIssueRepositories(token: string) {
+    if (token === settingsSnapshot.githubToken && githubIssueTargets && githubIssueTargets.expiresAt > Date.now()) return githubIssueTargets.names;
+    return (await readGithubRepositories(token)).names;
+  }
+
   async function refreshGithubRepositories(token?: string, publish = true) {
     const githubToken = token ?? (await settings.get()).githubToken;
     if (!githubToken) throw new Error("Set a GitHub token before refreshing repositories");
-    const repositories = (await githubPages("https://api.github.com/user/repos", githubToken))
-      .map(jsonRecord)
-      .flatMap((repository): Array<{ fullName: string; url: string }> => {
-        if (typeof repository.full_name !== "string") return [];
-        return [{
-          fullName: repository.full_name,
-          url: `https://github.com/${repository.full_name}`,
-        }];
-      });
+    const { repositories } = await readGithubRepositories(githubToken);
     const enabled = new Map((db.prepare("SELECT full_name, enabled FROM github_repositories").all() as DbGithubRepository[])
       .map((repository) => [repository.full_name.toLowerCase(), repository.enabled]));
     db.transaction(() => {
@@ -2462,7 +2492,7 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   async function linearProjectDestinations(token: string, sources: DbLinearSource[]) {
-    const destinations: Array<{ id: string; label: string; detail: string }> = [];
+    const destinations: Array<CreationDestination & { detail: string }> = [];
     for (let offset = 0; offset < sources.length; offset += 50) {
       const batch = sources.slice(offset, offset + 50);
       const definitions = batch.map((_, index) => `$id${index}: String!`).join(", ");
@@ -2481,10 +2511,12 @@ export default async function plugin(bb: BbPluginApi) {
           const team = jsonRecord(rawTeam);
           if (typeof team.id !== "string") continue;
           const teamLabel = typeof team.name === "string" ? team.name : typeof team.key === "string" ? team.key : "Team";
+          const teamKey = typeof team.key === "string" ? team.key : null;
           destinations.push({
             id: `${source.source_key}:team:${team.id}`,
             label: source.name,
-            detail: `Project · ${teamLabel}`,
+            detail: `Project · ${teamLabel}${teamKey && teamKey !== teamLabel ? ` (${teamKey})` : ""}`,
+            linear: { projectId: source.external_id, teamName: teamLabel, teamKey },
           });
         }
       });
@@ -2495,58 +2527,65 @@ export default async function plugin(bb: BbPluginApi) {
   async function createTaskOptions() {
     const current = await settings.get();
     const enabled = enabledProviderSet();
-    const result: Array<{
+    async function optionsFor(provider: Provider): Promise<{
       provider: Provider;
-      destinations: Array<{ id: string; label: string; detail: string | null }>;
+      destinations: CreationDestination[];
       error: string | null;
-    }> = [];
-    for (const provider of providers) {
-      if (!enabled.has(provider)) continue;
+    }> {
       if (provider === "github") {
-        result.push({
-          provider,
-          destinations: (db.prepare("SELECT * FROM github_repositories WHERE enabled = 1 ORDER BY full_name COLLATE NOCASE").all() as DbGithubRepository[])
-            .map((repository) => ({ id: `github:repo:${repository.full_name}`, label: repository.full_name, detail: "Repository" })),
-          error: current.githubToken ? null : "Configure a GitHub token before creating issues.",
-        });
-        continue;
+        if (!current.githubToken) {
+          return { provider, destinations: [], error: "Configure a GitHub token before creating issues." };
+        }
+        const selected = db.prepare("SELECT * FROM github_repositories WHERE enabled = 1 ORDER BY full_name COLLATE NOCASE").all() as DbGithubRepository[];
+        try {
+          const eligible = selected.length ? await githubIssueRepositories(current.githubToken) : new Set<string>();
+          const destinations = selected.filter((repo) => eligible.has(repo.full_name.toLowerCase()))
+            .map((repo) => ({ id: `github:repo:${repo.full_name}`, label: repo.full_name, detail: "Repository" }));
+          return { provider, destinations, error: null };
+        } catch (error) {
+          return { provider, destinations: [], error: `Could not check GitHub Issues. ${errorMessage(error)}` };
+        }
       }
       if (provider === "linear") {
         if (!current.linearToken) {
-          result.push({ provider, destinations: [], error: "Configure a Linear API key before creating issues." });
-          continue;
+          return { provider, destinations: [], error: "Configure a Linear API key before creating issues." };
         }
         const selected = db.prepare("SELECT * FROM linear_sources WHERE enabled = 1 ORDER BY kind, name COLLATE NOCASE").all() as DbLinearSource[];
         const teams = selected.filter((source) => source.kind === "team")
-          .map((source) => ({ id: source.source_key, label: source.name, detail: source.detail ? `Team · ${source.detail}` : "Team" }));
+          .map((source) => ({
+            id: source.source_key, label: source.name, detail: source.detail ? `Team · ${source.detail}` : "Team",
+            linear: { projectId: null, teamName: source.name, teamKey: source.detail },
+          }));
         try {
           const projects = await linearProjectDestinations(current.linearToken, selected.filter((source) => source.kind === "project"));
-          result.push({ provider, destinations: [...teams, ...projects], error: null });
+          return { provider, destinations: [...teams, ...projects], error: null };
         } catch (error) {
-          result.push({ provider, destinations: teams, error: `Linear projects unavailable: ${errorMessage(error)}` });
+          return { provider, destinations: teams, error: `Linear projects unavailable: ${errorMessage(error)}` };
         }
-        continue;
       }
       if (!current.akiflowRefreshToken) {
-        result.push({ provider, destinations: [], error: "Configure an Akiflow refresh token before creating tasks." });
-        continue;
+        return { provider, destinations: [], error: "Configure an Akiflow refresh token before creating tasks." };
       }
       try {
         const token = await akiflowAccessToken();
         const labels = await akiflowSync(AKIFLOW_LABELS, token);
         cacheAkiflowSources(labels);
         const selected = selectedAkiflowSources();
-        result.push({
+        return {
           provider,
           destinations: [{ id: "akiflow:inbox", label: "Inbox", detail: "Akiflow" }, ...akiflowProjectDestinations(labels)]
             .filter((destination) => selected.has(destination.id)),
           error: null,
-        });
+        };
       } catch (error) {
-        result.push({ provider, destinations: [], error: errorMessage(error) });
+        return { provider, destinations: [], error: errorMessage(error) };
       }
     }
-    const projects = await availableProjects().catch(() => [] as ProjectInfo[]);
+    // The picker waits for every source. Check independent providers concurrently, in display order.
+    const [result, projects] = await Promise.all([
+      Promise.all(providers.filter((provider) => enabled.has(provider)).map(optionsFor)),
+      availableProjects().catch(() => [] as ProjectInfo[]),
+    ]);
     return {
       providers: result.map((entry) => ({
         ...entry,
@@ -2631,6 +2670,15 @@ export default async function plugin(bb: BbPluginApi) {
       description: fullDescription,
       priority: priority ?? null,
       ownerId: provider === "linear" ? currentOwnerId() : null,
+    }).catch((error) => {
+      // A rejected issue has no use for these copies. Keep them on ambiguous failures
+      // (such as a timeout) because a remote task may already reference their paths.
+      if (error instanceof DestinationUnavailableError || (error instanceof HttpResponseError && [400, 401, 403, 404, 410, 422, 429].includes(error.status))) {
+        for (const path of savedPaths) {
+          try { rmSync(path, { force: true }); } catch { bb.log.warn("Could not remove a rejected task’s screenshot"); }
+        }
+      }
+      throw error;
     });
     // The first chat places a task in its project. Here the chosen project wins over the chat's.
     if (thread) await persistTaskAttachment(created.id, { ...thread, projectId, startedByTask: false });
@@ -2654,8 +2702,11 @@ export default async function plugin(bb: BbPluginApi) {
   async function createGithubTask(input: CreateTaskInput, token: string): Promise<ExternalTask> {
     const fullName = input.destinationId.startsWith("github:repo:") ? input.destinationId.slice("github:repo:".length) : "";
     const repository = db.prepare("SELECT * FROM github_repositories WHERE full_name = ? AND enabled = 1").get(fullName) as DbGithubRepository | undefined;
-    if (!repository) throw new Error("Choose an enabled GitHub repository");
+    if (!repository) throw new DestinationUnavailableError("Choose an enabled GitHub repository");
     if (input.ownerId) throw new Error("Choose owners after the GitHub issue is created");
+    const eligible = await githubIssueRepositories(token);
+    const unavailable = () => new DestinationUnavailableError(`GitHub Issues is unavailable for ${fullName}. Choose another destination.`);
+    if (!eligible.has(fullName.toLowerCase())) throw unavailable();
     const path = fullName.split("/").map(encodeURIComponent).join("/");
     const issue = jsonRecord(await fetchGithubJson(`https://api.github.com/repos/${path}/issues`, {
       method: "POST",
@@ -2665,6 +2716,10 @@ export default async function plugin(bb: BbPluginApi) {
         body: input.description,
         ...(input.priority ? { labels: [`${PRIORITY_LABEL_PREFIX}${input.priority}`] } : {}),
       }),
+    }).catch((error) => {
+      if (!(error instanceof HttpResponseError) || error.status !== 410) throw error;
+      eligible.delete(fullName.toLowerCase());
+      throw unavailable();
     }));
     if ((!issue.node_id && !issue.id) || typeof issue.number !== "number") throw new Error("GitHub created an issue but returned no identifier");
     const title = typeof issue.title === "string" ? issue.title : input.title.trim();
@@ -2698,13 +2753,13 @@ export default async function plugin(bb: BbPluginApi) {
       teamId = projectMatch[2]!;
       source = db.prepare("SELECT * FROM linear_sources WHERE source_key = ? AND kind = 'project' AND enabled = 1")
         .get(`linear:project:${projectId}`) as DbLinearSource | undefined;
-      if (!source) throw new Error("Choose an enabled Linear project");
+      if (!source) throw new DestinationUnavailableError("Choose an enabled Linear project");
       const valid = await linearProjectDestinations(token, [source]);
-      if (!valid.some((destination) => destination.id === input.destinationId)) throw new Error("That Linear project is no longer associated with the selected team");
+      if (!valid.some((destination) => destination.id === input.destinationId)) throw new DestinationUnavailableError("That Linear project is no longer associated with the selected team. Choose another team.");
     } else {
       source = db.prepare("SELECT * FROM linear_sources WHERE source_key = ? AND kind = 'team' AND enabled = 1")
         .get(input.destinationId) as DbLinearSource | undefined;
-      if (!source) throw new Error("Choose an enabled Linear team or project");
+      if (!source) throw new DestinationUnavailableError("Choose an enabled Linear team or project");
       teamId = source.external_id;
     }
     if (input.ownerId && !db.prepare("SELECT 1 FROM owners WHERE id = ? AND active = 1").get(input.ownerId)) {
@@ -2780,14 +2835,14 @@ export default async function plugin(bb: BbPluginApi) {
 
   async function createAkiflowTask(input: CreateTaskInput): Promise<ExternalTask> {
     if (input.ownerId) throw new Error("Akiflow task ownership is managed locally after creation");
-    if (!selectedAkiflowSources().has(input.destinationId)) throw new Error("Select this Akiflow project or Inbox in Preferences first");
+    if (!selectedAkiflowSources().has(input.destinationId)) throw new DestinationUnavailableError("Select this Akiflow project or Inbox in Preferences first");
     const token = await akiflowAccessToken();
     const labels = await akiflowSync(AKIFLOW_LABELS, token);
     const destinations = akiflowProjectDestinations(labels);
     const destination = input.destinationId === "akiflow:inbox"
       ? { id: "akiflow:inbox", label: "Inbox", detail: "Akiflow" }
       : destinations.find((option) => option.id === input.destinationId);
-    if (!destination) throw new Error("Choose a current Akiflow project or Inbox");
+    if (!destination) throw new DestinationUnavailableError("Choose a current Akiflow project or Inbox");
     const externalId = randomUUID();
     const timestamp = now();
     const sorting = Date.now();
@@ -4190,6 +4245,16 @@ export default async function plugin(bb: BbPluginApi) {
     setDefaultSandboxProvider: ({ providerId }) => setDefaultSandboxProvider(providerId),
     composerDefaults: async () => composerDefaultsState(),
     providerHealth: () => providerHealth(),
+    async suggestTaskProject({ prompt }, context) {
+      try {
+        return await bb.sdk.plugins.callRpc({
+          pluginId: "projects", method: "suggestProject", input: { prompt },
+          outputSchema: projectSuggestionSchema, signal: context.experimental_signal,
+        });
+      } catch {
+        return null;
+      }
+    },
     createTaskOptions,
     createTask,
     createProjectTask: ({ projectId, destinationId, title, description, images, threadId, priority }) => createProjectTask(projectId, destinationId, title, threadId, priority, description, images),

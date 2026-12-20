@@ -155,17 +155,6 @@ export function organizeTasks(tasks: Task[], projectNames: ReadonlyMap<string, s
   return { personal, now, later, columns };
 }
 
-/**
- * Deals items into columns. Each item goes to the shortest column, so reading order stays roughly left to right.
- * An item that `placed` already puts in a column stays there, so one change does not reshuffle every column.
- */
-export function masonry<T>(items: readonly T[], count: number, height: (item: T) => number, placed: (item: T) => number | undefined = () => undefined) {
-  const columns = Array.from({ length: Math.max(1, count) }, () => ({ items: [] as T[], height: 0 }));
-  for (const item of items) {
-    const kept = placed(item);
-    const column = kept !== undefined && kept < columns.length ? columns[kept]! : columns.reduce((best, next) => next.height < best.height ? next : best);
-    column.items.push(item);
-    column.height += height(item);
-  }
-  return columns.map((column) => column.items);
+export function taskProjectName(project: { name: string; isPersonal: boolean }) {
+  return project.isPersonal && project.name === "Personal" ? "personal" : project.name;
 }

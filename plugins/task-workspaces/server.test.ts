@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createFakePluginHost as createHost, makePluginAgentConfigurationContext, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import plugin, { readContract } from "./server";
@@ -971,12 +972,117 @@ describe("task workflow", () => {
     await harness.lifecycle.dispose();
   });
 
+  it("asks Projects for a suggestion only on demand and tolerates a missing or incompatible plugin", async () => {
+    const calls: unknown[] = [];
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "task-workspaces",
+      sdk: { plugins: {
+        callRpc: async ({ pluginId, method, input, outputSchema }) => {
+          calls.push({ pluginId, method, input });
+          if (calls.length === 2) throw new Error("Projects is disabled");
+          return outputSchema.parse({
+            suggestion: { id: "widgets", probability: calls.length === 1 ? 0.95 : 4, summary: "Private profile" },
+            alternatives: [], autoApply: true, noProject: null,
+          });
+        },
+      } },
+    });
+    await plugin(bb);
+    expect(calls).toEqual([]);
+    const suggest = (prompt: string) => harness.behavior.callRpc("suggestTaskProject", { prompt });
+    await expect(suggest("short")).rejects.toThrow();
+    await expect(suggest("A".repeat(20_001))).rejects.toThrow();
+    expect(await suggest("  Fix widgets  ")).toEqual({
+      suggestion: { id: "widgets", probability: 0.95 }, autoApply: true, noProject: null,
+    });
+    expect(calls).toEqual([{ pluginId: "projects", method: "suggestProject", input: { prompt: "Fix widgets" } }]);
+    expect(await suggest("Different title")).toBeNull();
+    expect(await suggest("An incompatible reply")).toBeNull();
+    await harness.lifecycle.dispose();
+  });
+
+  it("checks issue availability for previously enabled repositories without changing sync selections", async () => {
+    const requests: string[] = [];
+    let screenshot = "";
+    vi.stubGlobal("fetch", async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      requests.push(`${init?.method ?? "GET"} ${new URL(url).pathname}`);
+      if (url.startsWith("https://api.github.com/user/repos")) return Response.json([
+        { full_name: "acme/writable", has_issues: true },
+        { full_name: "acme/disabled", has_issues: false },
+        { full_name: "acme/archived", has_issues: true, archived: true },
+        { full_name: "acme/locked", has_issues: true, disabled: true },
+        { full_name: "acme/unselected", has_issues: true },
+      ]);
+      screenshot = JSON.parse(String(init?.body)).body.split("\n- ")[1];
+      expect(existsSync(screenshot)).toBe(true);
+      return Response.json({ message: "Issues has been disabled in this repository." }, { status: 410 });
+    });
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "task-workspaces", settings: { githubToken: "token" },
+      sdk: { projects: { list: async () => [{
+        id: "p", kind: "personal", name: "Personal", sources: [], gitRemoteUrl: null, createdAt: 0, updatedAt: 0,
+      }] } },
+    });
+    await plugin(bb);
+    await enableProvider(harness, "github");
+    const db = bb.storage.database();
+    const add = db.prepare("INSERT INTO github_repositories (full_name, html_url, enabled, updated_at) VALUES (?, ?, 1, '2026-01-01')");
+    for (const repo of ["writable", "disabled", "archived", "locked", "inaccessible"]) add.run(`acme/${repo}`, `https://github.com/acme/${repo}`);
+    const options = () => harness.behavior.callRpc("createTaskOptions", null);
+    const create = (repo: string) => harness.behavior.callRpc("createTask", {
+      provider: "github", destinationId: `github:repo:acme/${repo}`, title: "Keep the draft", description: "", priority: null, ownerId: null,
+    });
+    expect(await options()).toMatchObject({ providers: [{ provider: "github", destinations: [{ id: "github:repo:acme/writable" }] }] });
+    await expect(create("disabled")).rejects.toThrow(/issues/i);
+    expect(requests).toEqual(["GET /user/repos"]);
+    // Issues can still be disabled after the preflight.
+    await expect(harness.behavior.callRpc("createProjectTask", {
+      projectId: "p", destinationId: "github:repo:acme/writable", title: "Keep the draft",
+      images: [{ name: "test.png", dataUrl: "data:image/png;base64,AQID" }],
+    })).rejects.toThrow(/GitHub Issues is unavailable/);
+    expect(screenshot).toMatch(/test-.*\.png$/);
+    expect(existsSync(screenshot)).toBe(false);
+    expect(await options()).toMatchObject({ providers: [{ provider: "github", destinations: [] }] });
+    expect(requests).toEqual(["GET /user/repos", "POST /repos/acme/writable/issues"]);
+    expect(db.prepare("SELECT COUNT(*) AS count FROM github_repositories WHERE enabled = 1").get()).toEqual({ count: 5 });
+    await harness.lifecycle.dispose();
+  });
+
+  it("rechecks GitHub after a token change or cache expiry and hides unverified repositories", async () => {
+    const request = vi.fn()
+      .mockResolvedValueOnce(Response.json([{ full_name: "acme/widgets", has_issues: true }]))
+      .mockResolvedValueOnce(Response.json([{ full_name: "acme/widgets", has_issues: false }]))
+      .mockResolvedValueOnce(Response.json({ message: "Bad credentials" }, { status: 401 }))
+      .mockResolvedValueOnce(Response.json([{ full_name: "acme/widgets" }]));
+    vi.stubGlobal("fetch", request);
+    const { bb, harness } = createFakePluginHost({ pluginId: "task-workspaces", settings: { githubToken: "first" } });
+    await plugin(bb);
+    await enableGithubRepository(harness);
+    const options = () => harness.behavior.callRpc("createTaskOptions", null);
+    expect(await options()).toMatchObject({ providers: [{ destinations: [{ id: "github:repo:acme/widgets" }] }] });
+    expect(request).toHaveBeenCalledOnce();
+    await harness.behavior.setSettings({ githubToken: "second" });
+    expect(await options()).toMatchObject({ providers: [{ destinations: [], error: null }] });
+    expect(request).toHaveBeenCalledTimes(2);
+    const expired = Date.now() + 6 * 60_000;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(expired);
+    try {
+      expect(await options()).toMatchObject({ providers: [{ destinations: [], error: expect.stringContaining("Could not check GitHub Issues") }] });
+      expect(await options()).toMatchObject({ providers: [{ destinations: [], error: null }] });
+      expect(request).toHaveBeenCalledTimes(4);
+    } finally {
+      clock.mockRestore();
+      await harness.lifecycle.dispose();
+    }
+  });
+
   it("creates a GitHub issue in an enabled repository and imports it immediately", async () => {
     const createdBodies: unknown[] = [];
     vi.stubGlobal("fetch", async (input: string | URL | Request, init?: RequestInit) => {
       const url = String(input);
       if (url.startsWith("https://api.github.com/user/repos")) {
-        return new Response(JSON.stringify([{ full_name: "acme/widgets", html_url: "https://github.com/acme/widgets" }]), { status: 200 });
+        return new Response(JSON.stringify([{ full_name: "acme/widgets", has_issues: true, html_url: "https://github.com/acme/widgets" }]), { status: 200 });
       }
       if (url === "https://api.github.com/repos/acme/widgets/issues" && init?.method === "POST") {
         createdBodies.push(JSON.parse(String(init.body)));
@@ -1023,7 +1129,7 @@ describe("task workflow", () => {
     vi.stubGlobal("fetch", async (input: string | URL | Request, init?: RequestInit) => {
       const url = String(input);
       if (url.startsWith("https://api.github.com/user/repos")) {
-        return new Response(JSON.stringify([{ full_name: "acme/widgets", html_url: "https://github.com/acme/widgets" }]), { status: 200 });
+        return new Response(JSON.stringify([{ full_name: "acme/widgets", has_issues: true, html_url: "https://github.com/acme/widgets" }]), { status: 200 });
       }
       if (url === "https://api.github.com/repos/acme/widgets/issues" && init?.method === "POST") {
         issue += 1;
@@ -1231,7 +1337,10 @@ describe("task workflow", () => {
         }], pageInfo: { hasNextPage: false } },
       } }), { status: 200 });
       if (request.query.includes("CreationProjectTeams")) return new Response(JSON.stringify({ data: {
-        project0: { id: "project-1", name: "Product", teams: { nodes: [{ id: "team-1", key: "ENG", name: "Engineering" }] } },
+        project0: { id: "project-1", name: "Product", teams: { nodes: [
+          { id: "team-2", key: "DES", name: "Design" },
+          { id: "team-1", key: "ENG", name: "Engineering" },
+        ] } },
       } }), { status: 200 });
       if (request.query.includes("CreateIssue")) {
         createInputs.push(request.variables.input);
@@ -1262,13 +1371,21 @@ describe("task workflow", () => {
     await enableProvider(harness, "linear");
     await harness.behavior.callRpc("refreshLinearSources", null);
     await harness.behavior.callRpc("setLinearSourceEnabled", { key: "linear:project:project-1", enabled: true });
+    await harness.behavior.callRpc("setLinearSourceEnabled", { key: "linear:team:team-1", enabled: true });
 
     expect(await harness.behavior.callRpc("createTaskOptions", null)).toMatchObject({
       providers: [{
         provider: "linear",
-        destinations: [{ id: "linear:project:project-1:team:team-1", label: "Product" }],
+        destinations: [
+          { id: "linear:team:team-1", label: "Engineering", linear: { projectId: null, teamName: "Engineering", teamKey: "ENG" } },
+          { id: "linear:project:project-1:team:team-2", label: "Product", linear: { projectId: "project-1", teamName: "Design", teamKey: "DES" } },
+          { id: "linear:project:project-1:team:team-1", label: "Product", linear: { projectId: "project-1", teamName: "Engineering", teamKey: "ENG" } },
+        ],
       }],
     });
+    await expect(harness.behavior.callRpc("createTask", {
+      provider: "linear", destinationId: "linear:project:project-1:team:gone", title: "Old team", description: "", priority: null, ownerId: null,
+    })).rejects.toThrow("no longer associated");
     const created = await harness.behavior.callRpc("createTask", {
       provider: "linear",
       destinationId: "linear:project:project-1:team:team-1",

@@ -116,7 +116,7 @@ export function createBoardTask(
   destinationId: string,
   title: string,
   options?: { threadId?: string; priority?: NewTaskPriority; description?: string; images?: TaskImageAttachment[] },
-): Promise<(Task & { description?: string }) | null> {
+): Promise<Task & { description?: string }> {
   const { threadId, priority, description, images } = options ?? {};
   const draft: Task = {
     id: `draft:${++nextPatchKey}`, identifier: "", title, status: "todo", projectId, effectiveProjectId: projectId,
@@ -138,8 +138,7 @@ export function createBoardTask(
     return created;
   }, (error) => {
     setBoard({ drafts: withoutDraft() });
-    toast.error(<span data-bb-demo-sensitive>{error instanceof Error ? error.message : String(error)}</span>);
-    return null;
+    throw error;
   });
 }
 

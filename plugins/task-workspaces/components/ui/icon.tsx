@@ -28,9 +28,11 @@ const ICON_MAP = {
   "Folder": "Folder",
   "GitBranch": "GitBranch",
   "GitMerge": "GitMerge",
+  "GitHub": "task-workspaces/github",
   "GridView": "GridView",
   "Laptop": "Laptop",
   "Layers": "Layers",
+  "Linear": "task-workspaces/linear",
   "ListView": "ListView",
   "ListTodo": "ListTodo",
   "Loading": "Loading",
@@ -61,4 +63,10 @@ export type IconProps = Omit<ComponentProps<typeof HostIcon>, "name"> & { name: 
 
 export function Icon({ name, ...props }: IconProps) {
   return <HostIcon {...props} name={ICON_MAP[name]} />;
+}
+
+const providerIcons = { akiflow: "Calendar", github: "GitHub", linear: "Linear" } as const;
+
+export function TaskProviderIcon({ provider, className = "size-3.5" }: { provider: keyof typeof providerIcons; className?: string }) {
+  return <Icon name={providerIcons[provider]} className={className} aria-hidden />;
 }

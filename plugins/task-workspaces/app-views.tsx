@@ -12,39 +12,25 @@ import {
 import { toast } from "sonner";
 import type { rpcContract } from "./server";
 import { ChatMenu, chatTint, useChatPopup, type ChatPopupController, type SidebarThread } from "./task-chats.js";
-import { ActivityMotion } from "@/components/ui/activity-motion";
+import { NewTaskDialog } from "./new-task";
 import { COARSE_POINTER_TEXT_BASE_CLASS } from "@/components/ui/coarse-pointer-sizing";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuSub, DropdownMenuSubContent, DropdownMenuSubTrigger, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { useIsCompactViewport } from "@/components/ui/hooks/use-compact-viewport";
-import { Icon } from "@/components/ui/icon";
+import { Icon, TaskProviderIcon as ProviderIcon } from "@/components/ui/icon";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
-import { createBoardTask, hideBoardProject, isDraft, mutateBoard, save, savedBoard, setBoardTasks, useTasks, type NewTaskPriority, type TaskImageAttachment, type TaskPatch, type TasksRpc } from "./board-store.js";
-import { byChatState, byPosition, formatRunAge, isOpenPersonalTask, masonry, needsAttention, organizeTasks, placeTask, runPhaseLabels, statusLabels, taskPriority, type ChatState, type RunPhase, type Task, type TaskUnit } from "./task-layout.js";
+import { isDraft, save, savedBoard, useTasks, type NewTaskPriority, type TaskPatch } from "./board-store.js";
+import { byChatState, byPosition, formatRunAge, isOpenPersonalTask, taskProjectName, needsAttention, organizeTasks, placeTask, runPhaseLabels, statusLabels, taskPriority, type ChatState, type RunPhase, type Task, type TaskUnit } from "./task-layout.js";
 import { useTaskDrag, type DropSlot } from "./task-drag.js";
 
 const tasksIcon = "task-workspaces/tasks";
 
 type Provider = "akiflow" | "linear" | "github";
 const providerLabels: Record<Provider, string> = { akiflow: "Akiflow", linear: "Linear", github: "GitHub" };
-
-function ProviderIcon({ provider, className = "size-3.5" }: { provider: Provider; className?: string }) {
-  if (provider === "akiflow") return <Icon className={className} name="Calendar" aria-hidden />;
-  if (provider === "github") return (
-    <svg aria-hidden className={className} fill="currentColor" viewBox="0 0 98 96">
-      <path d="M41.4395 69.3848C28.8066 67.8535 19.9062 58.7617 19.9062 46.9902 19.9062 42.2051 21.6289 37.0371 24.5 33.5918 23.2559 30.4336 23.4473 23.7344 24.8828 20.959 28.7109 20.4805 33.8789 22.4902 36.9414 25.2656 40.5781 24.1172 44.4062 23.543 49.0957 23.543 53.7852 23.543 57.6133 24.1172 61.0586 25.1699 64.0254 22.4902 69.2891 20.4805 73.1172 20.959 74.457 23.543 74.6484 30.2422 73.4043 33.4961 76.4668 37.1328 78.0937 42.0137 78.0937 46.9902 78.0937 58.7617 69.1934 67.6621 56.3691 69.2891 59.623 71.3945 61.8242 75.9883 61.8242 81.252V91.2051C61.8242 94.0762 64.2168 95.7031 67.0879 94.5547 84.4102 87.9512 98 70.6289 98 49.1914 98 22.1074 75.9883 0 48.9043 0 21.8203 0 0 22.1074 0 49.1914 0 70.4375 13.4941 88.0469 31.6777 94.6504 34.2617 95.6074 36.75 93.8848 36.75 91.3008V83.6445C35.4102 84.2188 33.6875 84.6016 32.1562 84.6016 25.8398 84.6016 22.1074 81.1563 19.4277 74.7441 18.375 72.1602 17.2266 70.6289 15.0254 70.3418 13.877 70.2461 13.4941 69.7676 13.4941 69.1934 13.4941 68.0449 15.4082 67.1836 17.3223 67.1836 20.0977 67.1836 22.4902 68.9063 24.9785 72.4473 26.8926 75.2227 28.9023 76.4668 31.2949 76.4668 33.6875 76.4668 35.2187 75.6055 37.4199 73.4043 39.0469 71.7773 40.291 70.3418 41.4395 69.3848Z" />
-    </svg>
-  );
-  return (
-    <svg aria-hidden className={className} fill="currentColor" viewBox="0 0 100 100">
-      <path d="M1.22541 61.5228c-.2225-.9485.90748-1.5459 1.59638-.857L39.3342 97.1782c.6889.6889.0915 1.8189-.857 1.5964C20.0515 94.4522 5.54779 79.9485 1.22541 61.5228ZM.00189135 46.8891c-.01764375.2833.08887215.5599.28957165.7606L52.3503 99.7085c.2007.2007.4773.3075.7606.2896 2.3692-.1476 4.6938-.46 6.9624-.9259.7645-.157 1.0301-1.0963.4782-1.6481L2.57595 39.4485c-.55186-.5519-1.49117-.2863-1.648174.4782-.465915 2.2686-.77832 4.5932-.92588465 6.9624ZM4.21093 29.7054c-.16649.3738-.08169.8106.20765 1.1l64.77602 64.776c.2894.2894.7262.3742 1.1.2077 1.7861-.7956 3.5171-1.6927 5.1855-2.684.5521-.328.6373-1.0867.1832-1.5407L8.43566 24.3367c-.45409-.4541-1.21271-.3689-1.54074.1832-.99132 1.6684-1.88843 3.3994-2.68399 5.1855ZM12.6587 18.074c-.3701-.3701-.393-.9637-.0443-1.3541C21.7795 6.45931 35.1114 0 49.9519 0 77.5927 0 100 22.4073 100 50.0481c0 14.8405-6.4593 28.1724-16.7199 37.3375-.3903.3487-.984.3258-1.3542-.0443L12.6587 18.074Z" />
-    </svg>
-  );
-}
 
 type ProjectMappings = {
   projects: Array<{ id: string; name: string; kind: "standard" | "personal" }>;
@@ -1358,224 +1344,6 @@ function useStoredSet(key: string) {
 
 const listCard = "overflow-hidden rounded-md border border-border bg-surface-recessed/70 divide-y divide-border/60";
 
-type Destination = { id: string; label: string; detail: string | null; projectId: string | null; provider: Provider };
-let destinations: Destination[] | null = null;
-let destinationsLoading: Promise<Destination[]> | null = null;
-function loadDestinations(rpc: TasksRpc) {
-  return destinationsLoading ??= rpc.call("createTaskOptions")
-    .then((result) => destinations = result.providers.flatMap((entry) => entry.destinations.map((destination) => ({ ...destination, provider: entry.provider }))))
-    .finally(() => { destinationsLoading = null; });
-}
-
-// A project offers the sources mapped to it. Akiflow's Inbox works for every project:
-// the task is created there and then placed in the project.
-function destinationsFor(all: Destination[], projectId: string) {
-  const mapped = all.filter((destination) => destination.projectId === projectId);
-  const inbox = all.find((destination) => destination.id === "akiflow:inbox");
-  return inbox && !mapped.includes(inbox) ? [...mapped, inbox] : mapped;
-}
-
-const lastProjectKey = "task-workspaces:new-task-project";
-const lastDestinationKey = (projectId: string) => `task-workspaces:new-task-in:${projectId}`;
-
-
-function readImageFiles(files: ArrayLike<File>, onAdd: (items: TaskImageAttachment[]) => void) {
-  const images = Array.from(files).filter((file) => /^image\/(png|jpeg|jpg|webp|gif)$/iu.test(file.type)).slice(0, 6);
-  if (!images.length) return;
-  void Promise.all(images.map((file) => new Promise<TaskImageAttachment | null>((resolve) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(typeof reader.result === "string" ? { name: file.name || "screenshot.png", dataUrl: reader.result } : null);
-    reader.onerror = () => resolve(null);
-    reader.readAsDataURL(file);
-  }))).then((loaded) => {
-    const valid = loaded.filter((item): item is TaskImageAttachment => item !== null);
-    if (valid.length) onAdd(valid);
-  });
-}
-
-// With a thread, the new task links that chat. With priority urgent, it starts in Now.
-function NewTaskForm({ projects, initialProjectId, initialTitle = "", thread, priority, onDone, onCreatedAndStartChat }: {
-  projects: ReadonlyArray<{ id: string; name: string }>; initialProjectId: string | null; initialTitle?: string;
-  thread?: { id: string; title: string }; priority?: NewTaskPriority; onDone: () => void;
-  onCreatedAndStartChat?: (task: Task, description?: string) => void;
-}) {
-  const rpc = useRpc<typeof rpcContract>();
-  const [all, setAll] = useState(destinations);
-  const [failure, setFailure] = useState<string | null>(null);
-  const [title, setTitle] = useState(initialTitle);
-  const [description, setDescription] = useState("");
-  const [images, setImages] = useState<TaskImageAttachment[]>([]);
-  const [submitting, setSubmitting] = useState(false);
-  const fileInputRef = useRef<HTMLInputElement>(null);
-  const [projectId, setProjectId] = useState(() => {
-    const last = localStorage.getItem(lastProjectKey);
-    return initialProjectId ?? (projects.some((project) => project.id === last) ? last! : projects[0]?.id ?? "");
-  });
-  const [chosen, setChosen] = useState<string | null>(null);
-  const options = all && projectId ? destinationsFor(all, projectId) : [];
-  const destination = options.find((option) => option.id === (chosen ?? localStorage.getItem(lastDestinationKey(projectId)))) ?? options[0];
-  useEffect(() => {
-    let live = true;
-    loadDestinations(rpc).then(
-      (next) => { if (live) setAll(next); },
-      (error) => { if (live) setFailure(error instanceof Error ? error.message : String(error)); },
-    );
-    return () => { live = false; };
-  }, [rpc]);
-  const canStartChat = !thread && Boolean(onCreatedAndStartChat);
-  const canSubmit = Boolean(title.trim() && destination && !submitting);
-  const appendImages = (added: TaskImageAttachment[]) => setImages((current) => [...current, ...added].slice(0, 6));
-  const submit = async (startChat: boolean) => {
-    if (!title.trim() || !destination || submitting) return;
-    localStorage.setItem(lastProjectKey, projectId);
-    localStorage.setItem(lastDestinationKey(projectId), destination.id);
-    if (!startChat) {
-      void createBoardTask(rpc, projectId, destination.id, title.trim(), {
-        threadId: thread?.id,
-        priority,
-        description,
-        images,
-      });
-      onDone();
-      return;
-    }
-    setSubmitting(true);
-    const created = await createBoardTask(rpc, projectId, destination.id, title.trim(), {
-      priority,
-      description,
-      images,
-    });
-    setSubmitting(false);
-    if (!created) return;
-    onDone();
-    onCreatedAndStartChat?.(created, created.description ?? (description.trim() || undefined));
-  };
-  return <form className="grid gap-3" onSubmit={(event) => { event.preventDefault(); void submit(canStartChat); }}>
-    <DialogHeader>
-      <DialogTitle>{priority === "urgent" ? "New task in Now" : "New task"}</DialogTitle>
-      {thread
-        ? <DialogDescription className="flex min-w-0 items-center gap-1.5"><Icon name="MessageSquare" className="size-3.5 shrink-0" aria-hidden /><span className="sr-only">Links the chat</span><span className="truncate"><span data-bb-demo-sensitive>{thread.title}</span></span></DialogDescription>
-        : <DialogDescription className="sr-only">Name the task, optionally add details or screenshots, then choose its project and source.</DialogDescription>}
-    </DialogHeader>
-    <Input data-bb-demo-sensitive autoFocus aria-label="Task title" placeholder="Task title" value={title} onChange={(event) => setTitle(event.target.value)} />
-    <textarea
-      data-bb-demo-sensitive
-      aria-label="Task details"
-      placeholder="Add details, context, or paste screenshots…"
-      rows={3}
-      value={description}
-      onChange={(event) => setDescription(event.target.value)}
-      onPaste={(event) => {
-        const files = Array.from(event.clipboardData.items)
-          .filter((item) => item.kind === "file" && item.type.startsWith("image/"))
-          .map((item) => item.getAsFile())
-          .filter((file): file is File => file !== null);
-        if (files.length) {
-          event.preventDefault();
-          readImageFiles(files, appendImages);
-        }
-      }}
-      onKeyDown={(event) => {
-        if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
-          event.preventDefault();
-          void submit(canStartChat);
-        }
-      }}
-      className={`min-h-[4.5rem] w-full resize-y rounded-md border border-input bg-transparent px-3 py-2 text-sm leading-5 placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring ${COARSE_POINTER_TEXT_BASE_CLASS}`}
-    />
-    {images.length ? <div className="flex flex-wrap gap-2">
-      {images.map((image, index) => <div key={`${image.name}-${index}`} className="group relative h-12 w-16 overflow-hidden rounded-md border border-border bg-muted/40">
-        <img src={image.dataUrl} alt={image.name} className="size-full object-cover" />
-        <button
-          type="button"
-          aria-label={`Remove ${image.name}`}
-          onClick={() => setImages((current) => current.filter((_, i) => i !== index))}
-          className="absolute right-0.5 top-0.5 inline-flex size-4 items-center justify-center rounded-full bg-black/75 text-white opacity-80 transition-opacity hover:opacity-100"
-        >
-          <Icon name="X" className="size-2.5" aria-hidden />
-        </button>
-      </div>)}
-    </div> : null}
-    <div className="grid gap-2 sm:grid-cols-2">
-      <Select value={projectId} onValueChange={(next) => { if (projects.some((project) => project.id === next)) { setProjectId(next); setChosen(null); } }}>
-        <SelectTrigger data-bb-demo-sensitive aria-label="Project"><SelectValue placeholder="Project" /></SelectTrigger>
-        <SelectContent>{projects.map((project) => <SelectItem key={project.id} value={project.id}><span data-bb-demo-sensitive>{project.name}</span></SelectItem>)}</SelectContent>
-      </Select>
-      <Select value={destination?.id ?? ""} onValueChange={(next) => { if (options.some((option) => option.id === next)) setChosen(next); }} disabled={!options.length}>
-        <SelectTrigger data-bb-demo-sensitive aria-label="Create in"><SelectValue placeholder={failure ?? (all ? "No task source for this project" : "Loading sources…")} /></SelectTrigger>
-        <SelectContent>{options.map((option) => <SelectItem key={option.id} value={option.id}>
-          <span className="flex min-w-0 items-center gap-2"><ProviderIcon provider={option.provider} /><span className="truncate"><span data-bb-demo-sensitive>{option.id === "akiflow:inbox" ? "Akiflow Inbox" : option.label}</span></span></span>
-        </SelectItem>)}</SelectContent>
-      </Select>
-    </div>
-    <input
-      ref={fileInputRef}
-      type="file"
-      accept="image/png,image/jpeg,image/webp,image/gif"
-      multiple
-      className="hidden"
-      onChange={(event) => {
-        if (event.target.files) readImageFiles(event.target.files, appendImages);
-        event.target.value = "";
-      }}
-    />
-    <div className="flex items-center justify-between pt-1">
-      <AttentionIconAction
-        icon="Paperclip"
-        label={images.length >= 6 ? "Max 6 screenshots" : "Attach screenshot"}
-        onClick={() => { if (images.length < 6) fileInputRef.current?.click(); }}
-      />
-      <div className="flex items-center gap-1.5">
-        {canStartChat ? <>
-          <span className="group/tip relative inline-flex">
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              disabled={!canSubmit}
-              aria-label="Create task"
-              onClick={() => void submit(false)}
-              className="size-8 text-muted-foreground hover:text-foreground"
-            >
-              <Icon name="Check" className="size-4" aria-hidden />
-            </Button>
-            <span role="tooltip" className="pointer-events-none absolute bottom-full left-1/2 z-40 mb-1 hidden -translate-x-1/2 whitespace-nowrap rounded border border-border/80 bg-popover px-1.5 py-0.5 text-[11px] leading-4 text-popover-foreground opacity-0 shadow-sm transition-opacity duration-100 sm:block group-hover/tip:opacity-100 group-focus-within/tip:opacity-100">
-              Create task
-            </span>
-          </span>
-          <span className="group/tip relative inline-flex">
-            <Button
-              type="submit"
-              size="icon"
-              disabled={!canSubmit}
-              aria-label="Create & start chat"
-              className="size-8"
-            >
-              <ActivityMotion motion="spin" active={submitting} icon={submitting ? "Loading" : "MessageSquarePlus"} className="size-4" aria-hidden />
-            </Button>
-            <span role="tooltip" className="pointer-events-none absolute bottom-full right-0 z-40 mb-1 hidden whitespace-nowrap rounded border border-border/80 bg-popover px-1.5 py-0.5 text-[11px] leading-4 text-popover-foreground opacity-0 shadow-sm transition-opacity duration-100 sm:block group-hover/tip:opacity-100 group-focus-within/tip:opacity-100">
-              Create &amp; start chat
-            </span>
-          </span>
-        </> : <span className="group/tip relative inline-flex">
-          <Button
-            type="submit"
-            size="icon"
-            disabled={!canSubmit}
-            aria-label="Create task"
-            className="size-8"
-          >
-            <Icon name="Check" className="size-4" aria-hidden />
-          </Button>
-          <span role="tooltip" className="pointer-events-none absolute bottom-full right-0 z-40 mb-1 hidden whitespace-nowrap rounded border border-border/80 bg-popover px-1.5 py-0.5 text-[11px] leading-4 text-popover-foreground opacity-0 shadow-sm transition-opacity duration-100 sm:block group-hover/tip:opacity-100 group-focus-within/tip:opacity-100">
-            Create task
-          </span>
-        </span>}
-      </div>
-    </div>
-  </form>;
-}
-
 function NewTaskButton({ label, onClick }: { label: string; onClick: () => void }) {
   return <span title="New task" className="flex">
     <Button aria-label={label} variant="ghost" size="icon" className="size-7 text-muted-foreground" onClick={onClick}><Icon name="Plus" className="size-4" aria-hidden /></Button>
@@ -1585,40 +1353,6 @@ function NewTaskButton({ label, onClick }: { label: string; onClick: () => void 
 type ProjectColumn = ReturnType<typeof organizeTasks>["columns"][number];
 const columnPreview = 5;
 const isLabelled = (column: ProjectColumn) => column.groups.length > 1 || column.groups[0]?.priority !== "none";
-
-// Masonry deals cards by height before they render, so it estimates each card in px from what
-// it shows. A title wraps to at most two lines.
-function cardHeight(column: ProjectColumn, expanded: boolean, folded: boolean, charsPerLine: number) {
-  const header = 41;
-  const gap = 12;
-  if (!column.tasks.length || folded) return header + gap;
-  let budget = expanded ? Infinity : columnPreview;
-  let height = header + gap + 12 + (column.tasks.length > columnPreview ? 33 : 0);
-  for (const group of column.groups) {
-    const shown = group.tasks.slice(0, budget);
-    budget -= shown.length;
-    if (!shown.length) continue;
-    height += 8 + (isLabelled(column) ? 26 : 0);
-    for (const task of shown) height += 12 + 20 * Math.min(2, Math.ceil(task.title.length / charsPerLine));
-  }
-  return height;
-}
-
-// The content width of an element. The first width is read before paint, so the layout does not jump.
-function useWidth() {
-  const [width, setWidth] = useState(0);
-  const observer = useRef<ResizeObserver | null>(null);
-  const ref = useCallback((node: HTMLElement | null) => {
-    observer.current?.disconnect();
-    observer.current = null;
-    if (!node) return;
-    const style = getComputedStyle(node);
-    setWidth(node.getBoundingClientRect().width - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight));
-    observer.current = new ResizeObserver(([entry]) => { if (entry) setWidth(entry.contentRect.width); });
-    observer.current.observe(node);
-  }, []);
-  return [width, ref] as const;
-}
 
 // Clicking the header folds a card into a single bar with its count, like a project without tasks.
 // A card that takes drops gets `dropRef`. It lights up while a task from another project is over it.
@@ -1637,13 +1371,13 @@ function ProjectCard({ column, expanded, onExpand, folded, onFold, onRename, onS
   const labelled = isLabelled(column);
   const empty = !column.tasks.length;
   const open = !empty && !folded;
-  const name = <span className="min-w-0 flex-1 truncate"><span data-bb-demo-sensitive={column.id ? "" : undefined}>{column.name}</span></span>;
+  const name = <span data-bb-demo-sensitive={column.id ? "" : undefined} className="min-w-0 truncate">{column.name}</span>;
   return <section data-bb-demo-label ref={dropRef} aria-label={column.name} className={`overflow-hidden rounded-md border border-border bg-surface-recessed/70 ${over ? "ring-1 ring-ring" : ""}`}>
     <h3 onContextMenu={onMenu} className={`flex min-h-10 items-center text-sm font-medium ${draggable} ${open ? "border-b border-border" : "text-muted-foreground"} ${onCreate ? "pe-1.5" : ""} ${menuOpen || over ? "bg-state-hover" : empty ? "" : "hover:bg-state-hover"}`}>
       {empty
-        ? <span className={`flex min-w-0 flex-1 ps-3 ${onCreate ? "pe-2" : "pe-3"}`}><span data-bb-demo-sensitive>{name}</span></span>
+        ? <span className={`flex min-w-0 flex-1 ps-3 ${onCreate ? "pe-2" : "pe-3"}`}>{name}</span>
         : <button type="button" aria-expanded={open} className={`flex min-h-10 min-w-0 flex-1 items-center gap-2 self-stretch ps-3 text-left outline-none focus-visible:bg-state-hover ${onCreate ? "pe-2" : "pe-3"}`} onClick={onFold}>
-          <span data-bb-demo-sensitive>{name}</span><span className="text-xs font-normal tabular-nums text-muted-foreground">{column.tasks.length}</span>
+          {name}<span className="shrink-0 text-xs font-normal tabular-nums text-muted-foreground">{column.tasks.length}</span>
         </button>}
       {onCreate ? <NewTaskButton label={`New task in ${column.name}`} onClick={onCreate} /> : null}
     </h3>
@@ -1791,7 +1525,8 @@ function ProviderHealthFooter() {
 
 function TasksScreen() {
   const { rpc, tasks, loading: tasksLoading, mutate, rename, hiddenProjects, hideProject, linkedThreadIds } = useTasks(true);
-  const { projects, threads, status: threadStatus } = useSidebarThreads();
+  const { projects: sidebarProjects, threads, status: threadStatus } = useSidebarThreads();
+  const projects = useMemo(() => sidebarProjects.map((project) => ({ ...project, name: taskProjectName(project) })), [sidebarProjects]);
   const [laterOpen, toggleLater, setLaterOpen] = useStoredToggle("task-workspaces:later-open");
   const [allOpen, toggleAll] = useStoredToggle("task-workspaces:all-open");
   const [unassignedOpen, toggleUnassigned] = useStoredToggle("task-workspaces:unassigned-open", true);
@@ -1803,11 +1538,9 @@ function TasksScreen() {
     return next;
   });
   const [folded, toggleFolded] = useStoredSet("task-workspaces:folded-projects:v1");
-  const [width, measure] = useWidth();
-  const [newTask, setNewTask] = useState({ open: false, projectId: null as string | null, priority: undefined as NewTaskPriority | undefined, key: 0 });
-  const openNewTask = (projectId: string | null, priority?: NewTaskPriority) => setNewTask((current) => ({ open: true, projectId, priority, key: current.key + 1 }));
+  const [newTask, setNewTask] = useState({ open: false, projectId: null as string | null, priority: undefined as NewTaskPriority | undefined });
+  const openNewTask = (projectId: string | null, priority?: NewTaskPriority) => setNewTask({ open: true, projectId, priority });
   const closeNewTask = () => setNewTask((current) => ({ ...current, open: false }));
-  useEffect(() => { if (!destinations) void loadDestinations(rpc).catch(() => undefined); }, [rpc]);
   const [busy, setBusy] = useState<string | null>(null);
   const projectNames = useMemo(() => new Map(projects.map((project) => [project.id, project.name])), [projects]);
   const chats = useChatPopup(tasks, mutate);
@@ -1837,18 +1570,6 @@ function TasksScreen() {
   // Hidden projects leave All tasks and wait in the Hidden section below it.
   const shownColumns = columns.filter((column) => !hiddenProjects.has(column.id));
   const hiddenColumns = columns.filter((column) => hiddenProjects.has(column.id));
-  // All tasks is a masonry of project cards: 3 columns from 768px, 2 from 576px.
-  const stackCount = width >= 768 ? 3 : width >= 576 ? 2 : 1;
-  const charsPerLine = Math.max(12, ((width - 12 * (stackCount - 1)) / stackCount - 144) / 7);
-  // A card keeps its column while the page is open, so a move or a fold does not reshuffle the board.
-  const placed = useRef({ count: 0, columns: new Map<string, number>() });
-  if (placed.current.count !== stackCount) placed.current = { count: stackCount, columns: new Map() };
-  const stacks = (list: ProjectColumn[]) => {
-    const dealt = masonry(list, stackCount, (column) => cardHeight(column, expanded.has(column.id), folded.has(column.id), charsPerLine),
-      (column) => placed.current.columns.get(column.id));
-    dealt.forEach((stack, index) => { for (const column of stack) placed.current.columns.set(column.id, index); });
-    return dealt;
-  };
   const moveStage = (task: Task, status: Task["status"]) => mutate({ [task.id]: { status } }, () => rpc.call("setStatus", { taskId: task.id, status }));
   // Now and Later are ordered lists. A move stores the order on screen, which sorts by chat state first.
   // The new order shows at once, and the server stores it.
@@ -1951,8 +1672,8 @@ function TasksScreen() {
     toast("Dismissed from Needs you", { description: <span data-bb-demo-sensitive>{task.title}</span> });
   };
   const promote = (task: Task) => <RowAction label="Move to Now" icon="ArrowUp" task={task} onClick={() => moves.priority(task, "urgent")} />;
-  const cards = (list: ProjectColumn[]) => <div className="flex items-start gap-3">{stacks(list).map((stack, index) => <div key={index} className="flex min-w-0 flex-1 flex-col gap-3">
-    {stack.map((column) => <ProjectCard key={column.id} column={column} expanded={expanded.has(column.id)} onExpand={() => toggleExpanded(column.id)}
+  const cards = (list: ProjectColumn[]) => <div className="grid grid-cols-1 items-start gap-3 @min-[576px]:grid-cols-2 @min-[768px]:grid-cols-3">
+    {list.map((column) => <ProjectCard key={column.id} column={column} expanded={expanded.has(column.id)} onExpand={() => toggleExpanded(column.id)}
       folded={folded.has(column.id)} onFold={() => toggleFolded(column.id)} onRename={rename}
       onStage={moves.stage} onResolveProposal={resolveProposal} onOpenProof={openProof}
       onCreate={column.id ? () => openNewTask(column.id) : undefined}
@@ -1960,10 +1681,10 @@ function TasksScreen() {
       handle={row} draggingId={dnd.draggingId} landing={dnd.landing} menuId={contextMenu?.taskId}
       dropRef={projectNames.has(column.id) ? dnd.cardRef(column.id) : undefined} over={dnd.overProject === column.id}
       actions={(task) => <>{promote(task)}{menu(task)}</>} />)}
-  </div>)}</div>;
+  </div>;
   // During a drag the page ignores the pointer, so rows under the card do not light up.
   return <div className="flex h-full flex-col text-foreground"><div className="flex min-h-0 flex-1 overflow-hidden"><div ref={scroller} className="min-h-0 min-w-0 flex-1 overflow-y-auto">
-    <div ref={measure} className={`mx-auto w-full max-w-5xl space-y-8 px-4 pb-12 pt-6 ${dnd.draggingId ? "pointer-events-none" : ""}`}>
+    <div className={`@container mx-auto w-full max-w-5xl space-y-8 px-4 pb-12 pt-6 ${dnd.draggingId ? "pointer-events-none" : ""}`}>
       <Dialog open={deleting !== null} onOpenChange={(open) => { if (!open) setDeleting(null); }}>
         <DialogContent onOpenAutoFocus={(event) => { event.preventDefault(); cancelDelete.current?.focus(); }}
           onCloseAutoFocus={(event) => { event.preventDefault(); deleteReturnFocus.current?.focus(); }}>
@@ -2034,18 +1755,13 @@ function TasksScreen() {
           : <DropdownMenuItem onSelect={() => hideProject(contextProject.id, true)}><Icon name="EyeOff" className="size-3.5" aria-hidden />Hide project</DropdownMenuItem>}
       </DropdownMenuContent>
     </PointMenu> : null}
-    <Dialog open={newTask.open} onOpenChange={(open) => { if (!open) closeNewTask(); }}>
-      <DialogContent>
-        <NewTaskForm key={newTask.key} projects={projects} initialProjectId={newTask.projectId} priority={newTask.priority} onDone={closeNewTask} onCreatedAndStartChat={(created, desc) => chats.compose(created, desc)} />
-      </DialogContent>
-    </Dialog>
-    <Dialog open={assigning.open} onOpenChange={(open) => { if (!open) closeAssigning(); }}>
-      {assigning.thread && assigning.title !== null
-        ? <DialogContent>
-          <NewTaskForm key={assigning.key} projects={projects} initialProjectId={projectNames.has(assigning.thread.projectId) ? assigning.thread.projectId : null}
-            initialTitle={assigning.title} thread={{ id: assigning.thread.id, title: threadTitle(assigning.thread) }} onDone={closeAssigning} />
-        </DialogContent>
-        : assigning.thread ? <DialogContent style={{ width: "min(96vw, 30rem)" }} className="flex h-[min(70vh,34rem)] max-w-none flex-col gap-0 overflow-hidden p-0">
+    {newTask.open ? <NewTaskDialog projects={projects} initialProjectId={newTask.projectId} priority={newTask.priority}
+      onClose={closeNewTask} onCreatedAndStartChat={(created, desc) => chats.compose(created, desc)} /> : null}
+    {assigning.open && assigning.thread && assigning.title !== null
+      ? <NewTaskDialog projects={projects} initialProjectId={projectNames.has(assigning.thread.projectId) ? assigning.thread.projectId : null}
+          initialTitle={assigning.title} thread={{ id: assigning.thread.id, title: threadTitle(assigning.thread) }} onClose={closeAssigning} />
+      : <Dialog open={assigning.open} onOpenChange={(open) => { if (!open) closeAssigning(); }}>
+        {assigning.thread ? <DialogContent style={{ width: "min(96vw, 30rem)" }} className="flex h-[min(70vh,34rem)] max-w-none flex-col gap-0 overflow-hidden p-0">
           <div className="flex h-12 shrink-0 items-center gap-2 border-b border-border pe-12 ps-4">
             <DialogTitle className="shrink-0 text-sm font-medium leading-normal">Add to task</DialogTitle>
             <DialogDescription className="min-w-0 flex-1 truncate text-sm text-muted-foreground"><span data-bb-demo-sensitive>{threadTitle(assigning.thread)}</span></DialogDescription>
@@ -2054,7 +1770,7 @@ function TasksScreen() {
           <TaskPicker key={assigning.key} thread={assigning.thread} tasks={personal.filter((task) => !isDraft(task))} projectNames={projectNames}
             onPick={(task) => assign(assigning.thread!, task)} onCreate={(title) => setAssigning((current) => ({ ...current, title }))} />
         </DialogContent> : null}
-    </Dialog>
+      </Dialog>}
   </div>{proofTask ? <ProofSidePanel task={proofTask} unit={proofUnit} onClose={() => setProofTarget(null)} onApproveProof={approveProof} onCompleteWithoutMerge={completeWithoutMerge} onResolveProposal={resolveProposal} /> : null}</div></div>;
 }
 

@@ -1,7 +1,9 @@
+import { useEffect, useState } from "react";
 import {
   definePluginApp,
   experimental_THREAD_INFO_ROW_GROUPS,
   experimental_lazy,
+  type PluginComposerApi,
 } from "@get-bb/plugin-sdk/app";
 import { useTasks, isDraft } from "./board-store.js";
 import { taskCommandPaletteActions } from "./command-palette.js";
@@ -10,6 +12,23 @@ import { TaskRowMetadataBadge, useTaskRowMetadata } from "./thread-context.js";
 import { threadTaskHeaderActions } from "./thread-task";
 
 const tasksIcon = "task-workspaces/tasks";
+
+const LazyComposerTaskDialog = experimental_lazy(() =>
+  import("./new-task").then((module) => ({ default: module.ComposerTaskDialog })),
+);
+
+const composerTasks = new EventTarget();
+type ComposerTask = { composer: PluginComposerApi; draft: PluginComposerApi["draft"]; projectId: string | null };
+
+function ComposerTaskOverlay() {
+  const [request, setRequest] = useState<ComposerTask | null>(null);
+  useEffect(() => {
+    const open = (event: Event) => setRequest((event as CustomEvent<ComposerTask>).detail);
+    composerTasks.addEventListener("open", open);
+    return () => composerTasks.removeEventListener("open", open);
+  }, []);
+  return request ? <LazyComposerTaskDialog {...request} onClose={() => setRequest(null)} /> : null;
+}
 
 const LazyNowHomeCard = experimental_lazy(() =>
   import("./app-views.js").then((module) => ({ default: module.NowHomeCard })),
@@ -55,6 +74,22 @@ function useNeedsAttentionBadge() {
 }
 
 export default definePluginApp((app) => {
+  app.composer.customize({
+    id: "make-task",
+    scopes: ["new-thread"],
+    sendMenu: [{
+      id: "make-task",
+      label: "Make a task…",
+      icon: "task-workspaces/task-add",
+      description: "Create a task from this draft without starting a thread",
+      run({ composer }) {
+        const detail = { composer, draft: composer.draft, projectId: composer.scope.projectId };
+        // Let the send menu restore focus before the task dialog takes it.
+        setTimeout(() => composerTasks.dispatchEvent(new CustomEvent("open", { detail })), 0);
+      },
+    }],
+  });
+  app.slots.experimental_appOverlay({ id: "make-task", component: ComposerTaskOverlay });
   for (const action of taskCommandPaletteActions()) app.commands.register(action);
   app.slots.homepageSection({ id: "now", title: "Now", component: LazyNowHomeCard });
   app.slots.navPanel({

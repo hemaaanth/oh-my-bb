@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { byChatState, isOpenPersonalTask, masonry, organizeTasks, placeTask, printTimestamp, type ChatState, type Task } from "./task-layout";
+import { byChatState, isOpenPersonalTask, taskProjectName, organizeTasks, placeTask, printTimestamp, type ChatState, type Task } from "./task-layout";
 
 describe("single Tasks screen", () => {
   it("uses existing provider priority for Now and Later and groups personal work by project", () => {
@@ -64,16 +64,10 @@ describe("single Tasks screen", () => {
     expect(result.columns[2].groups).toEqual([]);
   });
 
-  it("deals masonry cards into the shortest column in order", () => {
-    const heights = new Map([["a", 5], ["b", 1], ["c", 1], ["d", 3], ["e", 1]]);
-    expect(masonry([...heights.keys()], 2, (id) => heights.get(id)!)).toEqual([["a", "e"], ["b", "c", "d"]]);
-    expect(masonry(["a", "b"], 0, () => 1)).toEqual([["a", "b"]]);
-  });
-
-  it("keeps placed masonry cards in their column", () => {
-    const placed = new Map([["a", 1], ["c", 0]]);
-    expect(masonry(["a", "b", "c", "d"], 2, () => 1, (id) => placed.get(id))).toEqual([["b", "c"], ["a", "d"]]);
-    expect(masonry(["a"], 1, () => 1, () => 4)).toEqual([["a"]]);
+  it("lowercases only BB's built-in Personal label", () => {
+    expect(taskProjectName({ name: "Personal", isPersonal: true })).toBe("personal");
+    expect(taskProjectName({ name: "Personal", isPersonal: false })).toBe("Personal");
+    expect(taskProjectName({ name: "My work", isPersonal: true })).toBe("My work");
   });
 
   it("orders Now by arranged position and leaves unplaced tasks last", () => {

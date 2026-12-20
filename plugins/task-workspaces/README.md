@@ -20,6 +20,18 @@ The footer shows a source icon and status dot for each enabled app. Hover for sy
 
 Tasks can be created and managed through the native agent tools and `bb worktasks` CLI. No Inbox or suite plugin is required.
 
+## Create a task
+
+In the new-thread composer, open **Send options** beside Enter and choose **Make a task…**. The first line becomes the title. The rest becomes the details. Review the task and choose **Create task** to save it without starting a thread. Cancel to return to the original draft. Tasks can copy up to six uploaded screenshots. If a file cannot be copied or the draft changes during creation, the composer keeps the original.
+
+**BB project** controls which project card holds the task. Tasks displays BB’s built-in Personal project as **personal**. This leaves saved project names unchanged. **Create in** lists sources mapped to that project, plus Akiflow Inbox when enabled.
+
+Choose a **Linear project** once and select its **Linear team** by name and key. A project with one team selects it automatically. For a project with several teams, choose one or reuse your last successful selection. A standalone Linear team creates an issue without a Linear project.
+
+Tasks checks GitHub repository metadata before offering a destination. Only selected, accessible repositories with Issues enabled are eligible. Archived and disabled repositories stay out of the picker. The check is cached for up to five minutes. A token change clears the cache. A GitHub 410 removes the rejected repository immediately. These checks leave sync selections intact.
+
+The form stays open on failure. You can edit the task, choose another destination, and retry with the same screenshots. On the board, the check mark creates the task and the chat button also opens a chat.
+
 ## Sources
 
 - Linear priority maps to native `0–4`. Akiflow `goal` maps to Urgent. GitHub uses `priority:<x>` labels.
@@ -41,11 +53,11 @@ Configure your own **Receipt printer · endpoint URL** and the existing **Receip
 Tasks installs, builds, tests, and runs from this package directory. It has its own lockfile. No sibling runtime imports, root runtime dependencies, symlinks, or required suite packages.
 
 - **Task chats** use BB's native composer on the task page. The CLI starts a normal BB thread or resumes the newest linked chat. Tasks does not choose saved Agents automatically.
-- **Projects** needs no Tasks-side integration. Tasks uses the public native BB project registry for mapping and execution.
+- **Projects** optionally supplies Jev suggestions. After a short typing pause, Tasks sends up to 20,000 characters of the title and details to the same `suggestProject` method as the homepage. That method may use the configured routing service. Screenshots stay out of the request. Jev can apply a strong match to an unpinned form. A project chosen in the composer, on a card, in a linked chat, or by hand stays selected until you choose another. Without Projects the picker works manually. Project mapping and execution always use BB’s native registry.
 - **Status Sidebar** owns its separate **Tasks** opt-in and attachment menu. Tasks does not probe or enable Status Sidebar.
 - The optional printer runs only when Print Now is pressed. No other plugin is installed or enabled automatically.
 
-The Tasks board is a deliberate standard-page width exception: its project-card masonry uses a 1024px outer frame with 16px side gutters. Standard plugin settings remain in the host's 760px outer frame with 16px gutters. The board uses three columns only when its measured content is at least 768px wide, two from 576px, and one below that.
+The Tasks board uses a 1024px outer frame with 16px side gutters to fit three project cards with their actions. Standard plugin settings use the host's 760px outer frame with 16px gutters. **All tasks** and **Hidden** use shared grid rows with 12px gaps. The tallest card sets the row height, including after folding a card or showing more tasks. The grid uses three columns at 768px of available content width, two from 576px, and one below that.
 
 ## Agent and CLI use
 

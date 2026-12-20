@@ -6,7 +6,7 @@ import {
 } from "@get-bb/plugin-sdk/app";
 import { toast } from "sonner";
 import type { rpcContract } from "./server";
-import { chatOrder, type ChatState, type Task } from "./task-layout.js";
+import { chatOrder, taskProjectName, type ChatState, type Task } from "./task-layout.js";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
@@ -454,7 +454,7 @@ function ThreadPicker({ status, threads, projects, attached, stateOf, onPick }: 
 }) {
   const compact = useIsCompactViewport();
   const [query, setQuery] = useState("");
-  const names = useMemo(() => new Map(projects.map((project) => [project.id, project.name])), [projects]);
+  const names = useMemo(() => new Map(projects.map((project) => [project.id, taskProjectName(project)])), [projects]);
   // Only top-level threads can join a task.
   const open = useMemo(() => threads.filter((thread) => !thread.isArchived && !thread.isHidden && !thread.parentThreadId && !attached.includes(thread.id))
     .sort((a, b) => b.updatedAt - a.updatedAt), [threads, attached]);
