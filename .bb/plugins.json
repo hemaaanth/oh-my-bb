@@ -21,6 +21,7 @@
     { "name": "catalog", "source": "./plugins/catalog" },
     { "name": "agent-profiles", "source": "./plugins/agent-profiles" },
     { "name": "traces", "source": "./plugins/traces" },
-    { "name": "revyl", "source": "./plugins/revyl" }
+    { "name": "revyl", "source": "./plugins/revyl" },
+    { "name": "ando", "source": "./plugins/ando" }
   ]
 }
