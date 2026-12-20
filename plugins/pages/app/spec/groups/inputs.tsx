@@ -316,8 +316,10 @@ const Toggle = defineComponent({
   component: ({ props }) => {
     const state = useField(props.name, props.value);
     const on = state.value === true;
-    return <button type="button" role="switch" aria-checked={on} disabled={useLocked()} onClick={() => state.setValue(!on)} className={`inline-flex w-fit cursor-pointer items-center gap-2 rounded-md text-foreground disabled:opacity-60 ${focusRing}`}>
-      <span className={`relative h-4 w-7 rounded-full transition-colors ${on ? "bg-primary" : "bg-muted"}`}><span className={`absolute top-0.5 size-3 rounded-full bg-background transition-[left] ${on ? "left-3.5" : "left-0.5"}`} /></span>
+    return <button type="button" role="switch" aria-checked={on} disabled={useLocked()} onClick={() => state.setValue(!on)} className={`inline-flex w-fit max-w-full cursor-pointer items-start gap-2 rounded-md text-start whitespace-normal text-foreground [overflow-wrap:anywhere] disabled:opacity-60 ${focusRing}`}>
+      <span className={`relative mt-0.5 h-4 w-7 shrink-0 rounded-full transition-colors ${on ? "bg-primary" : "bg-muted"}`}>
+        <span className={`absolute left-0.5 top-0.5 size-3 rounded-full bg-background transition-transform motion-reduce:transition-none ${on ? "translate-x-full" : ""}`} />
+      </span>
       {props.label}
     </button>;
   },

@@ -104,6 +104,17 @@ describe("field values", () => {
 });
 
 describe("Form", () => {
+  it("keeps the switch track fixed when a long toggle label wraps", async () => {
+    const label = "Include the full report and supporting documents in the archive when the review is complete";
+    const code = `root = Form("f", [Toggle("archive", "${label}", true)], [Button("Save")])`;
+    render(<HostContext.Provider value={chat}><Renderer response={code} library={specLibrary} isStreaming={false} /></HostContext.Provider>);
+    const toggle = await screen.findByRole("switch", { name: label, checked: true });
+    expect(toggle.firstElementChild?.classList).toContain("shrink-0");
+    expect(toggle.classList).toContain("text-start");
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+  });
+
   it("sends preset, shown, and bound values, not only edited ones", async () => {
     const events: ActionEvent[] = [];
     const code = [
