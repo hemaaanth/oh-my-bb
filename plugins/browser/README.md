@@ -43,9 +43,10 @@ thread-group extension prerequisite. Thread cleanup does not require grouping.
 
 ### One Browser panel
 
-Open **Browser** in the thread panel or choose **Open browser** on the request.
-The panel starts in view-only mode. **Take control** pauses automation. Use
-**Hand back control** when finished, including in fullscreen. Reply sends
+Choose **Open browser** on a pending request to go straight into control.
+The request stays in chat. Opening **Browser** from the panel menu starts
+in view-only mode. **Take control** pauses automation. The footer keeps
+**Hand back control** available in fullscreen. Reply sends
 direction to the agent. Cancel stops the task and closes its owned session.
 Hiding the panel disconnects the viewer and preserves a pending request.
 
@@ -56,8 +57,8 @@ works with a paired relay and headless sessions. The page can show web dialogs
 and owned popups. It cannot show browser menus, OS dialogs or file pickers.
 
 A full desktop requires an isolated private display and the optional Sandboxes
-integration. On that path voxl streams the fixed 1920×1080 desktop. The toolbar
-stays outside the page. The panel waits for a frame from the expected embed.
+integration. On that path voxl streams the fixed 1920×1080 desktop. The controls
+sit below the page. The panel waits for a frame from the expected embed.
 If Connect blocks the embed or it stalls, Browser first closes the desktop
 grant. Only a confirmed close permits the switch to page controls.
 

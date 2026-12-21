@@ -1,14 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { experimental_useAppPanel, experimental_useQuestionFormHost, useBbContext, useBbNavigate, type PluginPendingInteractionProps } from "@get-bb/plugin-sdk/app";
 import { Button } from "./ui/button";
-import { browserTab } from "./browser-tab";
+import { browserTab, requestControl } from "./browser-tab";
 
 export function BrowserHandoff({ interaction, submit }: PluginPendingInteractionProps) {
   const { registerChoiceHandler } = experimental_useQuestionFormHost();
   const panel = experimental_useAppPanel(), navigate = useBbNavigate(), { threadId } = useBbContext();
   const [reply, setReply] = useState<string | null>(null), [error, setError] = useState("");
   const [busy, setBusy] = useState(false), sending = useRef(false);
-  const payload = interaction.payload as { workspace?: string; } | null;
+  const payload = interaction.payload as { workspace?: string; generation?: string; instructions?: string } | null;
+  const instructions = typeof payload?.instructions === "string" ? payload.instructions.trim() : "";
+  const note = instructions === interaction.title ? "" : instructions.startsWith(interaction.title + " ") && /[.!?]$/.test(interaction.title)
+    ? instructions.slice(interaction.title.length).trim() : instructions;
   const answer = useCallback(async (value: { done: boolean; } | { reply: string; }) => {
     if (sending.current) return;
     sending.current = true; setBusy(true); setError("");
@@ -18,14 +21,17 @@ export function BrowserHandoff({ interaction, submit }: PluginPendingInteraction
   const other = threadId !== interaction.threadId, actions = useRef<HTMLDivElement>(null);
   const open = useCallback(() => {
     if (other) return navigate.toThread(interaction.threadId);
-    setError(panel.openTab({ tab: browserTab }) ? "" : "Open this thread in BB and choose Browser from the panel menu.");
-  }, [other, navigate, interaction.threadId, panel]);
+    if (!panel.openTab({ tab: browserTab })) return setError("Open this thread in BB and choose Browser from the panel menu.");
+    setError("");
+    if (payload?.generation) requestControl(interaction.threadId, payload.generation);
+  }, [other, navigate, interaction.threadId, panel, payload?.generation]);
   useEffect(() => registerChoiceHandler(index => {
     const button = actions.current?.querySelectorAll("button")[index];
     if (reply !== null || !button || button.disabled) return false;
     button.click(); return true;
   }), [reply, registerChoiceHandler]);
   return <div className="min-w-0 space-y-2">
+    {note && <p className="max-h-28 overflow-y-auto whitespace-pre-wrap break-words text-sm text-muted-foreground">{note}</p>}
     {payload?.workspace && <p className="text-xs text-muted-foreground">Also on workspace {payload.workspace}.</p>}
     <div ref={actions} className="flex flex-wrap items-center gap-1">
       <Button size="sm" disabled={busy} onClick={open}>{other ? "Open thread" : "Open browser"}</Button>

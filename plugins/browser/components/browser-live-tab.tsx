@@ -6,6 +6,7 @@ import {
 import type { browserHandoffRpcContract, BrowserConnection, BrowserLiveState } from "../src/browser-handoff-contract";
 import { BROWSER_HANDOFF_RENDERER } from "../src/browser-handoff-renderer";
 import { PageSurface, usePage } from "./browser-page";
+import { cardClicks, consumeControl } from "./browser-tab";
 import { Button } from "./ui/button";
 
 export function BrowserLiveTab({ threadId }: ExperimentalThreadActionTabProps) {
@@ -66,13 +67,22 @@ function Session({ threadId, view, refresh }: { threadId: string; view: Exclude<
     }
   }, [rpc, threadId, generation, refresh]);
   useEffect(() => {
-    void connect();
+    void connect(view.kind === "handoff" && consumeControl(threadId, generation));
     return () => {
       const id = connection.current;
       connection.current = undefined;
       if (id) void rpc.call("disconnectBrowserView", { threadId, generation, connection: id }).catch(() => { });
     };
-  }, [connect, rpc, generation, threadId]);
+  }, [connect, rpc, generation, threadId, view.kind]);
+  useEffect(() => {
+    if (view.kind !== "handoff") return;
+    const take = () => {
+      if (consumeControl(threadId, generation) && !returning && !control)
+        void connect(true, grant?.kind === "page");
+    };
+    cardClicks.addEventListener("open", take);
+    return () => cardClicks.removeEventListener("open", take);
+  }, [connect, control, generation, grant, returning, threadId, view.kind]);
   useEffect(() => {
     if (!grant || grant.kind === "elsewhere" || returning || error || page.error) return;
     const remaining = grant.expires - Date.now();
@@ -137,26 +147,6 @@ function Session({ threadId, view, refresh }: { threadId: string; view: Exclude<
   const desktop = grant?.kind === "desktop" ? new URL(grant.url) : null;
   if (desktop) desktop.hash += "&parentOrigin=" + encodeURIComponent(location.origin) + "&panel=1";
   return <div ref={root} className={"flex min-h-0 flex-col bg-background text-foreground " + (expanded ? "fixed inset-0 z-50" : "h-full")}>
-    <header className="flex min-h-12 shrink-0 flex-wrap items-center gap-1 border-b border-border px-2 py-1.5">
-      <div title={site || label} className="relative flex h-8 min-w-0 flex-1 items-center gap-1.5 overflow-hidden rounded-md px-1.5 text-xs focus-within:ring-1 focus-within:ring-ring">
-        <Icon name="Globe" className="size-4 shrink-0 text-muted-foreground" aria-hidden />
-        <span className="flex min-w-0 items-center gap-2">
-          <bdi className="max-w-full shrink-0 truncate">{site || label}</bdi>
-          {site && site !== label && <bdi className="truncate text-muted-foreground">{label}</bdi>}
-        </span>
-        {image && tabs.length > 1 && <><span className="shrink-0 text-muted-foreground">{tabs.length} tabs</span>{control && <Icon name="ChevronDown" className="size-3 shrink-0" aria-hidden />}
-          <select aria-label="Browser tabs" className="absolute inset-0 w-full cursor-pointer opacity-0" disabled={!control || returning}
-            value={image.current} onChange={e => page.send({ type: "tab", current: image.current, target: e.target.value })}>
-            {tabs.map((tab, i) => <option key={tab.id} value={tab.id}>{tab.title || "Tab " + (i + 1)}</option>)}
-          </select></>}
-      </div>
-      {grant && !problem && (loaded || grant.kind === "elsewhere") && (control ? <Button size="sm" disabled={returning} onClick={handBack}>Hand back control</Button>
-        : <Button size="sm" onClick={() => connect(true, grant.kind === "page", grant.kind === "elsewhere" ? undefined : connection.current)}>{grant.kind === "elsewhere" ? "Take control here" : "Take control"}</Button>)}
-      {control && desktop && ready && <Button size="icon" variant="ghost" aria-label="Keyboard" className="hidden size-8 [@media(pointer:coarse)]:inline-flex" onClick={() =>
-        frame.current?.contentWindow?.postMessage({ protocol: "bb-desktop-v1", action: "keyboard", id: crypto.randomUUID() }, desktop.origin)}><Icon name="Keyboard" aria-hidden /></Button>}
-      <Button variant="ghost" size="icon" className="size-8 shrink-0" aria-label={resizeLabel} onClick={resize}><Icon name={expanded ? "Minimize2" : "Maximize2"} aria-hidden /></Button>
-    </header>
-    {view.instructions && <p className="max-h-[24%] shrink-0 overflow-y-auto whitespace-pre-wrap break-words border-b border-border px-3 py-2 text-sm">{view.instructions}</p>}
     <div className="relative min-h-0 flex-1 overflow-hidden">
       {desktop && !problem && <iframe ref={frame} title="Browser session" src={desktop.href} sandbox="allow-scripts allow-same-origin" referrerPolicy="no-referrer"
         tabIndex={ready && control && !returning ? 0 : -1} className="absolute inset-0 h-full w-full border-0" style={{ opacity: ready ? 1 : 0, pointerEvents: ready && control && !returning ? "auto" : "none" }} />}
@@ -166,5 +156,21 @@ function Session({ threadId, view, refresh }: { threadId: string; view: Exclude<
         {problem && <Button size="sm" variant="outline" onClick={() => connect(!!control, true, grant && grant.kind !== "elsewhere" ? connection.current : undefined)}>Retry</Button>}
       </div>}
     </div>
+    <footer className="flex shrink-0 items-center gap-1 px-2 py-1">
+      <div title={site && site !== label ? site + " · " + label : label}
+        className="relative flex h-8 min-w-0 flex-1 items-center gap-1.5 rounded-md px-1.5 text-xs text-muted-foreground focus-within:ring-1 focus-within:ring-ring">
+        <bdi className="truncate">{site || label}</bdi>
+        {image && tabs.length > 1 && <><span className="shrink-0">{tabs.length} tabs</span>{control && <Icon name="ChevronDown" className="size-3 shrink-0" aria-hidden />}
+          <select aria-label="Browser tabs" className="absolute inset-0 w-full cursor-pointer opacity-0" disabled={!control || returning}
+            value={image.current} onChange={e => page.send({ type: "tab", current: image.current, target: e.target.value })}>
+            {tabs.map((tab, i) => <option key={tab.id} value={tab.id}>{tab.title || "Tab " + (i + 1)}</option>)}
+          </select></>}
+      </div>
+      {grant && !problem && (loaded || grant.kind === "elsewhere") && (control ? <Button size="sm" className="h-7 px-2.5" disabled={returning} onClick={handBack}>Hand back control</Button>
+        : <Button size="sm" className="h-7 px-2.5" onClick={() => connect(true, grant.kind === "page", grant.kind === "elsewhere" ? undefined : connection.current)}>{grant.kind === "elsewhere" ? "Take control here" : "Take control"}</Button>)}
+      {control && desktop && ready && <Button size="icon" variant="ghost" aria-label="Keyboard" className="hidden size-8 [@media(pointer:coarse)]:inline-flex" onClick={() =>
+        frame.current?.contentWindow?.postMessage({ protocol: "bb-desktop-v1", action: "keyboard", id: crypto.randomUUID() }, desktop.origin)}><Icon name="Keyboard" aria-hidden /></Button>}
+      <Button variant="ghost" size="icon" className="size-8 shrink-0" aria-label={resizeLabel} onClick={resize}><Icon name={expanded ? "Minimize2" : "Maximize2"} aria-hidden /></Button>
+    </footer>
   </div>;
 }

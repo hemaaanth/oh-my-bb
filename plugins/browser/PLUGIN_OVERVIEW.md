@@ -3,9 +3,10 @@ window and tabs. Native threads with the same project and profile share
 sign-ins and site storage. Choose a separate profile for another account
 or a disposable profile for isolated work.
 
-When the agent needs help, choose **Open browser** and **Take control**.
+Choose **Open browser** on a request to take control in one click.
 Sign in or complete the action on the page, then **Hand back control**.
-The controls stay visible in fullscreen. Reply sends the agent a note.
+The controls stay below the page in fullscreen. When watching the agent work,
+use **Take control** to pause it. Reply sends the agent a note.
 Cancel stops the browser task.
 
 Shared profiles show only this thread’s pages. An isolated private display

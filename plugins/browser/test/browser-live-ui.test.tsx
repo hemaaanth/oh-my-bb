@@ -44,8 +44,45 @@ it("reveals only a fresh request for this thread. Transcript cards only open the
   fireEvent.click(await card.findByText("Open browser")); expect(openTab).toHaveBeenCalledTimes(2);
   expect(openTab.mock.calls[0]).toEqual(openTab.mock.calls[1]);
 });
+function handoffCard(id = generation, owner = threadId) {
+  return renderSlot(app.pendingInteractions[0]!, {
+    interaction: { threadId: owner, title: "Sign in", payload: { generation: id, instructions: "Sign in. Choose a workspace." } },
+    submit: vi.fn(), cancel: vi.fn(),
+  } as never, { context: { threadId: owner }, experimental_panel: { openTab: () => true } });
+}
+it.each([true, false])("opens a handoff already in control, including a panel that was watching (new panel %s)", async fresh => {
+  const card = handoffCard(), open = await card.findByText("Open browser");
+  if (fresh) fireEvent.click(open);
+  const { slot, connect } = panel();
+  if (!fresh) { await slot.findByText("Take control"); fireEvent.click(open); }
+  const button = await slot.findByText("Hand back control");
+  expect(connect).toHaveBeenCalledTimes(fresh ? 1 : 2);
+  expect(connect).toHaveBeenLastCalledWith(expect.objectContaining({ control: true, threadId, generation }));
+  expect(slot.getByLabelText("Browser keyboard")).toBeTruthy();
+  expect(slot.container.querySelector("header")).toBeNull();
+  expect(button.closest("footer")).toBeTruthy();
+  expect(slot.container.textContent).not.toContain("Choose a workspace.");
+  expect(card.container.textContent).toContain("Choose a workspace.");
+  fireEvent.click(open);
+  expect(connect).toHaveBeenCalledTimes(fresh ? 1 : 2);
+  slot.unmount();
+  const reopened = panel();
+  await reopened.slot.findByText("Take control");
+  expect(reopened.connect).toHaveBeenCalledWith(expect.objectContaining({ control: false }));
+});
+it("never transfers a card click to a different thread or a newer handoff", async () => {
+  const { slot, connect } = panel();
+  await slot.findByText("Take control");
+  for (const [id, owner] of [[crypto.randomUUID(), threadId], [generation, "thr_other"]] as const) {
+    const card = handoffCard(id, owner);
+    fireEvent.click(await card.findByText("Open browser"));
+    card.unmount();
+  }
+  expect(connect).toHaveBeenCalledOnce();
+  expect(slot.queryByLabelText("Browser keyboard")).toBeNull();
+});
 it("shows only the supplied tabs, blocks watch input and binds tab input to the current page", async () => {
-  const { slot, fetchPage } = panel();
+  const { slot, fetchPage } = panel({ mode: "watch" });
   const tabs = await slot.findByRole("combobox", { name: "Browser tabs" });
   expect(slot.getByText("example.org")).toBeTruthy();
   expect(slot.getAllByRole("option").map(t => t.textContent)).toEqual(frame.tabs.map(t => t.title));

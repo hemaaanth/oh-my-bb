@@ -14,7 +14,7 @@ const session = { threadId, generation };
 const lease = { ...session, connection };
 export const browserLiveState = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("closed") }),
-  z.object({ kind: z.enum(["watch", "handoff", "manual"]), generation, instructions: z.string().optional() })
+  z.object({ kind: z.enum(["watch", "handoff", "manual"]), generation })
 ]);
 export type BrowserLiveState = z.infer<typeof browserLiveState>;
 const binding = { expires: z.number(), control: z.boolean() };

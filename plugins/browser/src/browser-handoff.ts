@@ -69,8 +69,7 @@ export function registerBrowserHandoff(bb: BbPluginApi, services?: Services, con
   const state = (id: string): BrowserLiveState => {
     const view = views.get(id);
     if (!view) return { kind: "closed" };
-    const { kind, generation, instructions } = view;
-    return { kind, generation, ...instructions ? { instructions } : {} };
+    return { kind: view.kind, generation: view.generation };
   };
   const changed = (id: string) => bb.realtime.publish("browser-view:" + id, null);
   const reveal = (threadId: string) => bb.realtime.publish("browser-reveal", { threadId, issuedAt: Date.now() });
@@ -96,14 +95,14 @@ export function registerBrowserHandoff(bb: BbPluginApi, services?: Services, con
     }
     return state(id);
   }
-  async function pause(id: string, hostId: string, signal: AbortSignal, instructions?: string) {
+  async function pause(id: string, hostId: string, signal: AbortSignal, handoff = false) {
     const previous = views.get(id);
     if (previous && previous.kind !== "watch") throw Error("This thread already has a browser handoff");
     let attempted = false;
     try {
       // The sandbox hold checks integration consent before any host call.
       await services?.hold(hostId, id);
-      if (instructions) await inspect(id, hostId);
+      if (handoff) await inspect(id, hostId);
       await disconnect(id);
       attempted = true;
       const paused = await control(id, hostId, "pause", signal);
@@ -111,9 +110,9 @@ export function registerBrowserHandoff(bb: BbPluginApi, services?: Services, con
       const host = await bb.sdk.hosts.get({ hostId }), sandbox = host.machineProviderId?.startsWith("sandbox-");
       const workspace = !sandbox && paused.placement === "desktop" ? (paused.workspace ?? "8") + " on " + host.name : undefined;
       const timeoutMs = sandbox ? 60 * 60_000 : 24 * 60 * 60_000;
-      const generation = instructions ? randomUUID() : previous!.generation;
-      views.set(id, { kind: instructions ? "handoff" : "manual", generation, hostId, instructions, watching: !!previous, pageOnly: previous?.pageOnly, deadline: Date.now() + timeoutMs });
-      if (instructions) changed(id);
+      const generation = handoff ? randomUUID() : previous!.generation;
+      views.set(id, { kind: handoff ? "handoff" : "manual", generation, hostId, watching: !!previous, pageOnly: previous?.pageOnly, deadline: Date.now() + timeoutMs });
+      if (handoff) changed(id);
       return { generation, workspace, timeoutMs, host: host.name };
     } catch (error) {
       if (attempted) {
@@ -207,14 +206,14 @@ export function registerBrowserHandoff(bb: BbPluginApi, services?: Services, con
   });
   bb.agents.registerTool({
     name: "browser_handoff", description: "Pause this thread’s browser for a manual step in the Browser panel.",
-    instructions: "Open the page with bb-browser first. Give one short action such as Sign in to ZipHQ. Do not request credentials in chat. Wait for Hand back control, Reply or Cancel. Verify the page before continuing. A reply gives direction without confirming completion. Stop on cancellation.",
+    instructions: "Open the page with bb-browser first. Give one short action such as Sign in to ZipHQ. Skip workspace and button directions. Open browser gives control immediately. Never request credentials in chat. Wait for Hand back control, Reply or Cancel. Verify the page before continuing. A reply gives direction without confirming completion. Stop on cancellation.",
     parameters: z.object({ reason: z.enum(["login", "oauth", "bot-check", "button", "other"]), instructions: z.string().trim().min(1).max(2000) }).strict(),
     presentation: { label: { pending: "Browser", completed: "Browser handoff answered" }, icon: { glyph: "Globe" } },
     execute: async (input, context) => {
       const id = context.threadId;
       let hostId: string;
       try { hostId = await hostForThread(id); } catch { return { content: [{ type: "text" as const, text: "This thread has no workspace or browser host attached." }], isError: true }; }
-      const { generation, workspace, timeoutMs, host } = await serial(id, () => pause(id, hostId, context.signal, input.instructions));
+      const { generation, workspace, timeoutMs, host } = await serial(id, () => pause(id, hostId, context.signal, true));
       let completed = false, timedOut = false, reply: string | null = null, cleanupOk = false;
       const brief = input.instructions.split(/(?<=[.!?])\s|\s+(?:at\s+)?https?:\/\//u, 1)[0];
       const title = brief.length <= 72 ? brief : ({ login: "Sign in", oauth: "Authorize access", "bot-check": "Complete the check", button: "Confirm in browser", other: "Browser action" })[input.reason];
