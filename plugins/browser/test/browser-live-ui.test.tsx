@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, waitFor } from "@testing-library/react";
+import { act, cleanup, createEvent, fireEvent, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 const app = await loadPluginApp(() => import("../app"));
@@ -9,10 +9,10 @@ const frame = {
   current: "a", document: "first", data: "dGVzdA==", width: 1440, height: 900, pointerButtons: true,
   tabs: ["Goldtalk", "Maestro", "PostHog", "Sign in · Executor"].map((title, i) => ({ title, id: "abcd"[i], url: "https://example.org" }))
 };
-function panel({ mode = "handoff", desktop = false, visible = true, match = true } = {}) {
+function panel({ mode = "handoff", desktop = false, visible = true, match = true, stream = false } = {}) {
   const connect = vi.fn(async ({ control, pageOnly }: { control: boolean; pageOnly?: boolean; }) => {
     const common = { control, expires: Date.now() + 60000 };
-    return desktop && !pageOnly ? { ...common, kind: "desktop", url: "https://stream.example/#grant" } : { ...common, kind: "page", token: control ? "manual" : "watch" };
+    return desktop && !pageOnly ? { ...common, kind: "desktop", url: "https://stream.example/#grant" } : { ...common, kind: "page", token: control ? "manual" : "watch", ...stream ? { stream } : {} };
   });
   const disconnect = vi.fn(async () => null), release = vi.fn(async () => null);
   const item = { id: "match", threadId, status: "pending", origin: { kind: "plugin", pluginId: "browser", rendererId: "browser-handoff" }, payload: { kind: "plugin", data: { generation } } };
@@ -256,4 +256,87 @@ it("recovers from a stalled Connect embed in the same panel without a new tab", 
   await act(async () => start());
   await slot.findByAltText("Browser page"); expect(connect).toHaveBeenCalledTimes(2);
   expect(slot.container.querySelector("iframe,a")).toBeNull();
+});
+it("keeps keyboard focus when a click lands on the page image", async () => {
+  const { slot } = panel({ mode: "watch" });
+  await slot.findByAltText("Browser page");
+  expect(fireEvent.mouseDown(slot.getByAltText("Browser page"))).toBe(true);
+  fireEvent.click(await slot.findByText("Take control")); await slot.findByLabelText("Browser keyboard");
+  expect(fireEvent.mouseDown(slot.getByAltText("Browser page"))).toBe(false);
+});
+class FakeSocket {
+  static OPEN = 1; static all: FakeSocket[] = [];
+  readyState = 0; sent: Array<Record<string, unknown>> = [];
+  onopen?: () => void; onmessage?: (event: { data: string }) => void; onclose?: () => void; onerror?: () => void;
+  constructor(public url: URL) { FakeSocket.all.push(this); }
+  send(data: string) { this.sent.push(JSON.parse(data)); }
+  close() { this.readyState = 3; }
+  open() { this.readyState = 1; this.onopen?.(); }
+  async push(message: object) { await act(async () => { await this.onmessage?.({ data: JSON.stringify(message) }); }); }
+}
+class FakeResize { constructor(private callback: () => void) { } observe() { this.callback(); } disconnect() { } }
+const streamGlobals = () => { FakeSocket.all = []; vi.stubGlobal("WebSocket", FakeSocket); vi.stubGlobal("ResizeObserver", FakeResize); };
+// jsdom has no DragEvent, so set the drop position on the event itself.
+function dropOn(target: HTMLElement, dataTransfer: object, clientX: number, clientY: number) {
+  const event = createEvent.drop(target, { dataTransfer });
+  Object.assign(event, { clientX, clientY });
+  fireEvent(target, event);
+}
+const live = (socket: FakeSocket) => socket.push({ type: "meta", tabs: frame.tabs, current: "a" })
+  .then(() => socket.push({ type: "frame", data: "c3RyZWFt", document: "first", current: "a", width: 1440, height: 900 }));
+// Watch first, then take control. Each grant opens its own socket.
+async function control(slot: ReturnType<typeof panel>["slot"], start = live) {
+  await waitFor(() => expect(FakeSocket.all).toHaveLength(1));
+  act(() => FakeSocket.all[0]!.open()); await live(FakeSocket.all[0]!);
+  fireEvent.click(await slot.findByText("Take control"));
+  await waitFor(() => expect(FakeSocket.all).toHaveLength(2));
+  const socket = FakeSocket.all[1]!;
+  act(() => socket.open()); await start(socket);
+  return socket;
+}
+it("streams frames over one socket, sends keys and drops files as chunks", async () => {
+  streamGlobals();
+  const { slot, fetchPage } = panel({ stream: true });
+  const socket = await control(slot);
+  expect(FakeSocket.all[0]!.sent[0]).toEqual({ type: "hello", token: "watch" });
+  expect(socket.url.pathname).toBe("/api/v1/plugins/browser/http/viewer-stream");
+  expect(socket.sent[0]).toEqual({ type: "hello", token: "manual" });
+  expect(socket.sent[1]).toMatchObject({ type: "resize" });
+  expect(socket.url.href).not.toContain("manual");
+  const img = await slot.findByAltText("Browser page");
+  expect(img.getAttribute("src")).toContain("c3RyZWFt");
+  expect(socket.sent).toContainEqual({ type: "ack" });
+  expect(fetchPage.mock.calls.some(([url]) => url === "/api/v1/plugins/browser/http/viewer-control")).toBe(false);
+  fireEvent.keyDown(await slot.findByLabelText("Browser keyboard"), { key: "Enter" });
+  await waitFor(() => expect(socket.sent).toContainEqual(expect.objectContaining({ type: "input", action: expect.objectContaining({ type: "key", key: "Enter", current: "a", document: "first" }) })));
+  vi.spyOn(img, "getBoundingClientRect").mockReturnValue({ left: 0, top: 0, right: 720, bottom: 450, width: 720, height: 450, x: 0, y: 0, toJSON() { } });
+  const file = new File(["hello drop"], "note.txt");
+  const dataTransfer = { types: ["Files"], files: [file], items: [{ kind: "file", webkitGetAsEntry: () => ({ isDirectory: false }) }], dropEffect: "" };
+  dropOn(img.parentElement!, dataTransfer, 360, 225);
+  const reply = async (type: string) => {
+    await waitFor(() => expect(socket.sent.some(m => m.type === type)).toBe(true));
+    await socket.push({ type: "result", seq: socket.sent.find(m => m.type === type)!.seq, ok: true });
+  };
+  await reply("drop-start");
+  expect(socket.sent.find(m => m.type === "drop-start")).toMatchObject({ x: 720, y: 450, current: "a", document: "first", files: [{ name: "note.txt", size: 10 }] });
+  await reply("drop-chunk");
+  expect(socket.sent.find(m => m.type === "drop-chunk")).toMatchObject({ file: 0, data: btoa("hello drop") });
+  await reply("drop-end");
+  expect(socket.sent.some(m => m.type === "drop-cancel")).toBe(false);
+});
+it("refuses a dropped folder and falls back to polling when the stream never starts", async () => {
+  streamGlobals();
+  const { slot } = panel({ stream: true });
+  const socket = await control(slot);
+  const img = await slot.findByAltText("Browser page");
+  vi.spyOn(img, "getBoundingClientRect").mockReturnValue({ left: 0, top: 0, right: 720, bottom: 450, width: 720, height: 450, x: 0, y: 0, toJSON() { } });
+  const folder = { types: ["Files"], files: [new File([], "photos")], items: [{ kind: "file", webkitGetAsEntry: () => ({ isDirectory: true }) }] };
+  dropOn(img.parentElement!, folder, 10, 10);
+  await slot.findByText("Drop files, not folders.");
+  expect(socket.sent.some(m => m.type === "drop-start")).toBe(false);
+  cleanup(); FakeSocket.all = [];
+  const next = panel({ stream: true });
+  await control(next.slot, socket => socket.push({ type: "closed", reason: "Live stream unavailable" }));
+  await next.slot.findByAltText("Browser page");
+  await waitFor(() => expect(next.fetchPage.mock.calls.some(([url]) => url === "/api/v1/plugins/browser/http/viewer-control")).toBe(true));
 });

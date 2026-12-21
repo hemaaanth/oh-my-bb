@@ -24,7 +24,14 @@ export const viewTarget = z.discriminatedUnion("kind", [
   z.object({ kind: z.enum(["page", "relay"]) }).strict(),
   z.object({ kind: z.literal("desktop"), target: browserDesktopTarget }).strict(),
 ]);
+// One stream line is a JSON message from docker/viewer-stream.mjs.
+export const STREAM_LINE_LIMIT = 4 * 1024 * 1024;
 export const browserViewerHostContract = defineRpcContract({
   browserViewTarget: { input: z.object({ threadId: id }).strict(), output: viewTarget },
   browserViewerControl: { input: z.object({ threadId: id, action: viewerAction }).strict(), output: z.object({ ok: z.boolean(), data: z.string().max(8 * 1024 * 1024) }) },
+  browserViewerStream: { input: z.object({ threadId: id, streamId: id }).strict(), output: z.object({ code: z.number().int() }) },
+  browserViewerStreamInput: { input: z.object({ streamId: id, lines: z.array(z.string().max(STREAM_LINE_LIMIT)).min(1).max(64) }).strict(), output: z.object({ ok: z.boolean() }) },
 });
+export const browserViewerSignals = {
+  viewerStream: { payload: z.object({ streamId: id, line: z.string().max(STREAM_LINE_LIMIT) }).strict() },
+};

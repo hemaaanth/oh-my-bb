@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState, type PointerEvent, type WheelEvent } from "react";
+import { useEffect, useRef, useState, type DragEvent, type PointerEvent, type WheelEvent } from "react";
 import { Button } from "./ui/button";
 import type { ViewerAction } from "../src/viewer-contract";
+import type { Drop, DropProgress } from "./browser-stream";
 
-type Frame = {
+export type Frame = {
   data: string; document: string; width: number; height: number; pointerButtons?: boolean;
   current: string; tabs: { id: string; title: string; url: string; }[];
   dialog?: { message: string; type: string; defaultPrompt?: string; };
@@ -101,14 +102,15 @@ export function usePage(token?: string) {
   return { frame, error, flush: () => drain.current(), send: (action: ViewerAction) => send.current(action) };
 }
 
-export function PageSurface({ frame, send, control }: { frame: Frame; send: Send; control: boolean; }) {
-  const keyboard = useRef<HTMLTextAreaElement>(null), prompt = useRef<HTMLInputElement>(null);
+export function PageSurface({ frame, send, control, drop, progress }: { frame: Frame; send: Send; control: boolean; drop?: Drop; progress?: DropProgress; }) {
+  const keyboard = useRef<HTMLTextAreaElement>(null), prompt = useRef<HTMLInputElement>(null), picture = useRef<HTMLImageElement>(null);
+  const [dragging, setDragging] = useState(false), [notice, setNotice] = useState("");
   const touch = useRef<{ y: number; moved: boolean; } | undefined>(undefined);
   const click = useRef<{ button: "left" | "middle" | "right"; time: number; x: number; y: number; count: number; document: string; } | undefined>(undefined);
   const page = { current: frame.current, document: frame.document };
   const text = (text: string) => { if (text && control) send({ type: "text", ...page, text }); };
-  function point(e: PointerEvent<HTMLImageElement> | WheelEvent<HTMLImageElement>) {
-    const rect = e.currentTarget.getBoundingClientRect();
+  function point(e: { clientX: number; clientY: number; }) {
+    const rect = picture.current!.getBoundingClientRect();
     const scale = (value: number, limit: number, size: number) => Math.min(limit - 1, Math.max(0, value * limit / size));
     return { x: scale(e.clientX - rect.left, frame.width, rect.width), y: scale(e.clientY - rect.top, frame.height, rect.height) };
   }
@@ -153,16 +155,34 @@ export function PageSurface({ frame, send, control }: { frame: Frame; send: Send
     send({ ...sample, event: event === "down" ? "down" : "up", button, clickCount: click.current?.count ?? 1 });
     if (event === "cancel") click.current = undefined;
   }
+  const files = (e: DragEvent) => control && !!drop && !progress && e.dataTransfer.types.includes("Files");
+  async function dropFiles(e: DragEvent<HTMLDivElement>) {
+    e.preventDefault(); setDragging(false);
+    if (!files(e)) return;
+    const rect = picture.current!.getBoundingClientRect();
+    if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) return;
+    // Folders arrive as empty files. Refuse them instead of dropping nothing.
+    if ([...e.dataTransfer.items].some(item => item.kind === "file" && item.webkitGetAsEntry?.()?.isDirectory)) return setNotice("Drop files, not folders.");
+    setNotice("");
+    try { await drop!([...e.dataTransfer.files], { ...page, ...point(e) }); }
+    catch (error) { setNotice(error instanceof Error ? error.message : "Drop failed."); }
+  }
   if (frame.dialog) return <div className="m-auto max-w-sm space-y-3 p-5 text-sm">
     <p className="break-words">{frame.dialog.message}</p>
     {frame.dialog.type === "prompt" && <input aria-label="Page prompt" className="w-full rounded-md border border-border bg-transparent p-2" ref={prompt} defaultValue={frame.dialog.defaultPrompt} disabled={!control} />}
     {control && <div className="flex gap-2">{[true, false].map(accept => <Button key={String(accept)} size="sm" variant={accept ? "default" : "ghost"}
       onClick={() => send({ type: "dialog", current: page.current, accept, promptText: prompt.current?.value })}>{accept ? "Accept" : "Dismiss"}</Button>)}</div>}
   </div>;
-  return <div className="relative flex h-full min-h-0 items-center justify-center overflow-hidden bg-muted/30 has-[:focus-visible]:ring-1 has-[:focus-visible]:ring-inset has-[:focus-visible]:ring-ring">
-    <img src={source(frame)} alt="Browser page" draggable={false}
+  return <div className="relative flex h-full min-h-0 items-center justify-center overflow-hidden bg-muted/30 has-[:focus-visible]:ring-1 has-[:focus-visible]:ring-inset has-[:focus-visible]:ring-ring"
+    onDragEnter={e => { if (files(e)) { e.preventDefault(); setDragging(true); setNotice(""); } }}
+    onDragOver={e => { if (files(e)) { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; } }}
+    onDragLeave={e => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragging(false); }}
+    onDrop={dropFiles}>
+    <img ref={picture} src={source(frame)} alt="Browser page" draggable={false}
       className="block max-h-full max-w-full select-none" style={{ touchAction: control ? "none" : "auto", aspectRatio: frame.width + "/" + frame.height, width: "auto", height: "auto" }}
       onPointerDown={e => pointer(e, "down")} onPointerUp={e => pointer(e, "up")} onPointerCancel={e => pointer(e, "cancel")} onPointerMove={e => pointer(e, "move")}
+      // The mousedown default moves focus off the keyboard that pointerdown just focused.
+      onMouseDown={e => { if (control) e.preventDefault(); }}
       onContextMenu={e => { if (control) e.preventDefault(); }} onAuxClick={e => { if (control) e.preventDefault(); }}
       onWheel={e => { if (control) send({ type: "scroll", ...page, ...point(e), deltaY: Math.max(-1000, Math.min(1000, e.deltaY)) }); }} />
     {control && <textarea ref={keyboard} aria-label="Browser keyboard" aria-description="Press Escape to leave the browser page." className="sr-only" autoCapitalize="off" autoCorrect="off" autoComplete="off" spellCheck={false}
@@ -177,5 +197,10 @@ export function PageSurface({ frame, send, control }: { frame: Frame; send: Send
         e.preventDefault();
         send({ type: "key", ...page, key: e.key, modifiers: (["Control", "Shift", "Meta", "Alt"] as const).filter(k => e.getModifierState(k)) });
       }} />}
+    {(dragging || progress || notice) && <div role={notice ? "alert" : "status"} className="pointer-events-none absolute inset-x-0 bottom-3 flex justify-center">
+      <span className="rounded-md bg-background/90 px-3 py-1.5 text-xs text-foreground shadow-sm">
+        {progress ? `Uploading ${progress.total ? Math.floor(progress.done * 100 / progress.total) : 100}%` : dragging ? "Drop files on the page" : notice}
+      </span>
+    </div>}
   </div>;
 }

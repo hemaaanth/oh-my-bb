@@ -19,7 +19,8 @@ export const browserLiveState = z.discriminatedUnion("kind", [
 export type BrowserLiveState = z.infer<typeof browserLiveState>;
 const binding = { expires: z.number(), control: z.boolean() };
 const browserConnection = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("page"), token: z.string(), ...binding }),
+  // stream: this host can send a live screencast over the viewer socket.
+  z.object({ kind: z.literal("page"), token: z.string(), stream: z.boolean().optional(), ...binding }),
   z.object({ kind: z.literal("desktop"), url: z.string(), ...binding }),
   z.object({ kind: z.literal("elsewhere") })
 ]);

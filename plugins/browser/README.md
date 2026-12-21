@@ -69,6 +69,18 @@ and document before forwarding input. The page handles hovering, dragging,
 left, middle and right clicks, modifiers and repeated clicks. It can show
 web dialogs and owned popups. System dialogs and file pickers need a desktop.
 
+A native or sandbox thread page streams over one WebSocket at up to 60 FPS.
+The host sends a screencast sized to the panel. The panel acknowledges each
+frame, and the host skips frames the panel cannot draw yet. Input goes out on
+the same socket, in order, and is never replayed. While in control, drag
+files onto the page. The limit is 16 files of 100 MiB each. Folders are
+refused. Dropped files stay in a private folder until the thread browser
+closes. A paired relay and older hosts poll page screenshots instead.
+Thread windows share one display. Brave launches with
+`--disable-backgrounding-occluded-windows`, so a covered thread window keeps
+drawing. A Brave process that started before this flag stalls when covered;
+close and reopen it once.
+
 Only the current connection can return control. The host must confirm that
 input has stopped before automation resumes. An unconfirmed desktop close
 keeps cleanup ownership for a later retry. Viewer grants expire after at most

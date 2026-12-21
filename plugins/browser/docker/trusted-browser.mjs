@@ -1550,6 +1550,9 @@ function startNativeBrowser(identity, children, placement = "desktop") {
           ...(display ? ["--start-maximized"] : []),
           // Xvnc's GLX clock can report 1 Hz despite a 60 Hz private screen.
           ...(display && identity.thread ? ["--disable-gpu-vsync"] : []),
+          // Thread windows share a display. A covered window must keep drawing
+          // so its live viewer and screenshots stay current.
+          ...(identity.thread ? ["--disable-backgrounding-occluded-windows"] : []),
           "about:blank",
         ];
       // On the private display Brave draws only on X. It keeps the login
@@ -2614,6 +2617,8 @@ function scopedThreadArgs(args) {
   return ["--session", threadPrefix() + createHash("sha256").update(name).digest("hex").slice(0, 8), ...filtered];
 }
 function threadRecordPath(identity) { return join(threadDir(), `${threadOwner()}-${identity.namespace}.json`); }
+// Files dropped through the page viewer. They last as long as the thread browser.
+function threadDropsPath(identity) { return join(threadDir(), `${threadOwner()}-${identity.namespace}.drops`); }
 function readThreadRecord(identity) {
   try { return JSON.parse(readFileSync(threadRecordPath(identity), "utf8")); } catch { return null; }
 }
@@ -2949,6 +2954,7 @@ function closeThreadBrowser(identity, session = null, beforeAction) {
       if (browser && record) threadCdp(identity, browser, "close");
       rmSync(threadRecordPath(identity), {force:true});
       rmSync(join(nativeEventsDirectory(identity),'session.json'),{force:true});
+      rmSync(threadDropsPath(identity),{recursive:true,force:true});
     }
     return 0;
   };
@@ -3033,6 +3039,23 @@ function threadCommand(args) {
   if (op === "close" && existsSync(threadHoldPath())) return 0;
   const identity = plannedIdentity();
   if (op === "discard") rmSync(threadHoldPath(), {force:true});
+  if(op === 'viewer' && args[1] === '--stream') {
+    // One long-lived screencast. It takes the thread lock only to start, so
+    // agent commands keep running while a person watches.
+    if (args.length !== 2) fail('usage: bb-browser thread viewer --stream');
+    const stream=browser=>{
+      if (!browser) fail('Thread page unavailable');
+      const record=withThreadLock(identity,()=>readThreadRecord(identity));
+      if(!record?.browserKey)fail('Thread browser is no longer open');
+      const config={port:browser.port,browserKey:record.browserKey,recordPath:threadRecordPath(identity),holdPath:threadHoldPath(),
+        dialogPath:join(nativeEventsDirectory(identity),'dialog.json'),dropsDir:threadDropsPath(identity)};
+      const result=spawnSync(nodeRuntime(),[fileURLToPath(new URL('./viewer-stream.mjs',import.meta.url)),JSON.stringify(config)],{stdio:'inherit'});
+      return result.status ?? 1;
+    };
+    if(identity.backend === 'native')return withNativeBrowser(identity,false,stream);
+    if(identity.backend === 'existing'){verifyExistingBrowser(identity);return stream({port:identity.port});}
+    fail('This browser backend has no private viewer');
+  }
   if(op === 'viewer') {
     const action=JSON.parse(args.slice(1).join(' ')||'{}');
     const view=browser=>withThreadLock(identity,()=>{
@@ -3802,7 +3825,9 @@ try {
   if (thread && !["profiles", "--version", "--help", "help", "-h", "provision", "render", "egress", "workspace"].includes(args[0]) &&
       (backend === "native" || (!backend && hyprlandSession() && !usesUserspaceTailscale()) ||
         existsSync(join(home, "threads", thread + ".native-profile")))) {
-    withProfileLock(join(threadDir(), thread + ".command.lock"), () => run(args));
+    // A watched stream runs for minutes. It must not block agent commands.
+    if (args[0] === "thread" && args[1] === "viewer" && args[2] === "--stream") run(args);
+    else withProfileLock(join(threadDir(), thread + ".command.lock"), () => run(args));
   } else run(args);
 } catch (error) {
   if (!(error instanceof BrowserError)) throw error;

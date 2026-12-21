@@ -6,6 +6,7 @@ import {
 import type { browserHandoffRpcContract, BrowserConnection, BrowserLiveState } from "../src/browser-handoff-contract";
 import { BROWSER_HANDOFF_RENDERER } from "../src/browser-handoff-renderer";
 import { PageSurface, usePage } from "./browser-page";
+import { useStream } from "./browser-stream";
 import { cardClicks, consumeControl } from "./browser-tab";
 import { Button } from "./ui/button";
 
@@ -49,7 +50,20 @@ function Session({ threadId, view, refresh }: { threadId: string; view: Exclude<
   const [grant, setGrant] = useState<BrowserConnection>(), [error, setError] = useState("");
   const [expanded, setExpanded] = useState(false), [ready, setReady] = useState(false), [returning, setReturning] = useState(false);
   const root = useRef<HTMLDivElement>(null), frame = useRef<HTMLIFrameElement>(null), connection = useRef<string | undefined>(undefined);
-  const page = usePage(grant?.kind === "page" ? grant.token : undefined);
+  // A live stream when the host has one. Polling covers relays and older hosts.
+  const live = useStream(grant?.kind === "page" && grant.stream ? grant.token : undefined);
+  const polled = usePage(grant?.kind === "page" && (!grant.stream || live.failed) ? grant.token : undefined);
+  const streaming = grant?.kind === "page" && grant.stream && !live.failed;
+  const page = streaming ? live : polled;
+  const surface = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const element = surface.current;
+    if (!streaming || !element) return;
+    // Ask for frames at the panel's real pixel size, so text stays sharp.
+    const observer = new ResizeObserver(() => live.resize(element.clientWidth * devicePixelRatio, element.clientHeight * devicePixelRatio));
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [streaming, live.resize]);
   const control = grant && grant.kind !== "elsewhere" && grant.control;
   const connect = useCallback(async (take = false, pageOnly = false, previous?: string) => {
     const id = crypto.randomUUID();
@@ -147,10 +161,11 @@ function Session({ threadId, view, refresh }: { threadId: string; view: Exclude<
   const desktop = grant?.kind === "desktop" ? new URL(grant.url) : null;
   if (desktop) desktop.hash += "&parentOrigin=" + encodeURIComponent(location.origin) + "&panel=1";
   return <div ref={root} className={"flex min-h-0 flex-col bg-background text-foreground " + (expanded ? "fixed inset-0 z-50" : "h-full")}>
-    <div className="relative min-h-0 flex-1 overflow-hidden">
+    <div ref={surface} className="relative min-h-0 flex-1 overflow-hidden">
       {desktop && !problem && <iframe ref={frame} title="Browser session" src={desktop.href} sandbox="allow-scripts allow-same-origin" referrerPolicy="no-referrer"
         tabIndex={ready && control && !returning ? 0 : -1} className="absolute inset-0 h-full w-full border-0" style={{ opacity: ready ? 1 : 0, pointerEvents: ready && control && !returning ? "auto" : "none" }} />}
-      {image && !problem && grant?.kind === "page" && <PageSurface key={image.current + ":" + image.document} frame={image} send={page.send} control={grant.control && !returning} />}
+      {image && !problem && grant?.kind === "page" && <PageSurface key={image.current + ":" + image.document} frame={image} send={page.send} control={grant.control && !returning}
+        drop={streaming ? live.drop : undefined} progress={streaming ? live.progress : undefined} />}
       {(!loaded || problem) && <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 p-4 text-center text-sm text-muted-foreground">
         <span role={problem ? "alert" : "status"}>{problem || (grant?.kind === "elsewhere" ? "Open in another panel." : "Connecting…")}</span>
         {problem && <Button size="sm" variant="outline" onClick={() => connect(!!control, true, grant && grant.kind !== "elsewhere" ? connection.current : undefined)}>Retry</Button>}
