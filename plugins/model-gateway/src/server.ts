@@ -30,6 +30,7 @@ import type {
 } from "./upstreams/credentials.js";
 import { createCodexWebSocketHandlers } from "./upstreams/codex-websocket.js";
 import { createHub, TOKEN_QUERY } from "./hub.js";
+import { CapacityCircuits } from "./capacity.js";
 import { PoolOperations } from "./operations.js";
 import { accountPoolRpcContract, createRpcHandlers } from "./rpc.js";
 import { createInferenceService } from "./inference.js";
@@ -161,6 +162,7 @@ export function createAccountPoolPlugin(
       drainTimeoutMs: options.drainTimeoutMs,
       jevTimeoutMs: options.jevTimeoutMs,
       nativeClaudeCommand: options.nativeClaudeCommand,
+      modelHolds: new CapacityCircuits(db),
       onUpstreamError: (provider, error) =>
         bb.log.warn(
           `Model Gateway ${provider} transport failed: ${transportErrorCode(error)}.`,

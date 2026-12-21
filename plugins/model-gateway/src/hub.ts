@@ -1,6 +1,7 @@
 // Ported from the core Account Pooler (account-pool), MIT, Michael Yong 2026.
 import { promisify } from "node:util";
 import { CapacityCircuits } from "./capacity.js";
+import { Holds } from "./holds.js";
 import { gateResponsesPrelude } from "./responses-prelude.js";
 import { CODEX_MODELS, COMPATIBLE_KEY_MODELS, gatewayModelDetails } from "./model-catalog.js";
 import { zstdDecompress } from "node:zlib";
@@ -30,12 +31,19 @@ import {
 } from "./upstreams/codex-adapter.js";
 import type { ProviderAdapter } from "./upstreams/provider-adapter.js";
 import type { ImportedProviderAccount } from "./upstreams/provider-adapter.js";
+import { CREDIT_BENCH_MS, createKeyAdapter } from "./upstreams/apikey-adapter.js";
 import {
-  CREDIT_BENCH_MS,
-  createKeyAdapter,
-  isCreditExhausted,
-  isPlanModelMissing,
-} from "./upstreams/apikey-adapter.js";
+  FAILURE_TABLE,
+  bodyNeeded,
+  buildFailure,
+  classifyResponse,
+  fallbackCause,
+  isHtmlErrorPage,
+  peekBody,
+  type FailureClass,
+  type FailureHold,
+  type FailureSummary,
+} from "./failure-table.js";
 import { TransientOAuthRefreshError } from "./upstreams/provider-adapter.js";
 import type {
   ImportedClaudeCredentials,
@@ -136,7 +144,6 @@ const HOLD_WAKE_PAD_MS = 10;
 const TRANSIENT_RETRY_DELAY_MS = 250;
 const MAX_TRANSIENT_RETRY_DELAY_MS = 1_000;
 const HTML_ERROR_HOLD_MS = 60_000;
-const HTML_ERROR_PAGE = /^\s*(?:<!doctype\s+html\b|<html\b)/iu;
 const MAX_REFRESH_BACKOFF_MS = 60_000;
 const MAX_REFRESH_BACKOFFS = 1_024;
 const MAX_FAILURE_DETAIL_BYTES = 1_024;
@@ -420,6 +427,8 @@ interface HubOptions {
   onDropped: (threadId: string, dropped: string[], upstream: UpstreamKind) => void;
   jevTimeoutMs: number;
   nativeClaudeCommand?: string;
+  /** Saved provider+model capacity holds. */
+  modelHolds: CapacityCircuits;
 }
 
 interface SelectedAccount {
@@ -460,13 +469,6 @@ type SecretFlight =
   | { kind: "refresh"; use: SecretUse; result: Promise<AccountSecret> }
   | { kind: "rejection-check"; result: Promise<void> };
 
-interface FailureSummary {
-  status: number;
-  message: string;
-  headers: Record<string, string>;
-  cause?: FallbackCause;
-}
-
 class UpstreamConnectionError extends Error {}
 
 /** What one thread-free subscription call came to (inference.ts maps it). */
@@ -492,7 +494,7 @@ export interface BackgroundReadiness {
 export class AccountPoolHub {
   private accepting = false;
   private stopped = new AbortController();
-  private readonly capacity = new CapacityCircuits();
+  private readonly holds: Holds;
   private readonly inFlightByAccount = new Map<string, number>();
   private readonly activeControllers = new Set<AbortController>();
   private readonly refreshes = new Map<string, SecretFlight>();
@@ -507,6 +509,7 @@ export class AccountPoolHub {
   private readonly droppedNoted = new Set<string>();
 
   constructor(private readonly options: HubOptions) {
+    this.holds = new Holds(options.routes, options.quotas, options.modelHolds);
   }
 
   async start(signal: AbortSignal): Promise<void> {
@@ -520,12 +523,11 @@ export class AccountPoolHub {
     // Recover HTML pages persisted as terminal auth errors by older versions.
     for (const account of await this.options.accounts.list()) {
       const quota = this.options.quotas.get(account.id);
-      if (quota.error !== null && HTML_ERROR_PAGE.test(quota.error)) {
-        this.options.quotas.put({
-          ...quota,
-          error: null,
-          heldUntil: Math.max(quota.heldUntil ?? 0, this.options.now() + HTML_ERROR_HOLD_MS),
-        });
+      if (quota.error !== null && isHtmlErrorPage(quota.error)) {
+        this.holds.holdAccount(
+          { ...quota, error: null },
+          Math.max(this.holds.account(quota), this.options.now() + HTML_ERROR_HOLD_MS),
+        );
       }
     }
     this.accepting = true;
@@ -625,7 +627,7 @@ export class AccountPoolHub {
       const parsed = adapter.parseRequest(body, request.headers);
       let failure: FailureSummary | null = null;
       for (const entry of entries) {
-        const accounts = entry.filter((account) => (this.options.routes.holdUntil(account.id) ?? 0) <= now);
+        const accounts = entry.filter((account) => this.holds.operator(account.id) <= now);
         if (accounts.length === 0) continue;
         const result = await this.forwardEntry(
           request,
@@ -694,25 +696,16 @@ export class AccountPoolHub {
    * `until`. Null clears it, and also the hub's own hold (rate limit, key credit).
    */
   hold(accountId: string, until: number | null): void {
-    this.options.routes.setHold(accountId, until);
-    if (until !== null) return;
-    const quota = this.options.quotas.get(accountId);
-    if (quota.heldUntil !== null)
-      this.options.quotas.put({ ...quota, heldUntil: null });
+    this.holds.holdOperator(accountId, until);
   }
 
   /** Accounts held now: the later of the test-hook hold and the hub's own hold. */
-  async holds(): Promise<Array<{ account: Account; until: number }>> {
-    const now = this.options.now();
-    const hooks = new Map(
-      this.options.routes.holds().map((hold) => [hold.accountId, hold.until]),
-    );
-    return (await this.options.accounts.list()).flatMap((account) => {
-      const until = Math.max(
-        hooks.get(account.id) ?? 0,
-        this.options.quotas.get(account.id).heldUntil ?? 0,
-      );
-      return until > now ? [{ account, until }] : [];
+  async heldAccounts(): Promise<Array<{ account: Account; until: number }>> {
+    const accounts = await this.options.accounts.list();
+    const held = this.holds.accountHolds(accounts.map((account) => account.id), this.options.now());
+    return accounts.flatMap((account) => {
+      const until = held.get(account.id);
+      return until === undefined ? [] : [{ account, until }];
     });
   }
 
@@ -941,8 +934,7 @@ export class AccountPoolHub {
         if (quota.error !== null) continue;
         const useOverage = this.useOverage(account);
         const until = Math.max(
-          this.options.routes.holdUntil(account.id) ?? 0,
-          quota.heldUntil ?? 0,
+          this.holds.either(account.id, quota),
           isSharedQuotaExhausted(quota, threshold, now, useOverage) ||
             isQuotaExhausted(quota, family, threshold, now, useOverage)
             ? (exhaustedUntil(quota, family, threshold, now)?.resetAt ?? Infinity)
@@ -1117,7 +1109,7 @@ export class AccountPoolHub {
       enabledAccountCount: accounts.filter((account) => account.enabled).length,
       inFlight: this.inFlightCount(),
       accepting: this.accepting,
-      capacityCooldowns: this.capacity.status(),
+      capacityCooldowns: this.holds.models.status(),
       hosts: await this.options.hubTokens.list(),
       accounts: accounts.map((account) => {
         const quota = this.options.quotas.get(account.id);
@@ -1237,13 +1229,11 @@ export class AccountPoolHub {
         if (!account.enabled) return false;
         const quota = this.options.quotas.get(account.id);
         if (quota.error !== null) return false;
-        const hold = this.options.routes.holdUntil(account.id);
         return (
-          (hold !== null && hold > now) ||
-          (quota.heldUntil !== null && quota.heldUntil > now) ||
+          this.holds.either(account.id, quota) > now ||
           isSharedQuotaExhausted(quota, settings.switchThreshold, now) ||
           isQuotaExhausted(quota, entryFamily, settings.switchThreshold, now) ||
-          (this.capacity.get(this.capacityProvider(account), modelFor(account))?.retryAt ?? 0) > now
+          this.holds.model(this.capacityProvider(account), modelFor(account)) > now
         );
       });
       if (!hasWaitingAccount) return;
@@ -1283,10 +1273,7 @@ export class AccountPoolHub {
           const candidate: ChainCandidate = {
             kind,
             replay: replayIdentity(first),
-            accounts: accounts.filter((account) => {
-              const held = this.options.routes.holdUntil(account.id);
-              return held === null || held <= now;
-            }),
+            accounts: accounts.filter((account) => this.holds.operator(account.id) <= now),
             client,
             upstream,
             model: modelFor(first),
@@ -1524,10 +1511,9 @@ export class AccountPoolHub {
     const now = this.options.now();
     const candidates = ladder.filter((model) =>
       entries.flat().some((account) => {
-        const held = this.options.routes.holdUntil(account.id);
         const quota = this.options.quotas.get(account.id);
         return (
-          (held === null || held <= now) &&
+          this.holds.operator(account.id) <= now &&
           quota.error === null &&
           !isQuotaExhausted(quota, modelFamily(model), settings.switchThreshold, now)
         );
@@ -1602,7 +1588,6 @@ export class AccountPoolHub {
     const now = this.options.now();
     let earliest: number | null = null;
     for (const account of accounts) {
-      const hold = this.options.routes.holdUntil(account.id);
       const quota = rejected.has(account.id)
         ? (rejected.get(account.id) ?? null)
         : (exhaustedUntil(
@@ -1612,10 +1597,10 @@ export class AccountPoolHub {
             now,
           )?.resetAt ?? null);
       const until = Math.max(
-        hold !== null && hold > now ? hold : 0,
+        this.holds.operator(account.id),
         quota ?? 0,
-        quotaHolds ? (this.options.quotas.get(account.id).heldUntil ?? 0) : 0,
-        modelFor ? (this.capacity.get(this.capacityProvider(account), modelFor(account))?.retryAt ?? 0) : 0,
+        quotaHolds ? this.holds.account(this.options.quotas.get(account.id)) : 0,
+        modelFor ? this.holds.model(this.capacityProvider(account), modelFor(account)) : 0,
       );
       if (until <= now) return null;
       earliest = Math.min(earliest ?? until, until);
@@ -1653,12 +1638,12 @@ export class AccountPoolHub {
     const family = modelFamily(candidate.model);
     const first = candidate.accounts[0];
     const provider = first === undefined ? candidate.kind : this.capacityProvider(first);
-    const blocked = background ? undefined : this.capacity.get(provider, candidate.model);
-    if (blocked && blocked.retryAt > this.options.now()) {
+    const modelHeldUntil = background ? 0 : this.holds.model(provider, candidate.model);
+    if (modelHeldUntil > this.options.now()) {
       const message = `${candidate.model} is at capacity; retry after cooldown.`;
       return { kind: "failed", failure: {
         status: 503, message,
-        headers: { "retry-after": String(Math.ceil((blocked.retryAt - this.options.now()) / 1000)) },
+        headers: { "retry-after": String(Math.ceil((modelHeldUntil - this.options.now()) / 1000)) },
         cause: first === undefined ? undefined : fallbackCause(first, "availability", 503, message, this.options.now()),
       } };
     }
@@ -1686,7 +1671,7 @@ export class AccountPoolHub {
           candidate.allowOverage === true,
         );
         if (selected === null) break;
-        const heldMs = (selected.quota.heldUntil ?? 0) - this.options.now();
+        const heldMs = this.holds.account(selected.quota) - this.options.now();
         if (heldMs > 0) {
           if (heldMs > maxInlineHoldMs || waited.has(selected.account.id)) {
             const message =
@@ -1733,18 +1718,7 @@ export class AccountPoolHub {
         } catch (error) {
           signal.throwIfAborted();
           if (error instanceof TransientOAuthRefreshError) {
-            failure = {
-              status: 503,
-              message: error.message,
-              headers: {},
-              cause: fallbackCause(
-                selected.account,
-                "availability",
-                503,
-                error.message,
-                this.options.now(),
-              ),
-            };
+            failure = this.entryFailure("refresh", selected.account, adapter, candidate.model, error.message);
           } else {
             this.markError(selected.account.id, errorMessage(error));
           }
@@ -1792,38 +1766,15 @@ export class AccountPoolHub {
           } catch (error) {
             signal.throwIfAborted();
             if (!(error instanceof UpstreamConnectionError) && !(error instanceof NativeClaudeError)) throw error;
-            if (error instanceof NativeClaudeError) {
-              failure = {
-                status: 503,
-                message: error.message,
-                headers: {},
-                cause: fallbackCause(selected.account, "transport", 503, error.message, this.options.now()),
-              };
-              break;
-            }
-            if (
-              (adapter.provider === "claude" || adapter.provider === "codex") &&
-              selected.account.kind === "oauth" &&
-              !transientRetried
-            ) {
+            const failureClass: FailureClass = error instanceof NativeClaudeError
+              ? "native"
+              : selected.account.kind === "oauth" ? "connection" : "unreachable";
+            if (FAILURE_TABLE[failureClass].retry === "once" && !transientRetried) {
               transientRetried = true;
               await waitForDelay(TRANSIENT_RETRY_DELAY_MS, signal);
               continue;
             }
-            const message =
-              "Model Gateway could not reach " + adapter.upstreamName + ".";
-            failure = {
-              status: 502,
-              message,
-              headers: {},
-              cause: fallbackCause(
-                selected.account,
-                "transport",
-                502,
-                message,
-                this.options.now(),
-              ),
-            };
+            failure = this.entryFailure(failureClass, selected.account, adapter, candidate.model, error.message);
             break;
           }
           if (request.signal.aborted) {
@@ -1839,218 +1790,72 @@ export class AccountPoolHub {
             this.options.now(),
           );
           this.options.quotas.put(observed);
-          // A key out of credit sits out for a while; the chain moves on.
-          if (
-            selected.account.kind === "api-key" &&
-            !response.ok &&
-            (await isCreditExhausted(response))
-          ) {
-            const until = this.options.now() + CREDIT_BENCH_MS;
-            this.options.quotas.put({ ...observed, heldUntil: until });
-            rejected.set(selected.account.id, until);
-            if (supportsOpenAiCredits(selected.account)) {
-              void this.refreshOpenAiCredits(selected.account).catch(() => undefined);
-            }
-            failure = {
-              status: 429,
-              message:
-                (await this.discardUpstream(upstream, true)) ||
-                `${selected.account.label} is out of credit.`,
-              headers: { "retry-after": String(CREDIT_BENCH_MS / 1_000) },
-            };
-            break;
-          }
-          if (response.status === 429) {
-            const exhausted = responseExhaustion(
-              adapter,
-              response.status,
-              response.headers,
-              family,
-              { accountId: selected.account.id, ...EMPTY_QUOTA },
-              this.options.now(),
-            );
-            if (exhausted !== null) {
-              rejected.set(selected.account.id, exhausted.resetAt);
-              await this.discardUpstream(upstream, false);
-              failure = {
-                status: 429,
-                message: `${selected.account.label} is out of quota.`,
-                headers:
-                  exhausted.resetAt === null
-                    ? {}
-                    : {
-                        "retry-after": String(
-                          Math.max(
-                            0,
-                            Math.ceil(
-                              (exhausted.resetAt - this.options.now()) / 1_000,
-                            ),
-                          ),
-                        ),
-                      },
-                cause: fallbackCause(
-                  selected.account,
-                  "rate-limit",
-                  429,
-                  `${selected.account.label} is out of quota.`,
-                  this.options.now(),
-                ),
-              };
-              break;
-            }
-            const waitMs = retryAfterMilliseconds(
-              response.headers.get("retry-after"),
-              this.options.now(),
-            );
-            this.options.quotas.put({
-              ...observed,
-              heldUntil: this.options.now() + waitMs,
-            });
-            if (!paced && waitMs <= maxInlineHoldMs) {
-              paced = true;
-              await this.discardUpstream(upstream, false);
-              await waitForDelay(waitMs, signal);
-              continue;
-            }
-            // A pinned account gets one short pacing retry before chain failover.
-            const message = await this.discardUpstream(upstream, true);
-            failure = {
-              status: 429,
-              message,
-              headers: { "retry-after": String(Math.ceil(waitMs / 1_000)) },
-              cause: fallbackCause(
-                selected.account,
-                "rate-limit",
-                429,
-                message || `${selected.account.label} is rate limited.`,
-                this.options.now(),
-              ),
-            };
-            if (selected.keepAffinity) return { kind: "failed", failure };
-            break;
-          }
-          if (
-            response.status === 401 ||
-            response.status === 403 ||
-            (response.status === 404 && selected.account.kind === "api-key") ||
-            response.status === 408 ||
-            response.status === 500 ||
-            response.status === 502 ||
-            response.status === 503 ||
-            response.status === 504 ||
-            response.status === 529
-          ) {
+          const failureClass = response.ok ? null : classifyResponse({
+            status: response.status,
+            headers: response.headers,
+            body: bodyNeeded(response.status, selected.account.kind, adapter.provider)
+              ? await peekBody(response)
+              : "",
+            accountKind: selected.account.kind,
+            provider: adapter.provider,
+            quotaRejected: response.status === 429 && adapter.isQuotaRejection(response.headers),
+          });
+          if (failureClass !== null) {
+            const row = FAILURE_TABLE[failureClass];
+            const now = this.options.now();
             const retryAfter = response.headers.get("retry-after");
-            const detail = await this.discardUpstream(upstream, true);
+            const detail = await this.discardUpstream(upstream, row.readDetail);
             signal.throwIfAborted();
-            // Edge HTML is an availability failure, not proof of invalid credentials.
-            if (
-              (response.status === 401 || response.status === 403) &&
-              (response.headers.get("content-type")?.toLowerCase().includes("text/html") ||
-                HTML_ERROR_PAGE.test(detail))
-            ) {
-              const waitMs = Math.max(HTML_ERROR_HOLD_MS, retryAfter === null ? 0 : retryAfterMilliseconds(retryAfter, this.options.now()));
-              const message = `${adapter.upstreamName} returned an HTML HTTP ${response.status} error page; retry after the temporary hold.`;
-              this.options.quotas.put({ ...observed, heldUntil: this.options.now() + waitMs });
-              failure = {
-                status: 503,
-                message,
-                headers: { "retry-after": String(Math.ceil(waitMs / 1_000)) },
-                cause: fallbackCause(selected.account, "availability", response.status, message, this.options.now()),
-              };
-              break;
-            }
-            const message =
-              detail ||
-              adapter.upstreamName +
-                " returned HTTP " +
-                response.status +
-                ".";
-            if (
-              (adapter.provider === "claude" || adapter.provider === "codex") &&
-              selected.account.kind === "oauth" &&
-              !transientRetried &&
-              [408, 500, 502, 503, 504, 529].includes(response.status)
-            ) {
-              transientRetried = true;
-              const delay = Math.min(
-                retryAfter === null
-                  ? TRANSIENT_RETRY_DELAY_MS
-                  : retryAfterMilliseconds(retryAfter, this.options.now()),
-                MAX_TRANSIENT_RETRY_DELAY_MS,
-              );
-              await waitForDelay(delay, signal);
+            const until = this.holdAccount(row.hold, selected.account, adapter, observed, response, family, now);
+            if (row.rejects) rejected.set(selected.account.id, until);
+            if (row.retry === "pace" && !paced && until !== null && until - now <= maxInlineHoldMs) {
+              paced = true;
+              await waitForDelay(until - now, signal);
               continue;
             }
-            failure = {
-              status: response.status,
-              message,
-              headers: retryAfter === null ? {} : { "retry-after": retryAfter },
-              cause: fallbackCause(
-                selected.account,
-                response.status === 401 || response.status === 403
-                  ? "authentication"
-                  : "availability",
-                response.status,
-                message,
-                this.options.now(),
-              ),
-            };
-            if (
-              response.status === 401 &&
-              secret.kind === "oauth" &&
-              !authRetried
-            ) {
+            if (row.retry === "once" && !transientRetried) {
+              transientRetried = true;
+              await waitForDelay(Math.min(
+                retryAfter === null ? TRANSIENT_RETRY_DELAY_MS : retryAfterMilliseconds(retryAfter, now),
+                MAX_TRANSIENT_RETRY_DELAY_MS,
+              ), signal);
+              continue;
+            }
+            const built = buildFailure(failureClass, {
+              account: selected.account,
+              upstreamName: adapter.upstreamName,
+              model: candidate.model,
+              upstreamStatus: response.status,
+              detail,
+              until,
+              retryAfter,
+              now,
+            });
+            // A plan without the model keeps an earlier account's real failure.
+            failure = failureClass === "plan-model" ? (failure ?? built) : built;
+            if (row.retry === "refresh" && !authRetried && secret.kind === "oauth") {
               authRetried = true;
               try {
                 secret = await abortable(
-                  this.freshSecret(selected.account, adapter, {
-                    kind: "rejected",
-                    accessToken: secret.accessToken,
-                  }),
+                  this.freshSecret(selected.account, adapter, { kind: "rejected", accessToken: secret.accessToken }),
                   signal,
                 );
+                continue;
               } catch (error) {
                 signal.throwIfAborted();
                 if (error instanceof TransientOAuthRefreshError) {
-                  failure = {
-                    status: 503,
-                    message: error.message,
-                    headers: {},
-                  };
+                  failure = this.entryFailure("refresh", selected.account, adapter, candidate.model, error.message);
                 } else {
-                  await this.markAuthError(
-                    selected.account,
-                    secret,
-                    errorMessage(error),
-                    signal,
-                  );
+                  await this.markAuthError(selected.account, secret, errorMessage(error), signal);
                 }
                 break;
               }
-              continue;
             }
-            if (response.status === 401 || response.status === 403) {
-              await this.markAuthError(
-                selected.account,
-                secret,
-                failure.message,
-                signal,
-              );
+            if (row.marksAuth) await this.markAuthError(selected.account, secret, failure.message, signal);
+            if (failureClass === "credit" && supportsOpenAiCredits(selected.account)) {
+              void this.refreshOpenAiCredits(selected.account).catch(() => undefined);
             }
-            break;
-          }
-          // A ChatGPT plan without this model: try the next account, and keep an
-          // earlier account's real failure, which the harness can retry.
-          // shortcut: re-probes the account on every request; remember per account+model if that shows up in traffic.
-          if (adapter.provider === "codex" && (await isPlanModelMissing(response))) {
-            const message = await this.discardUpstream(upstream, true);
-            failure ??= {
-              status: 400,
-              message,
-              headers: {},
-              cause: fallbackCause(selected.account, "availability", 400, message, this.options.now()),
-            };
+            if (row.endsEntry === "pinned" && selected.keepAffinity) return { kind: "failed", failure };
             break;
           }
           // Inspect Responses before translation or accepting affinity, and only before output.
@@ -2067,22 +1872,16 @@ export class AccountPoolHub {
               upstream.controller.abort();
               upstream.release();
               signal.throwIfAborted();
-              const circuit = prelude.kind === "capacity" && candidate.model !== null
-                ? this.capacity.fail(provider, candidate.model, this.options.now()) : null;
-              const message = prelude.kind === "capacity"
-                ? `${candidate.model ?? "Selected model"} is at capacity.`
-                : "Upstream Responses stream stalled or disconnected before output.";
-              failure = {
-                status: 503, message,
-                headers: circuit ? { "retry-after": String(Math.ceil((circuit.retryAt - this.options.now()) / 1000)) } : {},
-                cause: fallbackCause(selected.account, "availability", 503, message, this.options.now()),
-              };
+              const preludeClass: FailureClass = prelude.kind === "capacity" ? "capacity" : "stall";
               // Capacity affects every account of this provider+model, not its quota.
-              if (circuit) return { kind: "failed", failure };
+              const circuit = preludeClass === "capacity" && candidate.model !== null
+                ? this.holds.models.fail(provider, candidate.model, this.options.now()) : null;
+              failure = this.entryFailure(preludeClass, selected.account, adapter, candidate.model, "", circuit?.retryAt ?? null);
+              if (FAILURE_TABLE[preludeClass].endsEntry === "always") return { kind: "failed", failure };
               break;
             }
             upstream.response = prelude.response;
-            if (prelude.success) this.capacity.clear(provider, candidate.model);
+            if (prelude.success) this.holds.models.clear(provider, candidate.model);
           }
           if (response.ok) selected.accept();
           if (nativeNames !== null) upstream.response = remapNativeResponse(upstream.response, nativeNames);
@@ -2100,6 +1899,61 @@ export class AccountPoolHub {
       signal.throwIfAborted();
       return { kind: "failed", failure };
     }
+  }
+
+  /** Writes the row's hold on the account and returns when it ends. Null means no hold. */
+  private holdAccount(
+    hold: FailureHold,
+    account: Account,
+    adapter: ProviderAdapter,
+    observed: AccountQuota,
+    response: Response,
+    family: ModelFamily,
+    now: number,
+  ): number | null {
+    const retryAfter = response.headers.get("retry-after");
+    let until: number;
+    switch (hold) {
+      case null:
+        return null;
+      case "quota-reset":
+        // The observed quota headers already hold the account until the reset.
+        return responseExhaustion(
+          adapter, response.status, response.headers, family, { accountId: account.id, ...EMPTY_QUOTA }, now,
+        )?.resetAt ?? null;
+      case "credit-bench":
+        until = now + CREDIT_BENCH_MS;
+        break;
+      case "retry-after":
+        until = now + retryAfterMilliseconds(retryAfter, now);
+        break;
+      case "edge-page":
+        until = now + Math.max(HTML_ERROR_HOLD_MS, retryAfter === null ? 0 : retryAfterMilliseconds(retryAfter, now));
+        break;
+    }
+    this.holds.holdAccount(observed, until);
+    return until;
+  }
+
+  /** A failure with no upstream HTTP response behind it. */
+  private entryFailure(
+    failureClass: FailureClass,
+    account: Account,
+    adapter: ProviderAdapter,
+    model: string | null,
+    detail = "",
+    until: number | null = null,
+  ): FailureSummary {
+    return buildFailure(failureClass, {
+      account,
+      upstreamName: adapter.upstreamName,
+      model,
+      upstreamStatus: null,
+      detail,
+      until,
+      retryAfter: null,
+      now: this.options.now(),
+    });
   }
 
   private async discardUpstream(
@@ -2233,7 +2087,7 @@ export class AccountPoolHub {
         candidateIds.has(account.id) && !attempted.has(account.id),
     );
     const candidates = unattempted.filter(
-      ({ quota }) => quota.heldUntil === null || quota.heldUntil <= now,
+      ({ quota }) => this.holds.account(quota) <= now,
     );
     let binding =
       affinityKey === null ? undefined : this.affinityBindings.get(affinityKey);
@@ -2733,6 +2587,7 @@ export function createHub(options: {
   onDropped?: (threadId: string, dropped: string[], upstream: UpstreamKind) => void;
   jevTimeoutMs?: number;
   nativeClaudeCommand?: string;
+  modelHolds?: CapacityCircuits;
 }): AccountPoolHub {
   const adapters: ReadonlyMap<PoolProvider, ProviderAdapter> = new Map([
     [
@@ -2778,6 +2633,7 @@ export function createHub(options: {
     onDropped: options.onDropped ?? (() => {}),
     jevTimeoutMs: options.jevTimeoutMs ?? JEV_TIMEOUT_MS,
     nativeClaudeCommand: options.nativeClaudeCommand,
+    modelHolds: options.modelHolds ?? new CapacityCircuits(),
   });
 }
 
@@ -2848,23 +2704,6 @@ function readBearer(value: string | null): string | null {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
-}
-
-function fallbackCause(
-  account: Account,
-  category: FallbackCause["category"],
-  status: number,
-  message: string,
-  at: number,
-): FallbackCause {
-  return {
-    upstreamId: account.id,
-    upstreamLabel: account.label,
-    category,
-    status,
-    message,
-    at,
-  };
 }
 
 function waitForDelay(

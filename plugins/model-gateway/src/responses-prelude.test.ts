@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { gateResponsesPrelude, MAX_PRELUDE_BYTES, PRELUDE_TIMEOUT_MS } from "./responses-prelude.js";
+import Database from "better-sqlite3";
 import { CapacityCircuits } from "./capacity.js";
+import { QUOTA_MIGRATIONS } from "./upstreams/store.js";
 
 const encoder = new TextEncoder();
 const frame = (event: object) => `data: ${JSON.stringify(event)}\n\n`;
@@ -114,5 +116,22 @@ describe("capacity circuits", () => {
     expect(circuits.get("other", "gpt-6-sol")).toBeUndefined();
     circuits.clear("chatgpt", "gpt-6-sol");
     expect(circuits.fail("chatgpt", "gpt-6-sol", now).failures).toBe(1);
+  });
+});
+
+describe("saved model holds", () => {
+  it("survive a reload, clear for good, and drop day-old rows", () => {
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    const db = new Database(":memory:");
+    for (const migration of QUOTA_MIGRATIONS) db.exec(migration);
+    const first = new CapacityCircuits(db, 0);
+    first.fail("chatgpt", "gpt-6-sol", 1000);
+    first.fail("chatgpt", "gpt-6-sol", 2000);
+    first.fail("claude", "opus", 1000);
+    const reloaded = new CapacityCircuits(db, 3000);
+    expect(reloaded.get("chatgpt", "gpt-6-sol")).toEqual({ provider: "chatgpt", model: "gpt-6-sol", failures: 2, retryAt: 62_000 });
+    reloaded.clear("claude", "opus");
+    expect(new CapacityCircuits(db, 3000).get("claude", "opus")).toBeUndefined();
+    expect(new CapacityCircuits(db, 62_000 + 86_400_001).status()).toEqual([]);
   });
 });

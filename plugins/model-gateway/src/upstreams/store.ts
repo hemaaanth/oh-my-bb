@@ -1060,4 +1060,11 @@ export const QUOTA_MIGRATIONS = [
   `CREATE TABLE api_credit_snapshot (account_id TEXT PRIMARY KEY, snapshot TEXT NOT NULL)`,
   `ALTER TABLE account_quota ADD COLUMN overage_credits_json TEXT NOT NULL DEFAULT 'null'`,
   `ALTER TABLE thread_route ADD COLUMN chain_entry TEXT`,
+  `CREATE TABLE model_hold (
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    failures INTEGER NOT NULL,
+    retry_at INTEGER NOT NULL,
+    PRIMARY KEY (provider, model)
+  )`,
 ];

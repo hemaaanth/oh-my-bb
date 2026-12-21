@@ -562,7 +562,7 @@ export class PoolOperations {
 
   /** Accounts the router skips until a time: test-hook holds, rate limits, key credit. */
   holds(): Promise<Array<{ account: Account; until: number }>> {
-    return this.hub.holds();
+    return this.hub.heldAccounts();
   }
 
   async setBypass(

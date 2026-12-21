@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Decide every upstream failure from one failure table (`src/failure-table.ts`). Each row sets the status, the account or model hold, whether the next account or chain entry is tried, and the message. Subscription, API-key and compatible-key upstreams now classify credit, quota, rate-limit, edge-page, auth, capacity and transport failures the same way.
+
+- Keep every Gateway hold in one place (`src/holds.ts`): the operator hold, the account hold (credit bench, retry-after, edge page) and the model capacity hold. Model capacity holds are now saved in a `model_hold` table, so a plugin reload no longer forgets a model that is at capacity. When every account is held, the Gateway still answers 429 with `retry-after`, so BB provider retry waits for the reset instead of spending its retries.
+
+- Stop failing long native Claude Code history replays with "output exceeded the transport limit". Verbose output grows with the number of replayed frames, so the Gateway now caps only one unterminated stdout line (8 MB) instead of the total output.
+
 - Collapsed usage panels show a small colored bar beside the peak percentage and hide the plan name until opened. Usage bars are green under 60% used, yellow under 90%, and red from 90%.
 
 - Show Antigravity five-hour windows when agy reports them, as `Gemini 5h` and `Gemini 7d` rows.
