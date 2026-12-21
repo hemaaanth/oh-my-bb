@@ -671,7 +671,7 @@ export function createRpcHandlers(
               },
       };
     },
-    "thread.chain.set": ({
+    "thread.chain.set": async ({
       threadId,
       harness,
       entries,
@@ -679,6 +679,10 @@ export function createRpcHandlers(
       threadId: string;
       harness: Harness;
       entries: string[] | null;
-    }) => setThreadChain(config, threadId, entries === null ? null : { harness, entries }),
+    }) => {
+      const updated = await setThreadChain(config, threadId, entries === null ? null : { harness, entries });
+      operations.unstickThread(threadId);
+      return updated;
+    },
   };
 }

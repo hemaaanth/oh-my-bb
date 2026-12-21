@@ -1976,7 +1976,7 @@ export function ModelGatewaySettings() {
                     >
                       <SelectValue placeholder="Upstream kind or key" />
                     </SelectTrigger>
-                    <SelectContent>
+                    <SelectContent className="z-[70]">
                       {modelMapKeys.map((key) => (
                         <SelectItem key={key} value={key}>
                           {key}
@@ -2064,7 +2064,7 @@ export function ModelGatewaySettings() {
                         }
                       />
                     </SelectTrigger>
-                    <SelectContent>
+                    <SelectContent className="z-[70]">
                       {config.auto.key && !jevKeys.some((account) => account.label === config.auto.key) ? (
                         <SelectItem value={config.auto.key} disabled>{keyDisplayName(config.auto.key)} (unavailable)</SelectItem>
                       ) : null}
@@ -2316,7 +2316,7 @@ export function ModelGatewaySettings() {
                       >
                         <SelectValue placeholder="Add upstream…" />
                       </SelectTrigger>
-                      <SelectContent>
+                      <SelectContent className="z-[70]">
                         {addable.map((candidate) => (
                           <SelectItem
                             key={candidate.entry}
@@ -2581,7 +2581,7 @@ export function ModelGatewaySettings() {
                 <SelectTrigger aria-label="Key kind">
                   <SelectValue />
                 </SelectTrigger>
-                <SelectContent>
+                <SelectContent className="z-[70]">
                   {KEY_KINDS.map((option) => (
                     <SelectItem key={option.kind} value={option.kind}>
                       {option.title}
@@ -3468,7 +3468,7 @@ export function ThreadChainHeaderAction() {
           ref={popoverRef}
           role="dialog"
           aria-label="Thread fallback order"
-          style={anchor === null ? undefined : { position: "fixed", bottom: anchor.bottom, right: anchor.right, zIndex: 60 }}
+          style={anchor === null ? undefined : { position: "fixed", bottom: anchor.bottom, right: anchor.right, zIndex: 40 }}
           className="w-[290px] max-w-[calc(100vw-2rem)] overflow-hidden rounded-lg border border-border bg-popover text-popover-foreground shadow-lg"
         >
           <div className="flex items-center justify-between border-b border-border/70 px-2.5 py-1.5">
@@ -3531,7 +3531,7 @@ export function ThreadChainHeaderAction() {
                 >
                   <SelectValue placeholder="+ Add fallback…" />
                 </SelectTrigger>
-                <SelectContent>
+                <SelectContent className="z-[70]">
                   {available.map((option) => (
                     <SelectItem key={option.entry} value={option.entry} className="text-xs">
                       <span className="inline-flex items-center gap-1.5">

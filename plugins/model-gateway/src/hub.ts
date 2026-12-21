@@ -731,6 +731,14 @@ export class AccountPoolHub {
     return (await this.recentRoutes(harness)).filter(({ entryIndex }) => entryIndex > 0);
   }
 
+  /** Clears sticky fallback pinning on one thread so an updated thread chain takes effect on the next user turn. */
+  unstickThread(threadId: string): void {
+    const route = this.options.routes.get(threadId);
+    if (route !== null && route.stickyUntil !== null) {
+      this.options.routes.put({ ...route, stickyUntil: null });
+    }
+  }
+
   /** True when a recently routed thread of this harness is bound past chain entry 0. */
   async onFallback(harness: Harness): Promise<boolean> {
     return (await this.fallbacks(harness)).length > 0;

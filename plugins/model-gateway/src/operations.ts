@@ -421,6 +421,10 @@ export class PoolOperations {
     this.onAccountsChanged();
   }
 
+  unstickThread(threadId: string): void {
+    this.hub.unstickThread(threadId);
+  }
+
   async refreshUsage(id: string): Promise<AccountSummary | null> {
     if ((await this.accounts.get(id)) === null) return null;
     await this.hub.refreshUsage(id, true);
