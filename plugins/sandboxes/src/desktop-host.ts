@@ -1,7 +1,7 @@
-import {spawn,type ChildProcess} from 'node:child_process';
+import {execFile,spawn,type ChildProcess} from 'node:child_process';
 import {randomBytes,timingSafeEqual} from 'node:crypto';
 import {constants} from 'node:fs';
-import {access,readdir,readFile,stat,writeFile} from 'node:fs/promises';
+import {access,lstat,readdir,readFile,stat,writeFile} from 'node:fs/promises';
 import {createServer as httpServer,request as httpRequest,type ClientRequest,type IncomingHttpHeaders,type ServerResponse} from 'node:http';
 import type {Duplex} from 'node:stream';
 import {createServer as tcpServer,type Server as TcpServer} from 'node:net';
@@ -87,8 +87,27 @@ async function listen(server:TcpServer){await new Promise<void>((resolve,reject)
 export async function findVoxl(){for(const directory of [...(process.env.PATH||'/usr/local/bin:/usr/bin').split(':'),join(homedir(),'.cargo','bin')]){const file=join(directory||'.','voxl');try{await access(file,constants.X_OK);return file;}catch{}}return null;}
 // voxl's page loads these before it presents a token.
 const voxlPublic=new Set(['/client.js','/worker.js','/audio.js','/mic.js','/favicon.ico','/inter.woff2']);
-type SharedDesktopOpen={id:string;viewOnly?:boolean;appOrigin?:string;appOrigins?:string[];threadTitle:string;token:string;notices:string;tunnel:{label:string;baseDomain:string}};
-type DesktopOpen=SharedDesktopOpen&{target:DesktopTarget};
+type SharedDesktopOpen={id:string;viewOnly?:boolean;appOrigin?:string;appOrigins?:string[];threadTitle:string;token:string;notices:string;tunnel?:{label:string;baseDomain:string}};
+type DesktopOpen=SharedDesktopOpen&{target:DesktopTarget;fileDrops?:true};
+
+// Browser owns this directory until its private display ends. Never give voxl a home
+// directory, a link, a shared display or a path supplied by the viewer.
+async function dropRoot(binary:string,input:DesktopOpen) {
+ if(!input.fileDrops||input.viewOnly||!input.target.vncSocket)return;
+ const root=input.target.vncSocket+'.drops',info=await lstat(root).catch(()=>null);
+ if(!info?.isDirectory()||info.uid!==process.getuid?.()||(info.mode&0o077))return;
+ const supported=await new Promise<boolean>(resolve=>execFile(binary,['--version'],{timeout:2000},(err,out)=>resolve(!err&&/^voxl 0\.4\.[1-9]\d*$/.test(out.trim()))));
+ return supported?root:undefined;
+}
+
+// Only direct drops. No directory browsing, folders, general uploads or downloads.
+function dropRequest(url:URL,method:string|undefined,headers:IncomingHttpHeaders){
+ if(headers['x-voxl-upload']!=='1')return false;
+ if(method==='POST')return (url.pathname==='/files/drop/start'||url.pathname==='/files/drop')&&headers['content-type']==='application/json'&&url.searchParams.size===0;
+ const batch=headers['x-voxl-drop-batch'],name=url.searchParams.get('name');
+ return method==='PUT'&&url.pathname==='/files/upload'&&typeof batch==='string'&&/^[a-f0-9]{32}$/.test(batch)&&
+  url.searchParams.size===2&&url.searchParams.get('path')==='Drops'&&!!name&&name!=='.'&&name!=='..'&&!/[\/\\\x00-\x1f]/.test(name);
+}
 const frameAncestors=(origins:readonly string[])=>"frame-ancestors 'self'"+origins.map(origin=>" "+origin).join('');
 function secure(res:ServerResponse,policy:string){res.setHeader('Cache-Control','no-store');res.setHeader('Referrer-Policy','no-referrer');res.setHeader('X-Content-Type-Options','nosniff');res.setHeader('Content-Security-Policy',policy);}
 async function stop(child:ChildProcess|undefined){
@@ -119,8 +138,12 @@ export class SandboxDesktopHost{
   await this.closeNow(input.id);const screen=await sharedDisplay(signal);signal.throwIfAborted();
   return this.stream(input,screen,signal);
  });}
- private async stream(input:SharedDesktopOpen,screen:Screen,signal:AbortSignal){
-  const binary=await findVoxl();if(!binary)throw Error('This host has no voxl desktop viewer; rebuild the sandbox image, or run cargo install voxl on a local host');
+ private async stream(input:SharedDesktopOpen|DesktopOpen,screen:Screen,signal:AbortSignal){
+  const binary=await findVoxl();if(!binary)throw Error('This host has no voxl desktop viewer; rebuild the sandbox image, or install voxl-server on a local host');
+  const root=screen.authority&&'target'in input?await dropRoot(binary,input):undefined;
+  const transfers=root?['--file-transfers=upload','--files-root='+root,'--upload-dir=Drops','--max-upload-mb=100']:['--file-transfers=none'];
+  let stream:AbortSignal|undefined;
+  signal.throwIfAborted();
   const appOrigins=input.appOrigins??(input.appOrigin?[input.appOrigin]:[]);
   const password=randomBytes(24).toString('base64url'),reservation=tcpServer(),voxlPort=await listen(reservation);await new Promise<void>(resolve=>reservation.close(()=>resolve()));
   let child:ChildProcess|undefined,server:ReturnType<typeof httpServer>|undefined,timer:ReturnType<typeof setInterval>|undefined,closed=false,closing:Promise<void>|undefined;
@@ -131,7 +154,7 @@ export class SandboxDesktopHost{
   })();
   try{
    // The password stays out of argv, which other users can read in /proc.
-   child=spawn(binary,['--addr=127.0.0.1','--port='+voxlPort,'--title='+input.threadTitle,'--audio-enabled=false','--microphone-enabled=false','--file-transfers=none','--enable-clipboard=in','--enable-resize=false',...input.viewOnly?['--read-only=true']:[]],{stdio:'ignore',env:{PATH:process.env.PATH,HOME:process.env.HOME,DISPLAY:screen.display,...(screen.authority?{XAUTHORITY:screen.authority}:{}),VOXL_PASSWORD:password}});
+   child=spawn(binary,['--addr=127.0.0.1','--port='+voxlPort,'--title='+input.threadTitle,'--audio-enabled=false','--microphone-enabled=false',...transfers,'--enable-clipboard=in','--enable-resize=false',...input.viewOnly?['--read-only=true']:[]],{stdio:'ignore',env:{PATH:process.env.PATH,HOME:process.env.HOME,DISPLAY:screen.display,...(screen.authority?{XAUTHORITY:screen.authority}:{}),VOXL_PASSWORD:password}});
    await new Promise<void>((resolve,reject)=>{child!.once('spawn',resolve);child!.once('error',reject);});
    const healthy=()=>new Promise<boolean>(resolve=>{const req=httpRequest({host:'127.0.0.1',port:voxlPort,path:'/healthz',timeout:200},res=>{res.resume();resolve(res.statusCode===200);});req.once('error',()=>resolve(false));req.once('timeout',()=>{req.destroy();resolve(false);});req.end();});
    let ready=false;
@@ -144,7 +167,13 @@ export class SandboxDesktopHost{
    const expires=Date.now()+15*60000;let port=0;
    const valid=(value:string|null|undefined)=>{const expected=Buffer.from(input.token),got=Buffer.from(value||'');return !closed&&Date.now()<expires&&got.length===expected.length&&timingSafeEqual(got,expected);};
    // Absent for same-origin GETs; browsers send it on WebSockets and writes.
-   const sameSite=(origin:string|undefined)=>[`https://${input.tunnel.label}--${port}.${input.tunnel.baseDomain}`,`http://127.0.0.1:${port}`,`http://localhost:${port}`].includes(origin||'');
+   const sameSite=(origin:string|undefined)=>origin===`http://127.0.0.1:${port}`||origin===`http://localhost:${port}`||
+    !!input.tunnel&&origin===`https://${input.tunnel.label}--${port}.${input.tunnel.baseDomain}`;
+   const streamLease=(url:URL)=>{
+    const pair=/^([-\w]{43})\.([-\w]{43})$/.exec(url.searchParams.get('token')??'');
+    url.searchParams.delete('token');url.searchParams.delete('lease');
+    return pair&&valid(pair[1])&&lease.owns(pair[2])?pair[2]:null;
+   };
    // voxl checks Host and Origin itself; this server already checked both, so it speaks as a local program.
    const upstream=(headers:IncomingHttpHeaders)=>{const out={...headers};for(const name of ['host','origin','referer','cookie','authorization'])delete out[name];return {...out,host:'127.0.0.1:'+voxlPort,authorization:'Bearer '+password};};
    server=httpServer(async(req,res)=>{
@@ -173,26 +202,34 @@ export class SandboxDesktopHost{
      }catch{if(!res.headersSent)res.writeHead(400);res.end();}
      return;
     }
-    if(req.method!=='GET'||url.pathname.startsWith('/files/')||!(voxlPublic.has(url.pathname)||valid(token)&&lease.owns(url.searchParams.get('lease')))){res.writeHead(403);res.end('Session ended');return;}
+    const current=streamLease(url),files=url.pathname.startsWith('/files/'),upload=files?stream:undefined;
+    const allowed=files
+     ?root&&current&&upload&&!upload.aborted&&sameSite(req.headers.origin)&&dropRequest(url,req.method,req.headers)
+     :req.method==='GET'&&(voxlPublic.has(url.pathname)||current&&['/view','/stats'].includes(url.pathname));
+    if(!allowed){res.writeHead(403);res.end('Session ended');return;}
     if(url.pathname==='/view')url.pathname='/';
-    url.searchParams.delete('token');url.searchParams.delete('lease');secure(res,frameAncestors(appOrigins));
-    const forward=httpRequest({host:'127.0.0.1',port:voxlPort,method:'GET',path:url.pathname+url.search,headers:upstream(req.headers)},reply=>{const headers={...reply.headers};delete headers.connection;delete headers['keep-alive'];res.writeHead(reply.statusCode||502,headers);reply.pipe(res);});
-    forward.once('error',()=>{if(!res.headersSent)res.writeHead(502);res.end();});req.pipe(forward);
+    secure(res,frameAncestors(appOrigins));
+    const headers=files?Object.fromEntries(['content-type','content-length','x-voxl-upload','x-voxl-drop-batch'].filter(k=>req.headers[k]).map(k=>[k,req.headers[k]])):req.headers;
+    const forward=httpRequest({host:'127.0.0.1',port:voxlPort,method:req.method,path:url.pathname+url.search,headers:upstream(headers),signal:upload},reply=>{const headers={...reply.headers};delete headers.connection;delete headers['keep-alive'];res.writeHead(reply.statusCode||502,headers);reply.pipe(res);});
+    res.once('close',()=>{if(!res.writableFinished)forward.destroy();});
+    forward.once('error',()=>{if(!res.headersSent)res.writeHead(upload?.aborted?403:502);res.end();});req.pipe(forward);
    });
    server.on('upgrade',(req,socket,head)=>{
-    const url=new URL(req.url||'/','http://desktop'),secret=url.searchParams.get('lease');
+    const url=new URL(req.url||'/','http://desktop'),secret=streamLease(url);
     const deny=()=>socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
-    if(url.pathname!=='/ws'||!valid(url.searchParams.get('token'))||!sameSite(req.headers.origin)||!lease.owns(secret)){deny();return;}
+    if(url.pathname!=='/ws'||!secret||!sameSite(req.headers.origin)){deny();return;}
+    const connected=new AbortController();
     let remote:Duplex|undefined,forward:ClientRequest|undefined;
-    const end=()=>{forward?.destroy();socket.destroy();sockets.delete(socket);if(remote){remote.destroy();sockets.delete(remote);}reservation?.done();};
+    const end=()=>{connected.abort();forward?.destroy();socket.destroy();sockets.delete(socket);if(remote){remote.destroy();sockets.delete(remote);}reservation?.done();};
     const reservation=lease.reserve(secret,end);if(!reservation){deny();return;}
-    url.searchParams.delete('token');url.searchParams.delete('lease');sockets.add(socket);
+    sockets.add(socket);
     socket.once('error',end);socket.once('close',end);
     forward=httpRequest({host:'127.0.0.1',port:voxlPort,path:url.pathname+url.search,headers:upstream(req.headers)});
     forward.once('upgrade',(reply,upstreamSocket,remoteHead)=>{
      remote=upstreamSocket;
      // A transfer or cancellation during the upstream handshake cannot resurrect a retired pair.
      if(!reservation.current()||socket.destroyed||!valid(input.token)){end();return;}
+     stream=connected.signal;
      sockets.add(remote);remote.once('error',end);remote.once('close',end);
      const lines=['HTTP/1.1 101 Switching Protocols'];for(let i=0;i<reply.rawHeaders.length;i+=2)lines.push(reply.rawHeaders[i]+': '+reply.rawHeaders[i+1]);
      socket.write(lines.join('\r\n')+'\r\n\r\n');if(remoteHead.length)socket.write(remoteHead);if(head.length)remote.write(head);

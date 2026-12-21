@@ -9,6 +9,14 @@ const directories: string[] = [];
 afterEach(async () => { await Promise.all(directories.splice(0).map(path => rm(path, { recursive: true, force: true }))); });
 async function fixture() { const directory = await mkdtemp(join(tmpdir(), "bb-browser-provenance-")); directories.push(directory); await writeBrowserArtifactFixture(directory); return directory; }
 
+it("keeps standalone Docker build defaults in sync with the verified Browser archive", async () => {
+  const artifact = verifiedBrowserArtifact();
+  const recipe = await readFile(new URL("../docker/Dockerfile", import.meta.url), "utf8");
+  expect(recipe).toContain("ARG BROWSER_SOURCE_COMMIT=" + artifact.sourceCommit);
+  expect(recipe).toContain("ARG BROWSER_INPUTS_SHA256=" + artifact.inputsSha256);
+  expect(recipe).toContain("ARG BROWSER_ARCHIVE_SHA256=" + artifact.archiveSha256);
+});
+
 it("accepts exact build inputs and rejects changed bytes even when version is unchanged", async () => {
   const directory = await fixture();
   const receipt = verifiedBrowserArtifact(directory);

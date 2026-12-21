@@ -54,7 +54,8 @@ export function registerDesktops(bb:BbPluginApi,idle:()=>NativeIdleSuspendHolds|
   await stop(value);pending.delete(id);active.delete(id);publish(value.hostId);
   if(grant?.shared)changed(grant.shared);
  };
- const grant=async(id:string,threadId:string,viewOnly:boolean,target?:DesktopTarget,agent=false,hostOverride?:string)=>{
+ const grant=async(id:string,threadId:string,viewOnly:boolean,consumer?:{target:DesktopTarget;browser:boolean;loopback?:boolean},agent=false,hostOverride?:string)=>{
+  const target=consumer?.target;
   const thread=await bb.sdk.threads.get({threadId});
   const hostId=hostOverride ?? (thread.environmentId
    ?(await bb.sdk.environments.get({environmentId:thread.environmentId})).hostId
@@ -70,19 +71,23 @@ export function registerDesktops(bb:BbPluginApi,idle:()=>NativeIdleSuspendHolds|
   idle()?.hold(hostId,'desktop:'+session);
   try{
    const local=host.machineProviderId===null;if(local)localHosts.add(hostId);
-   const connect=z.object({state:z.string(),url:z.string().nullable().optional()}).parse(JSON.parse(await cli(['connect','status','--json'])));
+   // Only a Browser panel on this server's loopback origin can skip the shared port.
+   const direct=local&&consumer?.browser&&consumer.loopback;
+   const connect=direct?{state:'local',url:null}:z.object({state:z.string(),url:z.string().nullable().optional()}).parse(JSON.parse(await cli(['connect','status','--json'])));
    const appOrigins=[...new Set([bb.server.loopbackBaseUrl,bb.server.experimental_appUrl,...connect.state==='connected'?[connect.url]:[]].filter((value):value is string=>!!value).map(value=>{
     const url=new URL(value);if(!['http:','https:'].includes(url.protocol)||url.username||url.password)throw Error('Invalid BB viewer origin');return url.origin;
    }))];
-   const token=randomBytes(32).toString('base64url'),tunnel=local?serverTunnel(connect):await bb.hosts.ensureSharedPortTunnel(hostId);
-   const payload={id:session,appOrigins,viewOnly,threadTitle:(thread.title?.trim()||thread.titleFallback?.trim()||'Untitled thread').slice(0,240),token,notices:await readFile(new URL('../dist/desktop-licenses.txt',import.meta.url),'utf8'),tunnel};
+   const token=randomBytes(32).toString('base64url'),tunnel=direct?undefined:local?serverTunnel(connect):await bb.hosts.ensureSharedPortTunnel(hostId);
+   const payload={id:session,appOrigins,viewOnly,threadTitle:(thread.title?.trim()||thread.titleFallback?.trim()||'Untitled thread').slice(0,240),token,notices:await readFile(new URL('../dist/desktop-licenses.txt',import.meta.url),'utf8')};
    // Starting the sandbox display can take up to 20 seconds.
-   const opening:Pending={hostId,session,...(local?{local}:{})};pending.set(id,opening);
-   const {port,expires}=target?await client.call('openDesktop',{...payload,target},{hostId,timeoutMs:15000}):await client.call('openSharedDesktop',payload,{hostId,timeoutMs:45000});
+   const opening:Pending={hostId,session,local:local&&!direct};pending.set(id,opening);
+   const {port,expires}=target
+    ?await client.call('openDesktop',{...payload,target,...tunnel&&{tunnel},...consumer?.browser&&!viewOnly&&{fileDrops:true as const}},{hostId,timeoutMs:15000})
+    :await client.call('openSharedDesktop',{...payload,tunnel:tunnel!},{hostId,timeoutMs:45000});
    opening.port=port;
-   if(local)await cli(['connect','expose',String(port),'--host',hostId,'--json']);
-   const url=`https://${tunnel.label}--${port}.${tunnel.baseDomain}/#${token}`;
-   active.set(id,{hostId,session,port,expires,url,viewOnly,...(target?{}:{shared:threadId}),...(agent?{agent}:{}),...(local?{local}:{})});
+   if(opening.local)await cli(['connect','expose',String(port),'--host',hostId,'--json']);
+   const url=tunnel?`https://${tunnel.label}--${port}.${tunnel.baseDomain}/#${token}`:`http://127.0.0.1:${port}/#${token}`;
+   active.set(id,{...opening,port,expires,url,viewOnly,...(target?{}:{shared:threadId}),...(agent?{agent}:{})});
    pending.delete(id);
    publish(hostId);if(!target)changed(threadId);
    return {url,expires};
@@ -108,7 +113,8 @@ export function registerDesktops(bb:BbPluginApi,idle:()=>NativeIdleSuspendHolds|
   desktopOpenV1:async(input,context)=>{
    if(context.experimental_caller.kind!=='plugin')throw Error('An installed plugin must request desktop access');
    const id=idFor(context.experimental_caller.pluginId,input.threadId);
-   return serialize(id,()=>grant(id,input.threadId,input.viewOnly,input.target));
+   const browser=context.experimental_caller.pluginId==='browser';
+   return serialize(id,()=>grant(id,input.threadId,input.viewOnly,{target:input.target,browser,loopback:input.loopback}));
   },
   desktopCloseV1:async({threadId},context)=>{if(context.experimental_caller.kind!=='plugin')throw Error('An installed plugin must release desktop access');const id=idFor(context.experimental_caller.pluginId,threadId);await serialize(id,()=>close(id));return null;},
  });

@@ -1,16 +1,13 @@
 # voxl streams the private X displays to BB's desktop viewer. It has no prebuilt
 # Linux release, so it builds here against the same Debian release as the image.
 FROM rust:1.99-bookworm AS voxl
-ARG VOXL_VERSION=0.3.3
 ARG ESBUILD_VERSION=0.28.2
 RUN apt-get update \
   && apt-get install --yes --no-install-recommends clang libclang-dev pkg-config npm \
-    libx264-dev libyuv-dev libopus-dev libpulse-dev \
-  && npm install --global "esbuild@${ESBUILD_VERSION}" \
-  && cargo install voxl-server --version "${VOXL_VERSION}" --locked --root /opt/voxl \
-  && mkdir -p /opt/voxl/share/doc/voxl \
-  && cp /usr/local/cargo/registry/src/*/"voxl-server-${VOXL_VERSION}"/LICENSE \
-    /usr/local/cargo/registry/src/*/"voxl-server-${VOXL_VERSION}"/Cargo.lock /opt/voxl/share/doc/voxl/
+    build-essential curl ca-certificates patch nasm libyuv-dev libopus-dev libpulse-dev \
+  && npm install --global "esbuild@${ESBUILD_VERSION}"
+COPY build-voxl.sh /tmp/build-voxl.sh
+RUN bash /tmp/build-voxl.sh /opt/voxl
 
 FROM node:22-bookworm-slim
 
@@ -19,9 +16,9 @@ ENV BB_IMAGE_TOOLS="${BB_IMAGE_TOOLS}"
 COPY image-tools.sh /usr/local/lib/bb-sandbox/image-tools.sh
 LABEL bb.image.tools="${BB_IMAGE_TOOLS}"
 
-ARG BROWSER_SOURCE_COMMIT=29ef6aa242b8d669b7f149a5da76610cacec4883
-ARG BROWSER_INPUTS_SHA256=3179a7e80deb99c04ec34ca0a427579a7f9933c2b9d6243f9fc00209e93fd2d9
-ARG BROWSER_ARCHIVE_SHA256=8a60cec1886c96af34bc9b3c4323dc9ab609420b0e64146798bfba62f567b7be
+ARG BROWSER_SOURCE_COMMIT=087737f0f17b37c60b26d109026da9ae772e296e
+ARG BROWSER_INPUTS_SHA256=ddf15ddeb474c69c6f546bebd074a547dc27aa6de093723ba59f133120b1fbcf
+ARG BROWSER_ARCHIVE_SHA256=62828cd1575302ddee0dc5a3f80bf808bf184deb91897b5a86603f6171e87a63
 COPY browser-runtime.tar browser-runtime.provenance.json verify-browser-runtime.mjs /tmp/browser-runtime/
 RUN BROWSER_SOURCE_COMMIT="${BROWSER_SOURCE_COMMIT}" \
     BROWSER_INPUTS_SHA256="${BROWSER_INPUTS_SHA256}" \

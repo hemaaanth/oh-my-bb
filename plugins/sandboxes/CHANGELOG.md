@@ -1,5 +1,10 @@
 # Unreleased
 
+- Build voxl 0.4.1 with its optimized x264 and allow file drops in controlled
+  private Browser sessions. Cancel pending uploads on disconnect. Keep
+  shared desktops and read-only viewers closed to file transfers.
+- Keep Browser streams local for loopback panels on the BB server.
+
 - Prepare one grant-bounded pop-out ticket per viewer generation. Open through
   BB's public navigation API synchronously, without blank windows or window
   handles. Preserve inline ownership until consumption and clear cached URLs

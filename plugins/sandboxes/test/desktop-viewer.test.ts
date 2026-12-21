@@ -77,6 +77,7 @@ it("hides voxl tools, waits for pixels and sends only a frame signal to the Brow
   URLSearchParams,setInterval,clearInterval,fetch,addEventListener:(name:string,cb:()=>Promise<void>)=>{events[name]=cb;}
  });
  await vi.advanceTimersByTimeAsync(1);
+ expect(child).toMatchObject({src:'/view?token='+'t'.repeat(43)+'.'+'l'.repeat(43)});
  child.onload({currentTarget:child});
  expect(setProperty).toHaveBeenCalledWith("display","none","important");
  await vi.advanceTimersByTimeAsync(200);

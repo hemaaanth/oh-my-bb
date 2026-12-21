@@ -3,11 +3,11 @@
   "packageName": "bb-plugin-browser",
   "version": "0.3.2",
   "sourceRepository": "https://github.com/hemaaanth/oh-my-bb",
-  "sourceCommit": "951e25378b4c09a736c51abc123d5cdb02b43c60",
-  "sourcePackageTree": "670180e978dc278a7a4302fa76b809ed1bab23e8",
+  "sourceCommit": "087737f0f17b37c60b26d109026da9ae772e296e",
+  "sourcePackageTree": "60c6609d28461f1fe8016885c4aa870171c36af6",
   "buildRecipe": "gnu-tar-sort-name-mtime-0-owner-0-v1",
-  "inputsSha256": "912c8dc5c3bde533392c663700b4e297d53346a05554e10b17b71a33f6956d13",
-  "archiveSha256": "46290bdcbbe04e58de7c1bd19a42382fee28e8f2ab54fd87733f9957d12892bf",
+  "inputsSha256": "ddf15ddeb474c69c6f546bebd074a547dc27aa6de093723ba59f133120b1fbcf",
+  "archiveSha256": "62828cd1575302ddee0dc5a3f80bf808bf184deb91897b5a86603f6171e87a63",
   "inputs": {
     "package.json": {
       "mode": 420,
@@ -19,7 +19,7 @@
     },
     "docker/desktop.mjs": {
       "mode": 420,
-      "sha256": "ccf8fb0ff396d546d0f2f473840b7a66aef5327bacf4e6b96c8d224d694eeb6d"
+      "sha256": "6080366c037349df5efcb40b7001569bf08ec3f81bf47a020e36df0234e38c35"
     },
     "docker/node-runtime.mjs": {
       "mode": 420,
@@ -27,15 +27,15 @@
     },
     "docker/session-events.mjs": {
       "mode": 420,
-      "sha256": "294c39f9e320bd07b04fca1f4a1cb30d652822e1549861e0cbf3ea19e20c1d50"
+      "sha256": "92cf1c0d3cae671a800e5510cd15fc549d1b6a072041478d6a32cf2fe98ffacb"
     },
     "docker/session.mjs": {
       "mode": 420,
-      "sha256": "a4fea452ae8159deb80ecad6e3038147ff918ff6075d042bac3144644af720b1"
+      "sha256": "5e311861516dff3c3d14c5aa1c9e10e3d83f23ec5fc3ec652ecfcba6ee9812b8"
     },
     "docker/trusted-browser.mjs": {
       "mode": 493,
-      "sha256": "a20242799c002cd005440c6d78e75fd75451c0d46645c4d1a79a2282acc985b8"
+      "sha256": "91c787d72bad50e71316983f77c7bdce078972cd9292b06eac1c9da2f2b04b69"
     },
     "browser-extension/Inter-OFL.txt": {
       "mode": 420,
@@ -87,7 +87,7 @@
     },
     "browser-extension/page-operations.js": {
       "mode": 420,
-      "sha256": "a3d90f46352f5efa7214945ed32a1f960f5ed9765d77c0e07b696e2f449e4ed4"
+      "sha256": "4544f6280b8c60b2584a1cedc38dd0cc21c39c39ec9f2d77d3e292cabe223bbd"
     },
     "browser-extension/popup.html": {
       "mode": 420,

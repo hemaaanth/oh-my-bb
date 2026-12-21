@@ -69,7 +69,7 @@ check imagemagick import -version
 check xvfb Xvfb -help
 check tigervnc Xtigervnc -version
 check xdotool xdotool --version
-check voxl voxl --version
+check voxl sh -c 'voxl --version | grep -F 0.4.1 && ! ldd "$(command -v voxl)" | grep -q libx264'
 # cua's server imports python-xlib at module load, so even --help needs a
 # display; the functional check further down starts one and drives it.
 if bb_image_has cua; then check cua-server command -v cua-computer-server; fi

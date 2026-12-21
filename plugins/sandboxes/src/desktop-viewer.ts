@@ -65,7 +65,8 @@ function show(secret){
  child=document.createElement('iframe');child.title='Desktop stream';
  child.allow='clipboard-read; clipboard-write';child.referrerPolicy='no-referrer';
  if(panel)child.onload=event=>observeFrame(event.currentTarget);
- child.src='/view?'+new URLSearchParams({token,lease});
+ // voxl copies only "token" onto drop requests. Bind it to this exact viewer.
+ child.src='/view?'+new URLSearchParams({token:token+'.'+lease});
  desktop.replaceChildren(child);notify('viewing');
  if(!panel)void prepare().catch(()=>{});
 }

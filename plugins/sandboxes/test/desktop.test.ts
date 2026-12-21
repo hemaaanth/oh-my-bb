@@ -1,13 +1,13 @@
 import {createFakePluginHost,makeHostResponse,makeThreadResponse} from '@get-bb/plugin-sdk/testing';
 import {spawn} from 'node:child_process';
 import {randomBytes} from 'node:crypto';
-import {chmod,copyFile,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';
+import {chmod,copyFile,mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';
 import {request} from 'node:http';
 import {createServer} from 'node:net';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import type {Duplex} from 'node:stream';
-import {afterEach,expect,it} from 'vitest';
+import {afterEach,expect,it,vi} from 'vitest';
 import {registerDesktops} from '../src/desktop.js';
 import {SandboxDesktopHost,maximizeRule,openboxConfig,validateDesktop} from '../src/desktop-host.js';
 import {desktopHostContract} from '../src/desktop-contract.js';
@@ -20,7 +20,7 @@ it('binds a desktop grant to the requesting thread host and withdraws only its p
  const caller={experimental_caller:{kind:'plugin' as const,pluginId:'browser'}};
  await expect(fake.harness.behavior.callRpc('desktopOpenV1',{threadId:'thr_fixture',target})).rejects.toThrow('installed plugin');
  const result=await fake.harness.behavior.callRpc('desktopOpenV1',{threadId:'thr_fixture',target},caller) as {url:string};expect(result.url).toMatch(/^https:\/\/sandbox-fixture--41234.getbb.app\/#[-\w]{43}$/);
- expect(calls[0]?.input).toMatchObject({threadTitle:'Browser <upgrade> & handoff'});
+ expect(calls[0]?.input).toMatchObject({threadTitle:'Browser <upgrade> & handoff',fileDrops:true});
  expect(fake.harness.inspection.sharedPortDeclarations.at(-1)).toMatchObject({hostId:'host_fixture',ports:[41234]});
  await fake.harness.behavior.callRpc('desktopCloseV1',{threadId:'thr_fixture'},{experimental_caller:{kind:'plugin',pluginId:'other-plugin'}});expect(calls).toHaveLength(1);
  await fake.harness.behavior.callRpc('desktopCloseV1',{threadId:'thr_fixture'},caller);expect(calls.at(-1)?.method).toBe('closeDesktop');expect(fake.harness.inspection.sharedPortDeclarations.at(-1)).toMatchObject({hostId:'host_fixture',ports:[]});
@@ -38,6 +38,16 @@ it('shares a consumer private display on the server machine through bb connect b
  expect(calls.map(call=>call.method)).toEqual(['openDesktop','closeDesktop']);
  expect(cli.at(-1)).toEqual(['connect','unexpose','41234','--host','host_local']);
  expect(fake.harness.inspection.sharedPortDeclarations.filter(value=>value.hostId==='host_local')).toEqual([]);
+ cli.length=0;
+ const local=await fake.harness.behavior.callRpc('desktopOpenV1',{threadId:'thr_fixture',target,loopback:true,viewOnly:true},caller);
+ expect(local).toMatchObject({url:expect.stringMatching(/^http:\/\/127\.0\.0\.1:41234\/#[-\w]{43}$/)});
+ expect(calls.at(-1)?.input).not.toHaveProperty('fileDrops');
+ await fake.harness.behavior.callRpc('desktopCloseV1',{threadId:'thr_fixture'},caller);
+ expect(cli).toEqual([]);
+ const other={experimental_caller:{kind:'plugin' as const,pluginId:'other'}};
+ await fake.harness.behavior.callRpc('desktopOpenV1',{threadId:'thr_fixture',target,loopback:true},other);
+ expect(calls.at(-1)?.input).not.toHaveProperty('fileDrops');
+ expect(cli[1]?.[1]).toBe('expose');
 });
 it('opens one shared desktop per thread for the panel, the directive and the agent tool',async()=>{
  const calls:Array<{method:string;input:unknown}>=[];
@@ -69,9 +79,10 @@ it('rejects stale or non-owned displays before launching voxl',async()=>{
 
 // Answers like voxl: /healthz is public, every other reply echoes what the proxy forwarded.
 const fakeVoxl=`#!${process.execPath}
+if(process.argv.includes('--version')){console.log('voxl 0.4.1');process.exit(0)}
 const http=require('node:http'),port=Number(process.argv.find(a=>a.startsWith('--port=')).slice(7));
-const seen=req=>JSON.stringify({url:req.url,auth:req.headers.authorization,host:req.headers.host,origin:req.headers.origin??null,cookie:req.headers.cookie??null,password:process.env.VOXL_PASSWORD,display:process.env.DISPLAY,args:process.argv.slice(2)});
-const server=http.createServer((req,res)=>{if(req.url==='/healthz'){res.end('ok');return;}res.setHeader('Connection','keep-alive');res.end(seen(req));});
+const seen=req=>JSON.stringify({url:req.url,method:req.method,batch:req.headers['x-voxl-drop-batch'],auth:req.headers.authorization,host:req.headers.host,origin:req.headers.origin??null,cookie:req.headers.cookie??null,password:process.env.VOXL_PASSWORD,display:process.env.DISPLAY,args:process.argv.slice(2)});
+const server=http.createServer((req,res)=>{if(req.url==='/healthz'){res.end('ok');return;}if(req.url.endsWith('name=slow.txt')){require('node:fs').writeFileSync(__dirname+'/started','yes');req.on('aborted',()=>require('node:fs').writeFileSync(__dirname+'/stopped','yes'));req.resume();return;}res.setHeader('Connection','keep-alive');res.end(seen(req));});
 server.on('upgrade',(req,socket)=>{setTimeout(()=>{if(socket.destroyed)return;socket.write('HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nX-Seen: '+Buffer.from(seen(req)).toString('base64')+'\\r\\n\\r\\n');socket.pipe(socket);},new URL(req.url,'http://fixture').searchParams.has('delay')?500:0);});
 server.listen(port,'127.0.0.1');`;
 const started=async(pid:number)=>{const text=await readFile(`/proc/${pid}/stat`,'utf8');return text.slice(text.lastIndexOf(')')+2).split(' ')[19]!;};
@@ -110,20 +121,21 @@ it.skipIf(process.platform!=='linux')('proxies an owned display through voxl wit
  expect((await get(`/view?token=${token}`)).status).toBe(403);
  const {lease}=await leaseRequest('acquire');expect(lease).toMatch(/^[-\w]{43}$/);
  expect((await leaseRequest('acquire')).lease).toBeNull();
- const page=await get(`/view?token=${token}&lease=${lease}&x=1`),seen=JSON.parse(page.text);
+ const page=await get(`/view?token=${token}.${lease}&x=1`),seen=JSON.parse(page.text);
  expect(seen).toMatchObject({url:'/?x=1',host:expect.stringMatching(/^127\.0\.0\.1:\d+$/),origin:null,cookie:null,display:':77'});
  expect(seen.auth).toBe('Bearer '+seen.password);expect(seen.password).not.toContain(token);
  expect(seen.args).toContain('--enable-resize=false');
+ expect(seen.args).toContain('--file-transfers=none');
  expect(page.policy).toBe("frame-ancestors 'self' http://127.0.0.1:38886 https://owner.getbb.app https://configured.example");
  expect((await get('/client.js')).status).toBe(200);
- for(const route of ['/stats','/?token='+'x'.repeat(43),`/files/a?token=${token}&lease=${lease}`])if(!route.startsWith('/?'))expect((await get(route)).status).toBe(403);
- expect((await get(`/stats?token=${token}&lease=${lease}`)).status).toBe(200);
+ for(const route of ['/stats','/?token='+'x'.repeat(43),`/files/a?token=${token}.${lease}`])if(!route.startsWith('/?'))expect((await get(route)).status).toBe(403);
+ expect((await get(`/stats?token=${token}.${lease}`)).status).toBe(200);
  expect((await get('/viewer-lease',{method:'POST',headers:{Origin:'https://evil.example',Authorization:'Bearer '+token,'Content-Type':'application/json'},body:'{\"action\":\"acquire\",\"takeover\":true}'})).status).toBe(403);
- expect((await upgrade(port,`/ws?token=${token}&lease=${lease}`,'https://evil.example')).status).toBe(403);
+ expect((await upgrade(port,`/ws?token=${token}.${lease}`,'https://evil.example')).status).toBe(403);
  expect((await upgrade(port,`/ws?token=${token}`,origin)).status).toBe(403);
- const first=await upgrade(port,`/ws?token=${token}&lease=${lease}&v=2`,origin);
+ const first=await upgrade(port,`/ws?token=${token}.${lease}&v=2`,origin);
  expect(first.seen).toMatchObject({url:'/ws?v=2',origin:null});
- expect((await upgrade(port,`/ws?token=${token}&lease=${lease}`,origin)).status).toBe(403);
+ expect((await upgrade(port,`/ws?token=${token}.${lease}`,origin)).status).toBe(403);
  const echo=await new Promise<string>(resolve=>{first.socket!.once('data',data=>resolve(String(data)));first.socket!.write('frame');});expect(echo).toBe('frame');
  const ticket=(await leaseRequest('transfer',{lease})).ticket;
  // Issuing a ticket does not interrupt the current stream.
@@ -131,20 +143,20 @@ it.skipIf(process.platform!=='linux')('proxies an owned display through voxl wit
  const gone=new Promise(resolve=>first.socket!.once('close',resolve));
  const next=(await leaseRequest('acquire',{ticket})).lease;await gone;
  expect((await leaseRequest('acquire',{ticket})).lease).toBeNull();
- expect((await upgrade(port,`/ws?token=${token}&lease=${lease}`,origin)).status).toBe(403);
- const second=await upgrade(port,`/ws?token=${token}&lease=${next}`,origin);expect(second.status).toBe(101);
+ expect((await upgrade(port,`/ws?token=${token}.${lease}`,origin)).status).toBe(403);
+ const second=await upgrade(port,`/ws?token=${token}.${next}`,origin);expect(second.status).toBe(101);
  second.socket!.destroy();
  await new Promise(resolve=>setTimeout(resolve,20));
- const reconnect=await upgrade(port,`/ws?token=${token}&lease=${next}`,origin);expect(reconnect.status).toBe(101);reconnect.socket!.destroy();
+ const reconnect=await upgrade(port,`/ws?token=${token}.${next}`,origin);expect(reconnect.status).toBe(101);reconnect.socket!.destroy();
  await new Promise(resolve=>setTimeout(resolve,20));
  // A pending upstream handshake is retired before another lease can connect.
- const pending=upgrade(port,`/ws?token=${token}&lease=${next}&delay=1`,origin).catch(()=>({status:0}));
+ const pending=upgrade(port,`/ws?token=${token}.${next}&delay=1`,origin).catch(()=>({status:0}));
  await new Promise(resolve=>setTimeout(resolve,50));
  const last=(await leaseRequest('acquire',{takeover:true})).lease;
  expect((await pending).status).not.toBe(101);
  await new Promise(resolve=>setTimeout(resolve,550));
- expect((await upgrade(port,`/ws?token=${token}&lease=${next}`,origin)).status).toBe(403);
- const current=await upgrade(port,`/ws?token=${token}&lease=${last}`,origin);expect(current.status).toBe(101);
+ expect((await upgrade(port,`/ws?token=${token}.${next}`,origin)).status).toBe(403);
+ const current=await upgrade(port,`/ws?token=${token}.${last}`,origin);expect(current.status).toBe(101);
  const voxlGone=new Promise(resolve=>current.socket!.once('close',resolve));
  await host.close('desk');await voxlGone;
  await expect(fetch(base+'/')).rejects.toThrow();
@@ -159,6 +171,61 @@ it.skipIf(process.platform!=='linux')('accepts an owned TigerVNC display under i
  const owned={display:':78',authority,vncSocket,owner:{pid:process.pid,start:await started(process.pid)},displayOwner:{pid:x.pid!,start:await started(x.pid!)}};
  await expect(validateDesktop(owned)).resolves.toBeUndefined();
  await chmod(vncSocket,0o666);await expect(validateDesktop(owned)).rejects.toThrow('private VNC socket');
+ await chmod(vncSocket,0o600);
+ await writeFile(join(directory,'voxl'),fakeVoxl,{mode:0o755});
+ const path=process.env.PATH;dispose.push(async()=>{process.env.PATH=path;});process.env.PATH=directory+':'+path;
+ const host=new SandboxDesktopHost();dispose.push(()=>host.dispose());
+ const token=randomBytes(32).toString('base64url'),root=vncSocket+'.drops';
+ await mkdir(root,{mode:0o700});
+ for(const viewOnly of [true,false]){
+  const {port}=await host.open({id:'private',target:owned,threadTitle:'Thread',token,notices:'',viewOnly,fileDrops:true},AbortSignal.timeout(5000));
+  const base='http://127.0.0.1:'+port;
+  const acquire=async()=>{const res=await fetch(base+'/viewer-lease',{method:'POST',headers:{origin:base,authorization:'Bearer '+token,'content-type':'application/json'},body:'{"action":"acquire","takeover":true}'});return (await res.json()).lease;};
+  const lease=await acquire(),auth='?token='+token+'.'+lease;
+  const flags=(await (await fetch(base+'/view'+auth)).json()).args;
+  expect(flags).toContain(viewOnly?'--file-transfers=none':'--file-transfers=upload');
+  if(!viewOnly)expect(flags).toEqual(expect.arrayContaining(['--files-root='+root,'--upload-dir=Drops','--max-upload-mb=100']));
+  const batch='a'.repeat(32),put='/files/upload'+auth+'&path=Drops&name=test.txt';
+  const write=(route:string,method='POST',headers:Record<string,string>={})=>fetch(base+route,{method,headers:{origin:base,'content-type':'application/json','x-voxl-upload':'1',cookie:'ignored','x-voxl-drop-batch':batch,...headers},body:'{}'});
+  expect((await write(put,'PUT')).status).toBe(403);
+  const stream=await upgrade(port,'/ws'+auth,base);expect(stream.status).toBe(101);
+  const allowed=viewOnly?403:200;
+  for(const route of ['/files/drop/start','/files/drop'])expect((await write(route+auth)).status).toBe(allowed);
+  const uploaded=await write(put,'PUT');expect(uploaded.status).toBe(allowed);
+  if(!viewOnly)expect(await uploaded.json()).toMatchObject({method:'PUT',url:'/files/upload?path=Drops&name=test.txt',cookie:null,origin:null,batch});
+  for(const route of ['/files/list','/files/download'])expect((await fetch(base+route+auth)).status).toBe(403);
+  for(const route of [put+'&sub=nested',put.replace('Drops','..'),put.replace('test.txt','..%2Foutside'),put.replace('.'+lease,''),put.replace(lease,'b'.repeat(43)),put.replace('/upload','/download')])
+   expect((await write(route,'PUT')).status).toBe(403);
+  const rejected:Record<string,string>[]=[{origin:'https://wrong.example'},{'x-voxl-upload':'0'},{'x-voxl-drop-batch':''}];
+  for(const headers of rejected)expect((await write(put,'PUT',headers)).status).toBe(403);
+  let interrupted:Promise<number|undefined>|undefined;
+  if(!viewOnly){
+   const partial=request({host:'127.0.0.1',port,path:put.replace('test.txt','slow.txt'),method:'PUT',headers:{origin:base,'x-voxl-upload':'1','x-voxl-drop-batch':batch}});
+   interrupted=new Promise((resolve,reject)=>{
+    partial.once('response',reply=>{reply.resume();resolve(reply.statusCode);partial.destroy();});
+    partial.once('error',reject);
+   });
+   partial.write('first chunk');
+   await vi.waitFor(async()=>expect(await readFile(join(directory,'started'),'utf8')).toBe('yes'));
+  }
+  const newer=await acquire(),current=await upgrade(port,'/ws?token='+token+'.'+newer,base);
+  if(interrupted){
+   expect(await interrupted).toBe(403);
+   await vi.waitFor(async()=>expect(await readFile(join(directory,'stopped'),'utf8')).toBe('yes'));
+  }
+  expect((await write(put,'PUT')).status).toBe(403);
+  current.socket!.destroy();stream.socket!.destroy();await host.close('private');
+ }
+ // An older installed viewer or a non-private drop directory must still stream safely.
+ for(const version of ['0.3.3','0.4.1']){
+  await writeFile(join(directory,'voxl'),fakeVoxl.replace('0.4.1',version));
+  if(version==='0.4.1')await chmod(root,0o755);
+  const {port}=await host.open({id:'legacy',target:owned,threadTitle:'Thread',token,notices:'',viewOnly:false,fileDrops:true},AbortSignal.timeout(5000));
+  const base='http://127.0.0.1:'+port;
+  const {lease}=await (await fetch(base+'/viewer-lease',{method:'POST',headers:{origin:base,authorization:'Bearer '+token,'content-type':'application/json'},body:'{"action":"acquire"}'})).json();
+  expect((await (await fetch(base+'/view?token='+token+'.'+lease)).json()).args).toContain('--file-transfers=none');
+  await host.close('legacy');
+ }
 });
 it.skipIf(process.platform!=='linux')('starts and streams the sandbox display without an authority file',async()=>{
  const directory=await mkdtemp(join(tmpdir(),'bb-desktop-'));dispose.push(()=>rm(directory,{recursive:true,force:true}));
@@ -175,10 +242,11 @@ it.skipIf(process.platform!=='linux')('starts and streams the sandbox display wi
  const {port}=await host.openShared({id:'shared',threadTitle:'Thread',token,notices:'',tunnel:{label:'sbx',baseDomain:'getbb.app'}},AbortSignal.timeout(10000));
  const base=`http://127.0.0.1:${port}`;
  const {lease}=await(await fetch(base+'/viewer-lease',{method:'POST',headers:{Origin:base,Authorization:'Bearer '+token,'Content-Type':'application/json'},body:'{\"action\":\"acquire\"}'})).json() as {lease:string};
- const seen=JSON.parse(await (await fetch(base+`/view?token=${token}&lease=${lease}`)).text());
+ const seen=JSON.parse(await (await fetch(base+`/view?token=${token}.${lease}`)).text());
  expect(seen).toMatchObject({display:':88',auth:'Bearer '+seen.password});
  // Resizing would leave the sandbox's windows off-screen and move the agent's click targets.
  expect(seen.args).not.toContain('--enable-resize=true');
+ expect(seen.args).toContain('--file-transfers=none');
  await host.close('shared');
 });
 

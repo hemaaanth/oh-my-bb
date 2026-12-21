@@ -31,6 +31,11 @@
       "sourceCommit": "951e25378b4c09a736c51abc123d5cdb02b43c60",
       "inputsSha256": "912c8dc5c3bde533392c663700b4e297d53346a05554e10b17b71a33f6956d13",
       "archiveSha256": "46290bdcbbe04e58de7c1bd19a42382fee28e8f2ab54fd87733f9957d12892bf"
+    },
+    {
+      "sourceCommit": "087737f0f17b37c60b26d109026da9ae772e296e",
+      "inputsSha256": "ddf15ddeb474c69c6f546bebd074a547dc27aa6de093723ba59f133120b1fbcf",
+      "archiveSha256": "62828cd1575302ddee0dc5a3f80bf808bf184deb91897b5a86603f6171e87a63"
     }
   ]
 }

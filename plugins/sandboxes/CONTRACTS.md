@@ -75,9 +75,22 @@ socket halves; late callbacks cannot restore the old generation.
 
 The root URL is a controlled wrapper. The fragment bearer authorizes bounded,
 same-origin JSON POSTs to `/viewer-lease` for acquire, status, transfer and release.
-`/view` and `/ws` require both bearer and current lease. Credentials are stripped
-before upstream forwarding. File transfers remain denied and watch mode remains
-server-enforced. Status never discloses the current owner's secret.
+`/view`, `/stats` and `/ws` require both bearer and current lease in
+`token=<grant>.<lease>`. The gateway strips viewer credentials before forwarding.
+Watch mode remains server-enforced. Status never discloses the owner's secret.
+
+Only Browser can request `loopback` for the BB server's own host. Browser
+compares the panel origin with the server's loopback origin. Remote panels
+and other machines still use a Connect tunnel.
+
+Only an interactive grant from Browser for a private TigerVNC display can
+enable uploads. Browser creates an owner-only directory beside the verified
+socket with suffix `.drops` and deletes it on display teardown. The host
+requires voxl 0.4.x from 0.4.1 onward. The active socket lease and same-origin
+checks cover `POST /files/drop/start`, batch-bound `PUT /files/upload` into
+`Drops` and `POST /files/drop`. Revoking the socket aborts pending uploads.
+voxl limits individual files to 100 MiB. Listing, downloads, general uploads
+and subdirectories stay blocked.
 
 The producer reads its own BB server's `bb connect status --json` only during
 explicit viewer opening. Optional `appOrigins` carries the exact loopback,

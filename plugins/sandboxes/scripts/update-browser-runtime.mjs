@@ -34,9 +34,18 @@ try {
     inputsSha256: hash(Object.keys(inputs).sort().map(name => `${name}\0${inputs[name].mode}\0${inputs[name].sha256}\n`).join('')),
     archiveSha256: hash(archive), inputs,
   };
+  // Standalone Docker builds must verify the same archive as the image catalog.
+  const dockerfile = join(directory, 'Dockerfile');
+  let recipe = readFileSync(dockerfile, 'utf8');
+  for (const [key, value] of Object.entries({ BROWSER_SOURCE_COMMIT: commit, BROWSER_INPUTS_SHA256: receipt.inputsSha256, BROWSER_ARCHIVE_SHA256: receipt.archiveSha256 })) {
+    const arg = new RegExp('^ARG ' + key + '=.*$', 'm');
+    if (!arg.test(recipe)) throw Error('Missing Dockerfile default for ' + key);
+    recipe = recipe.replace(arg, 'ARG ' + key + '=' + value);
+  }
   writeFileSync(join(directory, 'browser-runtime.tar'), archive);
   writeFileSync(join(directory, 'browser-runtime.provenance.json'), JSON.stringify(receipt, null, 2) + '\n');
   verifyBrowserRuntime(directory);
+  writeFileSync(dockerfile, recipe);
   const path = join(directory, 'browser-runtime.compatibility.json');
   const compatibility = JSON.parse(readFileSync(path));
   const identity = { sourceCommit: commit, inputsSha256: receipt.inputsSha256, archiveSha256: receipt.archiveSha256 };

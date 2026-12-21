@@ -23,6 +23,7 @@ export const sandboxImageContextFiles = [
   "agent-guard.sh",
   "agent-shim.sh",
   "attach.sh",
+  "build-voxl.sh",
   "capture.sh",
   "computer-start.sh",
   "display-start.sh",
