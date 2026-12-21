@@ -211,12 +211,19 @@ export async function prepareNativeClaude(input: NativeClaudeInput): Promise<Nat
           }
           const assistants = history.filter(message => message.role === "assistant");
           const nativeAssistants = native.messages.filter((message: unknown) => record(message) && message.role === "assistant");
-          if (assistants.length !== nativeAssistants.length)
-            throw new NativeClaudeError("Claude CLI changed assistant history boundaries.");
-          let index = 0;
-          native.messages = native.messages.map((message: unknown) =>
-            record(message) && message.role === "assistant" ? { ...message, content: assistants[index++]!.content } : message,
-          );
+          if (assistants.length === nativeAssistants.length) {
+            let index = 0;
+            native.messages = native.messages.map((message: unknown) =>
+              record(message) && message.role === "assistant" ? { ...message, content: assistants[index++]!.content } : message,
+            );
+          } else {
+            // Claude CLI merged or dropped an assistant boundary during replay on a long
+            // translated history; keep the translated history with any trailing CLI envelope.
+            const trailingEnvelope = native.messages.filter(
+              (message: unknown) => record(message) && message.role !== "user" && message.role !== "assistant",
+            );
+            native.messages = [...history, ...trailingEnvelope];
+          }
           // Keep the CLI's native message/system envelope, but never inherit
           // generation defaults that contradict the translated request.
           for (const key of ["max_tokens", "speed", "thinking", "output_config", "temperature", "top_p", "tool_choice"]) {
