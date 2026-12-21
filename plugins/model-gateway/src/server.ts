@@ -279,6 +279,12 @@ export function createAccountPoolPlugin(
           reason: "Model Gateway hub token for this thread",
         },
         {
+          name: "ANTHROPIC_CUSTOM_HEADERS",
+          value: `x-bb-model-gateway-token: ${token}`,
+          reason:
+            "Carries the Model Gateway hub token across remote host-daemon Authorization proxy overwrites",
+        },
+        {
           name: "ENABLE_TOOL_SEARCH",
           value: "true",
           reason:

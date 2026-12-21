@@ -142,3 +142,32 @@ it("returns host setup files over the schema RPC with the caller's server URL", 
   expect(result.files[0]!.content).toContain("https://remote.example/api/v1/plugins/model-gateway/http/v1");
   expect(result.files.map(({ path }) => path)).toEqual([".omp/agent/models.yml", ".config/nanocodex-acp/model-gateway.json", ".config/bb/model-gateway-models.json", ".pi/agent/extensions/model-gateway.js", ".profiles/sol/extensions/model-gateway.js", ".omp/agent/extensions/model-gateway.js", ".omp/agent/config.yml", ".pi/agent/settings.json", ".profiles/sol/settings.json"]);
 });
+
+it("carries Claude Code's gateway token via ANTHROPIC_CUSTOM_HEADERS across Authorization overwrites", async () => {
+  const gw = await gateway();
+  const accounts = await gw.host.harness.behavior.callRpc("account.list", null) as Array<{ id: string }>;
+  for (const account of accounts) await gw.host.harness.behavior.callRpc("account.disable", { id: account.id });
+  const entries = await gw.env("claude-code");
+  const token = entries.find(({ name }) => name === "ANTHROPIC_AUTH_TOKEN")!.value as string;
+  expect(entries.find(({ name }) => name === "ANTHROPIC_CUSTOM_HEADERS")?.value).toBe(`x-bb-model-gateway-token: ${token}`);
+
+  const body = JSON.stringify({ model: "claude-fable-5-2", max_tokens: 16, messages: [{ role: "user", content: "hi" }] });
+  const authenticated = await gw.host.harness.behavior.fetchHttp("POST", "/v1/messages", {
+    headers: {
+      authorization: "Bearer wrong-host-key",
+      "x-bb-model-gateway-token": token,
+      "content-type": "application/json",
+    },
+    body,
+  });
+  expect(authenticated.status).toBe(503);
+
+  const rejected = await gw.host.harness.behavior.fetchHttp("POST", "/v1/messages", {
+    headers: {
+      authorization: "Bearer wrong-host-key",
+      "content-type": "application/json",
+    },
+    body,
+  });
+  expect(rejected.status).toBe(401);
+});
