@@ -9,6 +9,7 @@ import { isQuotaExhausted } from "./upstreams/quota.js";
 import { ANTHROPIC_REPLAY, CHATGPT_REPLAY } from "./translate/reasoning-envelope.js";
 import { CODEX_MODELS, GATEWAY_MODELS, compatibleReasoningEffort } from "./model-catalog.js";
 import {
+  CHATGPT_OVERAGE_ENTRY,
   HARNESSES,
   KEY_LABEL,
   UPSTREAM_KINDS,
@@ -17,7 +18,7 @@ import {
   type UpstreamKind,
 } from "./upstream-kind.js";
 
-export { HARNESSES, KEY_LABEL, UPSTREAM_KINDS, upstreamKind, entryTitle };
+export { CHATGPT_OVERAGE_ENTRY, HARNESSES, KEY_LABEL, UPSTREAM_KINDS, upstreamKind, entryTitle };
 
 export const harnessSchema = z.enum(HARNESSES);
 export type Harness = z.infer<typeof harnessSchema>;
@@ -148,6 +149,9 @@ export function expandChain(
     .sort((left, right) => left.priority - right.priority);
   const seen = new Set<string>();
   return entries.map((entry) => {
+    if (entry === CHATGPT_OVERAGE_ENTRY) {
+      return ordered.filter((account) => upstreamKind(account) === "chatgpt-oauth");
+    }
     const [, kind, label] = KIND_ENTRY.exec(entry) ?? [];
     const matched = ordered.filter(
       (account) =>

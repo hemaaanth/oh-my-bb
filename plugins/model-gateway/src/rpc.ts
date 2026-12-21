@@ -33,6 +33,7 @@ import {
 
 import {
   autoLadder,
+  CHATGPT_OVERAGE_ENTRY,
   chainEntryBlock,
   chainEntryOptions,
   entryTitle,
@@ -577,15 +578,18 @@ export function createRpcHandlers(
       // Build candidate list: active entries + pool wildcards that have enabled accounts + every named API key account + individual OAuth accounts when >1 exist.
       const enabled = accounts.filter((account) => account.enabled);
       const candidateEntries = new Set<string>(entries);
-      if (enabled.some((a) => upstreamKind(a) === "chatgpt-oauth")) candidateEntries.add("chatgpt-oauth:*");
+      const chatgptOAuth = enabled.filter((a) => upstreamKind(a) === "chatgpt-oauth");
+      if (chatgptOAuth.length > 0) candidateEntries.add("chatgpt-oauth:*");
+      if (chatgptOAuth.some((a) => a.overageCredits != null && !a.overageCredits.overageLimitReached && (a.overageCredits.unlimited || (a.overageCredits.hasCredits && (a.overageCredits.balance === null || a.overageCredits.balance > 0))))) {
+        candidateEntries.add(CHATGPT_OVERAGE_ENTRY);
+      }
+      if (chatgptOAuth.length > 1) {
+        for (const account of chatgptOAuth) candidateEntries.add(account.id);
+      }
       const claudeOAuth = enabled.filter((a) => upstreamKind(a) === "claude-oauth");
       if (claudeOAuth.length > 0) candidateEntries.add("claude-oauth:*");
       if (claudeOAuth.length > 1) {
         for (const account of claudeOAuth) candidateEntries.add(account.id);
-      }
-      const chatgptOAuth = enabled.filter((a) => upstreamKind(a) === "chatgpt-oauth");
-      if (chatgptOAuth.length > 1) {
-        for (const account of chatgptOAuth) candidateEntries.add(account.id);
       }
       for (const account of enabled) {
         const k = upstreamKind(account);
@@ -642,7 +646,25 @@ export function createRpcHandlers(
           creditRemainingUsd,
           mappedModel,
           blocked: chainEntryBlock(entry, harness, accounts, current.allowClaudeOAuthAcrossHarnesses),
-          accounts: matched.flatMap((account) => {
+          accounts: entry === CHATGPT_OVERAGE_ENTRY
+            ? matched.flatMap((account) => {
+                const overage = account.overageCredits;
+                const usable = overage != null && !overage.overageLimitReached && (overage.unlimited || (overage.hasCredits && (overage.balance === null || overage.balance > 0)));
+                const labelText = overage?.unlimited
+                  ? "Unlimited"
+                  : overage?.balance != null
+                    ? `${Math.round(overage.balance).toLocaleString("en-US")} cr`
+                    : "0 cr";
+                return [{
+                  id: `${account.id}:overage`,
+                  label: account.email ?? account.label,
+                  provider: account.provider,
+                  status: usable ? ("ready" as const) : ("exhausted" as const),
+                  utilization: null,
+                  utilizationLabel: labelText,
+                }];
+              })
+            : matched.flatMap((account) => {
             if (account.apiCreditSnapshot !== undefined) {
               const activeGrants = account.apiCreditSnapshot.grants
                 .filter((g) => g.expiresAt === null || g.expiresAt > now)
@@ -670,10 +692,6 @@ export function createRpcHandlers(
             }
             const util = peakUtil(account);
             const credit = remainingCredit(account);
-            const overage = account.overageCredits;
-            const overageText = overage && overage.balance !== null && overage.balance > 0
-              ? ` · ${Math.round(overage.balance).toLocaleString("en-US")} cr`
-              : "";
             const utilizationLabel = util !== null
               ? `${Math.round(util * 100)}%`
               : credit !== null
@@ -683,7 +701,7 @@ export function createRpcHandlers(
                   : null;
             return [{
               id: account.id,
-              label: `${account.email ?? account.label}${overageText}`,
+              label: account.email ?? account.label,
               provider: account.provider,
               status: account.status,
               utilization: util,

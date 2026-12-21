@@ -44,6 +44,7 @@ import type {
 import {
   accountStatus,
   governingWeeklyResetAt,
+  hasUsableOverageCredits,
   isQuotaExhausted,
   modelFamily,
   isSharedQuotaExhausted,
@@ -64,6 +65,7 @@ import { askJev, JEV_TIMEOUT_MS, lastUserText, type JevPick } from "./jev.js";
 import {
   apiKeyUpstreamMessage,
   autoLadder,
+  CHATGPT_OVERAGE_ENTRY,
   contextExceededResponse,
   contextWindow,
   exhaustedUntil,
@@ -181,6 +183,8 @@ export interface ChainCandidate {
   upstream: ProviderAdapter;
   /** The model-map target for this upstream, or null when nothing matches. */
   model: string | null;
+  /** True for the dedicated ChatGPT overage credits chain entry (`chatgpt-oauth:overage`). */
+  allowOverage?: boolean;
 }
 
 export interface TranslateRequest {
@@ -1251,6 +1255,7 @@ export class AccountPoolHub {
             client,
             upstream,
             model: modelFor(first),
+            allowOverage: chain[index] === CHATGPT_OVERAGE_ENTRY,
           };
           if (cross && model !== null && candidate.model === null) continue;
           // ChatGPT cannot serve these; a later key entry can.
@@ -1637,6 +1642,7 @@ export class AccountPoolHub {
           previousAccountId,
           routing,
           signal,
+          candidate.allowOverage === true,
         );
         if (selected === null) break;
         const heldMs = (selected.quota.heldUntil ?? 0) - this.options.now();
@@ -2157,6 +2163,7 @@ export class AccountPoolHub {
     previousAccountId: string | null,
     routing: RoutingAttempt,
     signal: AbortSignal,
+    allowOverage = false,
   ): Promise<SelectedAccount | null> {
     const accounts = (await this.options.accounts.list()).sort(
       (left, right) => left.priority - right.priority,
@@ -2172,9 +2179,10 @@ export class AccountPoolHub {
         quota: this.options.quotas.get(account.id),
       }))
       .filter(({ quota }) => quota.error === null)
-      .filter(({ account, quota }) => !isSharedQuotaExhausted(quota, threshold, now, this.useOverage(account)));
+      .filter(({ quota }) => !allowOverage || hasUsableOverageCredits(quota))
+      .filter(({ account, quota }) => !isSharedQuotaExhausted(quota, threshold, now, allowOverage || this.useOverage(account)));
     const eligible = available.filter(
-      ({ account, quota }) => !isQuotaExhausted(quota, family, threshold, now, this.useOverage(account)),
+      ({ account, quota }) => !isQuotaExhausted(quota, family, threshold, now, allowOverage || this.useOverage(account)),
     );
     const unattempted = eligible.filter(
       ({ account }) =>

@@ -23,6 +23,9 @@ export const UPSTREAM_KINDS = [
 ] as const;
 export type UpstreamKind = (typeof UPSTREAM_KINDS)[number];
 
+/** Chain entry for ChatGPT/Codex overage credits (separate from the included 7d window). */
+export const CHATGPT_OVERAGE_ENTRY = "chatgpt-oauth:overage";
+
 /** Key labels double as chain entries and model-map keys (`<kind>:<label>`). */
 export const KEY_LABEL = /^[A-Za-z0-9._-]+$/u;
 
@@ -63,6 +66,7 @@ export function entryTitle(
   entry: string,
   accounts: ReadonlyArray<Pick<Account, "id" | "label" | "provider" | "kind" | "baseUrl">>,
 ): string {
+  if (entry === CHATGPT_OVERAGE_ENTRY) return "ChatGPT credits";
   const account = accounts.find(({ id }) => id === entry);
   if (account !== undefined) return upstreamTitle(upstreamKind(account), account.label);
   const split = entry.indexOf(":");

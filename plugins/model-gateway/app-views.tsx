@@ -3243,9 +3243,7 @@ function SortableThreadChainRow({
   const multiAccount = option.accounts.length > 1;
   const grantHint = option.billing === "api" && option.accounts.length === 1 && option.accounts[0]!.utilization !== null
     ? option.accounts[0]!.label
-    : option.billing === "subscription" && option.accounts.length === 1 && option.accounts[0]!.label.includes(" · ")
-      ? option.accounts[0]!.label.slice(option.accounts[0]!.label.indexOf(" · ") + 3)
-      : null;
+    : null;
   const allDead = option.accounts.length > 0 && option.accounts.every((a) =>
     a.status === "exhausted" || a.status === "held" || a.status === "error" || a.status === "disabled");
 
