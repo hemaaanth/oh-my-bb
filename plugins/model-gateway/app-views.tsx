@@ -3498,10 +3498,10 @@ export function ThreadChainHeaderAction() {
         }
         onClick={() => setOpen((value) => !value)}
         className={cn(
-          "inline-flex h-7 items-center gap-1.5 rounded-md border px-2 text-xs transition-colors",
+          "inline-flex h-7 items-center justify-center gap-1.5 rounded-md border text-xs transition-colors",
           fallbackActive
-            ? "border-warning/35 bg-warning/10 text-foreground hover:bg-warning/15"
-            : "border-transparent text-muted-foreground hover:bg-muted/60 hover:text-foreground",
+            ? "border-warning/35 bg-warning/10 px-2 text-foreground hover:bg-warning/15"
+            : "w-7 border-transparent text-muted-foreground hover:bg-muted/60 hover:text-foreground",
         )}
       >
         {fallbackActive && activeOption !== null ? (
@@ -3515,10 +3515,7 @@ export function ThreadChainHeaderAction() {
             ) : null}
           </>
         ) : (
-          <>
-            <Icon name="model-gateway/gateway" className="size-3.5 shrink-0" />
-            {data.custom ? <span className="size-1.5 rounded-full bg-primary" aria-hidden="true" /> : null}
-          </>
+          <Icon name="model-gateway/gateway" className="size-4 shrink-0" />
         )}
       </button>
 
