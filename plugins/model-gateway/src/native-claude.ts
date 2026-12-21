@@ -11,7 +11,9 @@ import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 
 const MAX_REQUEST = 8 * 1024 * 1024;
-const MAX_OUTPUT = 1024 * 1024;
+// `--verbose` echoes replayed history frames on stdout; size the cap to match MAX_REQUEST.
+const MAX_OUTPUT = MAX_REQUEST * 4;
+const MAX_REPLAY_FRAME = MAX_REQUEST;
 const MAX_FRAME = 1024 * 1024;
 const TIMEOUT_MS = 60_000;
 const MCP_PREFIX = "mcp__gateway__";
@@ -274,7 +276,7 @@ export async function prepareNativeClaude(input: NativeClaudeInput): Promise<Nat
     const reader = createInterface({ input: child.stdout!, crlfDelay: Infinity });
     const acknowledgements: Array<{ resolve: () => void; reject: (error: NativeClaudeError) => void }> = [];
     reader.on("line", line => {
-      if (line.length > MAX_FRAME) { rejectCapture(new NativeClaudeError("Claude Code frame exceeded the transport limit.")); stop(); return; }
+      if (line.length > MAX_REPLAY_FRAME) { rejectCapture(new NativeClaudeError("Claude Code frame exceeded the transport limit.")); stop(); return; }
       try {
         const event = JSON.parse(line);
         if (event.type === "result" && acknowledgements.length > 0) {

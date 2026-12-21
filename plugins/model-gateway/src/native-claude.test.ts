@@ -198,4 +198,24 @@ describe("native Claude Code request construction", () => {
     setTimeout(() => controller.abort(), 100);
     await expect(pending).rejects.toBeDefined();
   });
+
+  it("allows verbose history replay output above 1 MB for long threads", async () => {
+    const chunk = "echo-verbose-replay " + "x".repeat(600_000);
+    const messages = [
+      { role: "user", content: [{ type: "text", text: chunk }] },
+      { role: "assistant", content: [{ type: "text", text: "ack 1" }] },
+      { role: "user", content: [{ type: "text", text: chunk }] },
+      { role: "assistant", content: [{ type: "text", text: "ack 2" }] },
+      { role: "user", content: [{ type: "text", text: "continue" }] },
+    ];
+    const native = await prepareNativeClaude({
+      body: encode({ ...body, messages }),
+      model,
+      streaming: true,
+      command,
+      signal: new AbortController().signal,
+    });
+    const sent = JSON.parse(new TextDecoder().decode(native.body));
+    expect(sent.messages.length).toBeGreaterThanOrEqual(5);
+  });
 });

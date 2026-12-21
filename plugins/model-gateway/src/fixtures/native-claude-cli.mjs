@@ -17,6 +17,9 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
     process.exit(0);
   }
   if (frame.shouldQuery === false) {
+    if (JSON.stringify(frame.message).includes("echo-verbose-replay")) {
+      process.stdout.write(JSON.stringify({ type: "user", message: frame.message }) + "\n");
+    }
     process.stdout.write(JSON.stringify({ type: "result", num_turns: 0, is_error: JSON.stringify(frame.message).includes("reject-native-replay") }) + "\n");
     continue;
   }
