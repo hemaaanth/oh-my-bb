@@ -91,6 +91,7 @@ function summary(account: CodexDeviceAccount): AccountSummary {
     },
     limitWindows: [],
     resetCredits: null,
+    overageCredits: null,
     apiCreditBenefit: null,
     observedAt: null,
     heldUntil: null,

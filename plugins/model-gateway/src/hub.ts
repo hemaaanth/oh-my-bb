@@ -159,6 +159,8 @@ const DROPPED_RESPONSE_HEADERS = new Set([
 
 export interface HubSettings {
   allowClaudeOAuthAcrossHarnesses?: boolean;
+  openaiCreditReserveUsd?: number;
+  useCodexOverageCredits?: boolean;
   anthropicUpstreamBaseUrl: string;
   codexUpstreamBaseUrl: string;
   switchThreshold: number;
@@ -904,11 +906,12 @@ export class AccountPoolHub {
       for (const account of accounts) {
         const quota = this.options.quotas.get(account.id);
         if (quota.error !== null) continue;
+        const useOverage = this.useOverage(account);
         const until = Math.max(
           this.options.routes.holdUntil(account.id) ?? 0,
           quota.heldUntil ?? 0,
-          isSharedQuotaExhausted(quota, threshold, now) ||
-            isQuotaExhausted(quota, family, threshold, now)
+          isSharedQuotaExhausted(quota, threshold, now, useOverage) ||
+            isQuotaExhausted(quota, family, threshold, now, useOverage)
             ? (exhaustedUntil(quota, family, threshold, now)?.resetAt ?? Infinity)
             : 0,
         );
@@ -1049,6 +1052,25 @@ export class AccountPoolHub {
     }
   }
 
+  private useOverage(account: Account): boolean {
+    return (
+      account.provider === "codex" &&
+      account.kind === "oauth" &&
+      this.options.getSettings().useCodexOverageCredits === true
+    );
+  }
+
+  private isOpenAiCreditReserved(account: Account, now: number): boolean {
+    const reserve = this.options.getSettings().openaiCreditReserveUsd ?? 0;
+    if (reserve <= 0 || !supportsOpenAiCredits(account)) return false;
+    const snapshot = this.options.quotas.creditSnapshot(account.id);
+    if (snapshot === undefined) return false;
+    const remaining = snapshot.grants
+      .filter((grant) => grant.expiresAt === null || grant.expiresAt > now)
+      .reduce((sum, grant) => sum + grant.remainingUsd, 0);
+    return remaining <= reserve;
+  }
+
   async status(): Promise<
     Omit<PoolStatus, "routedThreadsWithoutLocalLogin" | "routing">
   > {
@@ -1079,13 +1101,16 @@ export class AccountPoolHub {
           familyWeekly: quota.familyWeekly,
           limitWindows: quota.limitWindows,
           resetCredits: quota.resetCredits,
+          overageCredits: quota.overageCredits,
           apiCreditBenefit: quota.apiCreditBenefit,
           ...(supportsApiSpend(account) ? { apiSpend: this.apiSpend.get(account.id) ?? null } : {}),
           observedAt: quota.observedAt,
           heldUntil: quota.heldUntil,
           error: quota.error,
           inFlight: this.inFlightByAccount.get(account.id) ?? 0,
-          status: accountStatus(account, quota, settings.switchThreshold, now),
+          status: this.isOpenAiCreditReserved(account, now)
+            ? "exhausted"
+            : accountStatus(account, quota, settings.switchThreshold, now, this.useOverage(account)),
         };
       }),
     };
@@ -2141,14 +2166,15 @@ export class AccountPoolHub {
     const threshold = this.options.getSettings().switchThreshold;
     const available = accounts
       .filter((account) => account.provider === provider && account.enabled)
+      .filter((account) => !this.isOpenAiCreditReserved(account, now))
       .map((account) => ({
         account,
         quota: this.options.quotas.get(account.id),
       }))
       .filter(({ quota }) => quota.error === null)
-      .filter(({ quota }) => !isSharedQuotaExhausted(quota, threshold, now));
+      .filter(({ account, quota }) => !isSharedQuotaExhausted(quota, threshold, now, this.useOverage(account)));
     const eligible = available.filter(
-      ({ quota }) => !isQuotaExhausted(quota, family, threshold, now),
+      ({ account, quota }) => !isQuotaExhausted(quota, family, threshold, now, this.useOverage(account)),
     );
     const unattempted = eligible.filter(
       ({ account }) =>

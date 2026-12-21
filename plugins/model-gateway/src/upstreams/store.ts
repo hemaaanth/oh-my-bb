@@ -627,6 +627,7 @@ const quotaRowSchema = z
     family_weekly_json: z.string(),
     limit_windows_json: z.string(),
     reset_credits_json: z.string(),
+    overage_credits_json: z.string().default("null"),
     api_credit_benefit_json: z.string(),
     observed_at: z.number().int().nullable(),
     held_until: z.number().int().nullable(),
@@ -651,6 +652,7 @@ export const EMPTY_QUOTA: Omit<AccountQuota, "accountId"> = {
   },
   limitWindows: [],
   resetCredits: null,
+  overageCredits: null,
   apiCreditBenefit: null,
   observedAt: null,
   heldUntil: null,
@@ -697,6 +699,7 @@ export class QuotaStore {
       familyWeekly: JSON.parse(row.family_weekly_json),
       limitWindows: JSON.parse(row.limit_windows_json),
       resetCredits: JSON.parse(row.reset_credits_json),
+      overageCredits: JSON.parse(row.overage_credits_json),
       apiCreditBenefit: JSON.parse(row.api_credit_benefit_json),
       observedAt: row.observed_at,
       heldUntil: row.held_until,
@@ -712,9 +715,9 @@ export class QuotaStore {
           account_id, five_hour_utilization, five_hour_reset_at,
           five_hour_status, seven_day_utilization, seven_day_reset_at,
           seven_day_status, representative_claim, bucket_exhaustion_json,
-          family_weekly_json, limit_windows_json, reset_credits_json, api_credit_benefit_json,
+          family_weekly_json, limit_windows_json, reset_credits_json, overage_credits_json, api_credit_benefit_json,
           observed_at, held_until, error
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '{}', ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '{}', ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(account_id) DO UPDATE SET
           five_hour_utilization = excluded.five_hour_utilization,
           five_hour_reset_at = excluded.five_hour_reset_at,
@@ -726,6 +729,7 @@ export class QuotaStore {
           family_weekly_json = excluded.family_weekly_json,
           limit_windows_json = excluded.limit_windows_json,
           reset_credits_json = excluded.reset_credits_json,
+          overage_credits_json = excluded.overage_credits_json,
           api_credit_benefit_json = excluded.api_credit_benefit_json,
           observed_at = excluded.observed_at,
           held_until = excluded.held_until,
@@ -743,6 +747,7 @@ export class QuotaStore {
         JSON.stringify(value.familyWeekly),
         JSON.stringify(value.limitWindows),
         JSON.stringify(value.resetCredits),
+        JSON.stringify(value.overageCredits),
         JSON.stringify(value.apiCreditBenefit),
         value.observedAt,
         value.heldUntil,
@@ -1044,4 +1049,5 @@ export const QUOTA_MIGRATIONS = [
   `ALTER TABLE thread_route ADD COLUMN requested_model TEXT`,
   `ALTER TABLE account_quota ADD COLUMN api_credit_benefit_json TEXT NOT NULL DEFAULT 'null'`,
   `CREATE TABLE api_credit_snapshot (account_id TEXT PRIMARY KEY, snapshot TEXT NOT NULL)`,
+  `ALTER TABLE account_quota ADD COLUMN overage_credits_json TEXT NOT NULL DEFAULT 'null'`,
 ];

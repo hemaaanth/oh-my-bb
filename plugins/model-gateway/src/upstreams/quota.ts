@@ -127,6 +127,7 @@ export function quotaFromHeaders(
     familyWeekly,
     limitWindows: previous.limitWindows,
     resetCredits: previous.resetCredits,
+    overageCredits: previous.overageCredits,
     apiCreditBenefit: previous.apiCreditBenefit,
     observedAt: observed ? now : previous.observedAt,
     heldUntil: previous.heldUntil,
@@ -159,11 +160,19 @@ function activeFamilyWindow(
   );
 }
 
+export function hasUsableOverageCredits(quota: AccountQuota): boolean {
+  const overage = quota.overageCredits;
+  if (overage == null || overage.overageLimitReached) return false;
+  return overage.unlimited || (overage.hasCredits && (overage.balance === null || overage.balance > 0));
+}
+
 export function isSharedQuotaExhausted(
   quota: AccountQuota,
   threshold: number,
   now: number,
+  useOverageCredits = false,
 ): boolean {
+  if (useOverageCredits && hasUsableOverageCredits(quota)) return false;
   return (
     activeWindow(
       quota.fiveHourUtilization,
@@ -210,9 +219,10 @@ export function isQuotaExhausted(
   family: ModelFamily,
   threshold: number,
   now: number,
+  useOverageCredits = false,
 ): boolean {
   return (
-    isSharedQuotaExhausted(quota, threshold, now) ||
+    isSharedQuotaExhausted(quota, threshold, now, useOverageCredits) ||
     activeFamilyWindow(quota.familyWeekly[family], threshold, now)
   );
 }
@@ -248,11 +258,12 @@ export function accountStatus(
   quota: AccountQuota,
   threshold: number,
   now: number,
+  useOverageCredits = false,
 ): AccountSummary["status"] {
   if (!account.enabled) return "disabled";
   if (quota.error !== null) return "error";
   if (quota.heldUntil !== null && quota.heldUntil > now) return "held";
-  if (isSharedQuotaExhausted(quota, threshold, now)) return "exhausted";
+  if (isSharedQuotaExhausted(quota, threshold, now, useOverageCredits)) return "exhausted";
   return "ready";
 }
 

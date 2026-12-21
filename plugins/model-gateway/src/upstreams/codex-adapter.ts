@@ -194,6 +194,15 @@ const usageResponseSchema = z
       })
       .passthrough()
       .nullish(),
+    credits: z
+      .object({
+        has_credits: z.boolean().optional(),
+        unlimited: z.boolean().optional(),
+        overage_limit_reached: z.boolean().optional(),
+        balance: z.union([z.number(), z.string()]).nullish(),
+      })
+      .passthrough()
+      .nullish(),
   })
   .passthrough();
 
@@ -238,6 +247,14 @@ export function codexQuotaFromUsage(
   const parsed = usageResponseSchema.safeParse(payload);
   if (!parsed.success || parsed.data.rate_limit == null) return null;
   const credits = parsed.data.rate_limit_reset_credits;
+  const overage = parsed.data.credits;
+  const parsedBalance =
+    overage?.balance === null || overage?.balance === undefined
+      ? null
+      : (() => {
+          const n = typeof overage.balance === "number" ? overage.balance : Number(overage.balance);
+          return Number.isFinite(n) && n >= 0 ? n : null;
+        })();
   return {
     ...withoutClaudeSlots(previous),
     accountId,
@@ -255,6 +272,15 @@ export function codexQuotaFromUsage(
         : {
             available: credits.available_count,
             usable: credits.applicable_available_count ?? 0,
+          },
+    overageCredits:
+      overage == null
+        ? previous.overageCredits
+        : {
+            hasCredits: overage.has_credits === true,
+            unlimited: overage.unlimited === true,
+            balance: parsedBalance,
+            overageLimitReached: overage.overage_limit_reached === true,
           },
     observedAt: now,
   };

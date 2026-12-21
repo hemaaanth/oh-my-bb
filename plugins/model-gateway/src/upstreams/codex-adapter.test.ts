@@ -25,6 +25,7 @@ function emptyQuota(): AccountQuota {
     },
     limitWindows: [],
     resetCredits: null,
+    overageCredits: null,
     apiCreditBenefit: null,
     observedAt: null,
     heldUntil: null,
@@ -258,5 +259,32 @@ describe("codex header quotas", () => {
         6_000,
       ),
     ).toBe(quota);
+  });
+
+  it("parses ChatGPT overage credits and treats them as usable only when enabled", () => {
+    const quota = codexQuotaFromUsage(
+      ACCOUNT_ID,
+      {
+        rate_limit: {
+          primary_window: { used_percent: 98, reset_after_seconds: 604_800 },
+        },
+        credits: {
+          has_credits: true,
+          unlimited: false,
+          overage_limit_reached: false,
+          balance: "62500",
+        },
+      },
+      emptyQuota(),
+      1_000,
+    );
+    expect(quota?.overageCredits).toEqual({
+      hasCredits: true,
+      unlimited: false,
+      balance: 62500,
+      overageLimitReached: false,
+    });
+    expect(isQuotaExhausted(quota!, "other", 0.98, 1_000, false)).toBe(true);
+    expect(isQuotaExhausted(quota!, "other", 0.98, 1_000, true)).toBe(false);
   });
 });

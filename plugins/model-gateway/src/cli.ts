@@ -115,7 +115,7 @@ const HELP = [
   "  bb gateway account hold <id> --until <+1h|ISO time> | --clear   Test hook: treat the account as exhausted",
   "  bb gateway routing <claude|codex|acp-omp|acp-fx|acp-nanocodex|acp-prime-agent|pi> [--off]",
   "  bb gateway config",
-  "  bb gateway config set <anthropicUpstreamBaseUrl|codexUpstreamBaseUrl|switchThreshold|allowClaudeOAuthAcrossHarnesses|xUsageRefresh|antigravityUsageRefresh> <value>",
+  "  bb gateway config set <anthropicUpstreamBaseUrl|codexUpstreamBaseUrl|switchThreshold|allowClaudeOAuthAcrossHarnesses|xUsageRefresh|antigravityUsageRefresh|openaiCreditReserveUsd|useCodexOverageCredits> <value>",
   "  bb gateway token rotate --machine <id-or-name>",
   "  bb gateway bypass <thread-id> [--off]",
   "  bb gateway doctor",
@@ -330,6 +330,8 @@ function formatConfig(config: AccountPoolConfig): string {
     `allowClaudeOAuthAcrossHarnesses: ${config.allowClaudeOAuthAcrossHarnesses}`,
     `xUsageRefresh: ${config.xUsageRefresh}`,
     `antigravityUsageRefresh: ${config.antigravityUsageRefresh}`,
+    `openaiCreditReserveUsd: ${config.openaiCreditReserveUsd}`,
+    `useCodexOverageCredits: ${config.useCodexOverageCredits}`,
   ].join("\n");
 }
 
@@ -348,9 +350,19 @@ function parseConfigUpdate(
       codexUpstreamBaseUrl: value,
     });
   }
-  if (key === "allowClaudeOAuthAcrossHarnesses" || key === "xUsageRefresh" || key === "antigravityUsageRefresh") {
+  if (
+    key === "allowClaudeOAuthAcrossHarnesses" ||
+    key === "xUsageRefresh" ||
+    key === "antigravityUsageRefresh" ||
+    key === "useCodexOverageCredits"
+  ) {
     if (value !== "true" && value !== "false") throw new Error("Expected true or false.");
     return accountPoolConfigSetInputSchema.parse({ [key]: value === "true" });
+  }
+  if (key === "openaiCreditReserveUsd") {
+    const parsed = Number(value);
+    if (!Number.isFinite(parsed) || parsed < 0) throw new Error("Expected a non-negative dollar amount.");
+    return accountPoolConfigSetInputSchema.parse({ openaiCreditReserveUsd: parsed });
   }
   if (key === "switchThreshold") {
     return accountPoolConfigSetInputSchema.parse({
@@ -572,7 +584,7 @@ export function registerPoolCli(
         name: "config-set",
         summary: "Update one Model Gateway routing configuration value",
         usage:
-          "bb gateway config set <anthropicUpstreamBaseUrl|codexUpstreamBaseUrl|switchThreshold|allowClaudeOAuthAcrossHarnesses|xUsageRefresh|antigravityUsageRefresh> <value>",
+          "bb gateway config set <anthropicUpstreamBaseUrl|codexUpstreamBaseUrl|switchThreshold|allowClaudeOAuthAcrossHarnesses|xUsageRefresh|antigravityUsageRefresh|openaiCreditReserveUsd|useCodexOverageCredits> <value>",
       },
       {
         name: "token-rotate",

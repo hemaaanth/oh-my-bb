@@ -609,13 +609,21 @@ function GatewayAccountPanel({ account, reconnect, startOpen, linkedCredits = []
       : usageSummary(account.subscriptionType, windows.map((window) => window.utilization));
   // Snapshots cached before reset credits existed have no such field.
   const resetCredits = account.resetCredits ?? null;
+  const overageCredits = account.overageCredits ?? null;
+  const overageLabel = overageCredits && overageCredits.balance !== null && overageCredits.balance > 0
+    ? `${Math.round(overageCredits.balance).toLocaleString("en-US")} credits`
+    : null;
+  const footerNote = [
+    resetCredits === null ? null : resetCreditsLabel(resetCredits),
+    overageLabel,
+  ].filter((part): part is string => part !== null).join(" · ");
   const name = snapshot?.organizationName ?? account.email ?? account.label;
   return (
     <UsagePanel name={name} summary={summary} startOpen={startOpen} observedAt={account.observedAt}
       observedLabel={account.error === null ? "Updated" : "Last successful update"}
       icon={account.provider === "claude" ? <GatewayClaudeIcon className="size-4 shrink-0" /> : <GatewayChatGPTIcon className="size-4 shrink-0" />}
-      note={resetCredits === null ? null :
-        <span title="One-off resets that set a usage limit back to zero">{resetCreditsLabel(resetCredits)}</span>}>
+      note={footerNote === "" ? null :
+        <span title="One-off resets and ChatGPT overage credits">{footerNote}</span>}>
       {snapshot ? <div className="mt-1.5 space-y-1">
         <CreditGrantBar grants={grants} account={account.label} title={snapshot.organizationName}
           note={creditSnapshotNote(snapshot)} />
@@ -3196,7 +3204,7 @@ function SortableThreadChainRow({
   const mappedDiff = option.mappedModel !== null && option.mappedModel !== requestedModel
     ? modelDisplayName(option.mappedModel)
     : null;
-  const multiAccount = option.accounts.length > 1;
+  const multiAccount = option.accounts.length > 1 || (option.billing === "api" && option.accounts.some((a) => a.utilization !== null));
   const allDead = option.accounts.length > 0 && option.accounts.every((a) =>
     a.status === "exhausted" || a.status === "held" || a.status === "error" || a.status === "disabled");
 

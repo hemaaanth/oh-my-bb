@@ -45,6 +45,8 @@ export const accountPoolConfigSchema = z
     allowClaudeOAuthAcrossHarnesses: z.boolean().default(false),
     xUsageRefresh: z.boolean().default(false),
     antigravityUsageRefresh: z.boolean().default(false),
+    openaiCreditReserveUsd: z.number().nonnegative().default(0),
+    useCodexOverageCredits: z.boolean().default(false),
     chains: chainsSchema.default(DEFAULT_CHAINS),
     threadChains: threadChainsSchema.default({}),
     modelMap: modelMapSchema.default(DEFAULT_MODEL_MAP),
@@ -63,6 +65,8 @@ export const accountPoolConfigSetInputSchema = z
     allowClaudeOAuthAcrossHarnesses: z.boolean().optional(),
     xUsageRefresh: z.boolean().optional(),
     antigravityUsageRefresh: z.boolean().optional(),
+    openaiCreditReserveUsd: z.number().nonnegative().optional(),
+    useCodexOverageCredits: z.boolean().optional(),
     chains: chainsSchema.optional(),
     threadChains: threadChainsSchema.optional(),
     modelMap: modelMapSchema.optional(),
@@ -148,6 +152,14 @@ export const resetCreditsSchema = z
   .strict();
 
 export type ResetCredits = z.infer<typeof resetCreditsSchema>;
+
+export const overageCreditsSchema = z.object({
+  hasCredits: z.boolean(),
+  unlimited: z.boolean(),
+  balance: z.number().nonnegative().nullable(),
+  overageLimitReached: z.boolean(),
+}).strict();
+export type OverageCredits = z.infer<typeof overageCreditsSchema>;
 
 export const apiCreditGrantSchema = z.object({
   grantedUsd: z.number().nonnegative(), remainingUsd: z.number().nonnegative(), expiresAt: z.number().int().nullable(),
@@ -276,6 +288,7 @@ export const quotaSchema = z
     familyWeekly: familyWeeklySchema,
     limitWindows: z.array(limitWindowSchema),
     resetCredits: resetCreditsSchema.nullable(),
+    overageCredits: overageCreditsSchema.nullable().default(null),
     apiCreditBenefit: apiCreditBenefitSchema.nullable().default(null),
     observedAt: z.number().int().nullable(),
     heldUntil: z.number().int().nullable(),
@@ -297,6 +310,7 @@ export const accountSummarySchema = accountSchema.extend({
   familyWeekly: familyWeeklySchema,
   limitWindows: z.array(limitWindowSchema),
   resetCredits: resetCreditsSchema.nullable(),
+  overageCredits: overageCreditsSchema.nullable().default(null),
   apiCreditBenefit: apiCreditBenefitSchema.nullable().default(null),
   apiSpend: apiSpendSchema.nullable().optional(),
   apiCreditSnapshot: apiCreditSnapshotSchema.optional(),
