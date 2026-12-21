@@ -390,13 +390,10 @@ describe("Model Gateway thread header", () => {
   });
 });
 
-describe("Gateway thread fallback action and overlay", () => {
-  it("moves fallback controls out of the composer into a thread header action and overlay", async () => {
-    expect(app.composerCustomizations.find((item) => item.id === "gateway-fallback")).toBeUndefined();
-    const action = app.threadActions.find((item) => item.id === "gateway-chain");
-    const overlay = app.appOverlays.find((item) => item.id === "gateway-thread-chain");
+describe("Gateway thread fallback popover", () => {
+  it("renders an inline composer fallback button with billing, model, usage, and drag handles", async () => {
+    const action = app.composerCustomizations.find((item) => item.id === "gateway-chain")?.actions?.[0];
     expect(action).toBeDefined();
-    expect(overlay).toBeDefined();
 
     const saved: Array<{ threadId: string; harness: string; entries: string[] | null }> = [];
     const chainPayload = {
@@ -404,10 +401,57 @@ describe("Gateway thread fallback action and overlay", () => {
       entries: ["chatgpt-oauth:*", "responses-compatible-key:openai-api", "claude-oauth:*"],
       defaultEntries: ["chatgpt-oauth:*", "responses-compatible-key:openai-api", "claude-oauth:*"],
       custom: false,
+      requestedModel: "gpt-6.3-astra",
       options: [
-        { entry: "chatgpt-oauth:*", label: "ChatGPT", blocked: null },
-        { entry: "responses-compatible-key:openai-api", label: "openai-api", blocked: null },
-        { entry: "claude-oauth:*", label: "Claude Max", blocked: null },
+        {
+          entry: "chatgpt-oauth:*",
+          label: "ChatGPT",
+          kind: "chatgpt-oauth" as const,
+          billing: "subscription" as const,
+          creditRemainingUsd: null,
+          mappedModel: "gpt-6.3-astra",
+          blocked: null,
+          accounts: [
+            { id: "a1", label: "dalle2@soni.im", provider: "codex" as const, status: "exhausted" as const, utilization: 0.98, utilizationLabel: "98%" },
+          ],
+        },
+        {
+          entry: "responses-compatible-key:openai-api",
+          label: "openai-api",
+          kind: "responses-compatible-key" as const,
+          billing: "api" as const,
+          creditRemainingUsd: 244.67,
+          mappedModel: "gpt-6.3-astra",
+          blocked: null,
+          accounts: [
+            { id: "a2", label: "openai-api", provider: "codex" as const, status: "ready" as const, utilization: null, utilizationLabel: "$244.67" },
+          ],
+        },
+        {
+          entry: "claude-oauth:*",
+          label: "Claude Max",
+          kind: "claude-oauth" as const,
+          billing: "subscription" as const,
+          creditRemainingUsd: null,
+          mappedModel: "claude-opus-5-5",
+          blocked: null,
+          accounts: [
+            { id: "a3", label: "BB", provider: "claude" as const, status: "ready" as const, utilization: 0.87, utilizationLabel: "87%" },
+            { id: "a4", label: "hemanth@goldsky.com", provider: "claude" as const, status: "ready" as const, utilization: 0.27, utilizationLabel: "27%" },
+          ],
+        },
+        {
+          entry: "responses-compatible-key:grok-build-subscription",
+          label: "grok-build-subscription",
+          kind: "responses-compatible-key" as const,
+          billing: "api" as const,
+          creditRemainingUsd: null,
+          mappedModel: "grok-4.7-build-fast",
+          blocked: null,
+          accounts: [
+            { id: "a5", label: "grok-build-subscription", provider: "codex" as const, status: "ready" as const, utilization: null, utilizationLabel: null },
+          ],
+        },
       ],
       route: {
         upstreamKind: "responses-compatible-key",
@@ -417,7 +461,8 @@ describe("Gateway thread fallback action and overlay", () => {
         fallbackCause: null,
       },
     };
-    const slot = renderSlot(overlay!, {}, {
+    const slot = renderSlot(action!, {}, {
+      composer: { scope: { kind: "thread", threadId: "thr_fallback" } },
       rpc: {
         "thread.chain.get": () => chainPayload,
         "thread.chain.set": (input: { threadId: string; harness: string; entries: string[] | null }) => {
@@ -426,11 +471,16 @@ describe("Gateway thread fallback action and overlay", () => {
         },
       } as never,
     });
-    window.dispatchEvent(new CustomEvent("model-gateway:open-thread-chain", { detail: { threadId: "thr_fallback", providerId: "codex" } }));
-    await slot.findByText("Thread fallback chain");
-    expect(slot.getByText(/Fallback active:/)).toBeTruthy();
+    const trigger = await slot.findByRole("button", { name: "Fallback: 6.3-Astra" });
+    expect(trigger.textContent).toContain("API");
+    fireEvent.click(trigger);
+    await slot.findByRole("dialog", { name: "Thread fallback order" });
+    expect(slot.getByText("$244.67 API")).toBeTruthy();
+    expect(slot.getByText("Opus 5.5")).toBeTruthy();
+    expect(slot.getByText("hemanth@goldsky.com")).toBeTruthy();
+    expect(slot.getByRole("button", { name: "Drag to reorder ChatGPT" })).toBeTruthy();
+    expect(slot.getByText("grok-build-subscription")).toBeTruthy();
     fireEvent.click(slot.getByRole("button", { name: "Remove openai-api" }));
-    fireEvent.click(slot.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(saved).toEqual([{
       threadId: "thr_fallback",
       harness: "codex",

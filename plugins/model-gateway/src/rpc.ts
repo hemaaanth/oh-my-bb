@@ -33,10 +33,13 @@ import {
 
 import {
   autoLadder,
+  chainEntryBlock,
   chainEntryOptions,
   entryTitle,
+  expandChain,
   chainEntrySchema,
   harnessSchema,
+  mapModel,
   modelMapKeySchema,
   upstreamKind,
   upstreamKindSchema,
@@ -317,12 +320,29 @@ export const accountPoolRpcContract = defineRpcContract({
         entries: z.array(chainEntrySchema),
         defaultEntries: z.array(chainEntrySchema),
         custom: z.boolean(),
+        requestedModel: z.string().nullable(),
         options: z.array(
           z
             .object({
               entry: chainEntrySchema,
               label: z.string(),
+              kind: upstreamKindSchema.nullable(),
+              billing: z.enum(["subscription", "api"]),
+              creditRemainingUsd: z.number().nullable(),
+              mappedModel: z.string().nullable(),
               blocked: z.string().nullable(),
+              accounts: z.array(
+                z
+                  .object({
+                    id: z.string(),
+                    label: z.string(),
+                    provider: z.enum(["claude", "codex"]),
+                    status: z.enum(["disabled", "ready", "held", "exhausted", "error"]),
+                    utilization: z.number().nullable(),
+                    utilizationLabel: z.string().nullable(),
+                  })
+                  .strict(),
+              ),
             })
             .strict(),
         ),
@@ -548,20 +568,97 @@ export function createRpcHandlers(
         (parsedProvider?.success ? parsedProvider.data : null);
       if (harness === null) return null;
       const accounts = await operations.list();
-      const allOptions = chainEntryOptions(
-        current.chains,
-        accounts,
-        current.allowClaudeOAuthAcrossHarnesses,
-      );
       const own = current.threadChains[threadId];
       const defaultEntries = [...current.chains[harness]];
       const entries = own !== undefined && own.harness === harness ? [...own.entries] : defaultEntries;
+      const requestedModel = route?.requestedModel ?? route?.model ?? null;
+      const now = Date.now();
+
+      // Build candidate list: active entries + pool wildcards that have enabled accounts + every named API key account + individual OAuth accounts when >1 exist.
+      const enabled = accounts.filter((account) => account.enabled);
+      const candidateEntries = new Set<string>(entries);
+      if (enabled.some((a) => upstreamKind(a) === "chatgpt-oauth")) candidateEntries.add("chatgpt-oauth:*");
+      if (enabled.some((a) => upstreamKind(a) === "claude-oauth")) candidateEntries.add("claude-oauth:*");
+      for (const account of enabled) {
+        const k = upstreamKind(account);
+        if (k === "chatgpt-oauth" || k === "claude-oauth") continue;
+        candidateEntries.add(`${k}:${account.label}`);
+      }
+      const peakUtil = (account: (typeof accounts)[number]): number | null => {
+        const vals = [
+          account.fiveHourUtilization,
+          account.sevenDayUtilization,
+          ...account.limitWindows.map((w) => w.utilization),
+        ].filter((v): v is number => v !== null);
+        return vals.length === 0 ? null : Math.max(...vals);
+      };
+      const remainingCredit = (account: (typeof accounts)[number]): number | null => {
+        if (account.apiCreditSnapshot !== undefined) {
+          const active = account.apiCreditSnapshot.grants.filter(
+            (g) => g.expiresAt === null || g.expiresAt > now,
+          );
+          if (active.length > 0) return Math.round(active.reduce((sum, g) => sum + g.remainingUsd, 0) * 100) / 100;
+        }
+        if (account.apiSpend?.balanceUsd != null) return Math.round(account.apiSpend.balanceUsd * 100) / 100;
+        if (account.apiCreditBenefit?.remainingUsd != null) return Math.round(account.apiCreditBenefit.remainingUsd * 100) / 100;
+        return null;
+      };
+      const accountsById = new Map(accounts.map((account) => [account.id, account]));
+      const options = [...candidateEntries].map((entry) => {
+        const matched = (expandChain([entry], accounts)[0] ?? [])
+          .map((account) => accountsById.get(account.id))
+          .filter((account): account is (typeof accounts)[number] => account !== undefined);
+        const first = matched[0];
+        const parsedKind = entry.includes(":") ? upstreamKindSchema.safeParse(entry.slice(0, entry.indexOf(":"))) : null;
+        const kind = first !== undefined ? upstreamKind(first) : (parsedKind?.success ? parsedKind.data : null);
+        const billing: "subscription" | "api" =
+          kind === "chatgpt-oauth" || kind === "claude-oauth" ? "subscription" : "api";
+        const credits = matched.map(remainingCredit).filter((v): v is number => v !== null);
+        const creditRemainingUsd = credits.length === 0 ? null : Math.round(credits.reduce((a, b) => a + b, 0) * 100) / 100;
+        const mappedModel = requestedModel === null
+          ? null
+          : first !== undefined
+            ? (mapModel(current.modelMap, first, requestedModel) ?? requestedModel)
+            : kind !== null
+              ? (mapModel(current.modelMap, kind, requestedModel) ?? requestedModel)
+              : requestedModel;
+        return {
+          entry,
+          label: entryTitle(entry, accounts),
+          kind,
+          billing,
+          creditRemainingUsd,
+          mappedModel,
+          blocked: chainEntryBlock(entry, harness, accounts, current.allowClaudeOAuthAcrossHarnesses),
+          accounts: matched.map((account) => {
+            const util = peakUtil(account);
+            const credit = remainingCredit(account);
+            const utilizationLabel = util !== null
+              ? `${Math.round(util * 100)}%`
+              : credit !== null
+                ? `$${credit.toFixed(2)}`
+                : account.status === "error"
+                  ? "Error"
+                  : null;
+            return {
+              id: account.id,
+              label: account.email ?? account.label,
+              provider: account.provider,
+              status: account.status,
+              utilization: util,
+              utilizationLabel,
+            };
+          }),
+        };
+      });
+
       return {
         harness,
         entries,
         defaultEntries,
         custom: own !== undefined && own.harness === harness,
-        options: allOptions[harness],
+        requestedModel,
+        options,
         route:
           route === null
             ? null
