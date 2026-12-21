@@ -137,12 +137,19 @@ it('escapes bbworkloads.slice via systemd-run when launching browser/display dae
  expect(run({systemdRun:null})).toEqual([['/opt/brave',['--flag']]]);
  expect(run({platform:'darwin'})).toEqual([['/opt/brave',['--flag']]]);
 });
+it.each(['control','watch'])('refuses the entire shared display before focus or lookup (%s)',mode=>{
+ const desktopOp=source.slice(source.indexOf('  if (op === "desktop") {'),source.indexOf('  if (![\'show\','));
+ expect(()=>runInNewContext(`(function(){const op="desktop";${desktopOp}})()`,{
+  args:mode==='watch'?['desktop','--watch']:['desktop'],plannedIdentity:()=>({backend:'native',thread:'thr_a',shared:true}),
+  fail:(m:string)=>{throw Error(m)},
+ })).toThrow('only supports the thread');
+});
 it('raises the calling thread window on private displays during thread desktop',()=>{
  const desktopOp=source.slice(source.indexOf('  if (op === "desktop") {'),source.indexOf('  if (![\'show\','));
  const cdpOps:string[]=[];
  const printed:string[]=[];
  runInNewContext(`(function(){const op="desktop",args=["desktop"];${desktopOp}})()`,{
-  plannedIdentity:()=>({backend:'native',thread:'thr_a'}),
+  plannedIdentity:()=>({backend:'native',thread:'thr_a',binding:{kind:'temporary'}}),
   withNativeBrowser:(_:unknown,launch:boolean,f:(b:unknown)=>unknown)=>{expect(launch).toBe(false);return f({pid:10,placement:'private',display:{name:':99',authority:'/a',vncSocket:'/tmp/s',pid:11,start:1}});},
   privateDisplayLive:(b:any)=>b.display,
   existsSync:()=>true,threadHoldPath:()=>'/hold',

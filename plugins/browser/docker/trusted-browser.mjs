@@ -2818,7 +2818,7 @@ let step = 'connect';
 `;
 function threadCdp(identity, browser, op, extra = {}) {
   const result = spawnSync(nodeRuntime(), ["-e", THREAD_CDP], {
-    input: JSON.stringify({ port: browser.port, op, record: readThreadRecord(identity), privateDisplay:browser.placement==="private", ...extra }),
+    input: JSON.stringify({ port: browser.port, op, record: readThreadRecord(identity), privateDisplay:browser.placement==="private" && (!identity.shared || (op==="ensure" || op==="new") && !sharedNativeHandoff(identity)), ...extra }),
     encoding: "utf8", timeout: 20_000, maxBuffer: 1024 * 1024,
   });
   if (result.status !== 0) fail(`could not manage this thread's browser window (${firstLine(result.stderr) || "timed out"}); no other window was selected`);
@@ -2986,6 +2986,8 @@ function threadCommand(args) {
     if (args.length > 2 || (args[1] && args[1] !== "--watch")) fail("usage: bb-browser thread desktop [--watch]");
     const identity = plannedIdentity();
     if (identity.backend !== "native") fail("thread desktop is for the native browser on a private display");
+    // A project profile can acquire another window after the viewer connects.
+    if (identity.shared || identity.binding?.kind !== "temporary") fail("a shared native profile only supports the thread's page viewer");
     return withNativeBrowser(identity, false, browser => {
       const display = privateDisplayLive(browser);
       if (!display) fail(identity.thread?"Thread private desktop unavailable; open this browser first":"the browser runs on this host's own desktop; open the browser workspace there");
