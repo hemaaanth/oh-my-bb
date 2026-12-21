@@ -3144,16 +3144,40 @@ type ThreadChainData = {
 };
 
 
+const FRIENDLY_ENTRY_LABELS: Record<string, string> = {
+  "openai-api": "OpenAI API",
+  "grok-build-subscription": "Grok Build",
+  "cursor-subscription": "Cursor",
+  "monthly-api-credits": "Claude API credits",
+};
+
+function friendlyEntryName(option: Pick<ThreadChainOptionInfo, "entry" | "label" | "kind" | "accounts">): string {
+  const direct = FRIENDLY_ENTRY_LABELS[option.label];
+  if (direct !== undefined) return direct;
+  // Individual OAuth account entry (UUID): prefer email when available.
+  if ((option.kind === "claude-oauth" || option.kind === "chatgpt-oauth") && !option.entry.endsWith(":*") && option.accounts.length === 1) {
+    return option.accounts[0]!.label;
+  }
+  if (/^[a-z0-9-]+$/u.test(option.label) && !option.label.includes("@")) {
+    return option.label
+      .split("-")
+      .filter(Boolean)
+      .map((part) => part[0]!.toUpperCase() + part.slice(1))
+      .join(" ");
+  }
+  return option.label;
+}
+
 function ChainEntryIcon({ option, className = "size-3.5 shrink-0" }: {
   option: Pick<ThreadChainOptionInfo, "entry" | "label" | "kind">;
   className?: string;
 }) {
-  const lower = `${option.entry} ${option.label}`.toLowerCase();
-  if (lower.includes("grok") || lower.includes("cursor")) return <GatewayGrokIcon className={className} />;
-  if (option.kind === "claude-oauth" || option.kind === "claude-key" || lower.includes("claude") || lower.includes("anthropic")) {
+  const label = option.label.toLowerCase();
+  if (label.includes("grok")) return <GatewayGrokIcon className={className} />;
+  if (option.kind === "claude-oauth" || option.kind === "claude-key" || label === "monthly-api-credits") {
     return <GatewayClaudeIcon className={className} />;
   }
-  if (option.kind === "chatgpt-oauth" || lower.includes("openai") || lower.includes("chatgpt")) {
+  if (option.kind === "chatgpt-oauth" || label === "openai-api") {
     return <GatewayChatGPTIcon className={className} />;
   }
   return <Icon name="model-gateway/gateway" className={cn(className, "text-muted-foreground")} />;
@@ -3189,6 +3213,7 @@ function SortableThreadChainRow({
   active,
   canRemove,
   saving,
+  onSplit,
   onRemove,
 }: {
   option: ThreadChainOptionInfo;
@@ -3196,11 +3221,13 @@ function SortableThreadChainRow({
   active: boolean;
   canRemove: boolean;
   saving: boolean;
+  onSplit?: () => void;
   onRemove: () => void;
 }) {
   const sortable = useSortable({ id: option.entry });
   const style = { transform: CSS.Translate.toString(sortable.transform), transition: sortable.transition };
   const metric = compactMetric(option);
+  const displayName = friendlyEntryName(option);
   const mappedDiff = option.mappedModel !== null && option.mappedModel !== requestedModel
     ? modelDisplayName(option.mappedModel)
     : null;
@@ -3233,12 +3260,23 @@ function SortableThreadChainRow({
         </button>
         <ChainEntryIcon option={option} className="size-3.5 shrink-0" />
         <span className="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
-          {option.label}
+          {displayName}
           {mappedDiff === null ? null : (
             <span className="ml-1 font-normal text-muted-foreground">· {mappedDiff}</span>
           )}
         </span>
         {active ? <span className="size-1.5 shrink-0 rounded-full bg-success" title="Active" /> : null}
+        {onSplit === undefined ? null : (
+          <button
+            type="button"
+            disabled={saving}
+            onClick={onSplit}
+            title="Split into individual accounts so you can reorder them separately"
+            className="shrink-0 rounded px-1 py-0.5 text-2xs text-muted-foreground hover:bg-muted hover:text-foreground"
+          >
+            Split
+          </button>
+        )}
         {metric.utilization !== null ? (
           <span aria-hidden="true" className="h-1 w-9 shrink-0 overflow-hidden rounded-full bg-muted">
             <UsageFill used={usagePercent(metric.utilization)} />
@@ -3509,17 +3547,36 @@ export function ThreadChainHeaderAction() {
           >
             <SortableContext items={entries} strategy={verticalListSortingStrategy}>
               <ul className="divide-y divide-border/50">
-                {entries.map((entry, index) => (
-                  <SortableThreadChainRow
-                    key={entry}
-                    option={optionFor(entry)}
-                    requestedModel={data.requestedModel}
-                    active={data.route !== null && data.route.chainIndex === index}
-                    canRemove={entries.length > 1}
-                    saving={saving}
-                    onRemove={() => void persist(entries.filter((item) => item !== entry))}
-                  />
-                ))}
+                {entries.map((entry, index) => {
+                  const option = optionFor(entry);
+                  const canSplit =
+                    entry.endsWith(":*") &&
+                    option.accounts.length > 1 &&
+                    option.accounts.every((a) => !a.id.includes(":grant:"));
+                  return (
+                    <SortableThreadChainRow
+                      key={entry}
+                      option={option}
+                      requestedModel={data.requestedModel}
+                      active={data.route !== null && data.route.chainIndex === index}
+                      canRemove={entries.length > 1}
+                      saving={saving}
+                      onSplit={
+                        canSplit
+                          ? () => {
+                              const ids = option.accounts
+                                .map((a) => a.id)
+                                .filter((id) => !entries.includes(id));
+                              const next = [...entries];
+                              next.splice(index, 1, ...ids);
+                              if (next.length > 0) void persist(next);
+                            }
+                          : undefined
+                      }
+                      onRemove={() => void persist(entries.filter((item) => item !== entry))}
+                    />
+                  );
+                })}
               </ul>
             </SortableContext>
           </DndContext>
@@ -3544,13 +3601,15 @@ export function ThreadChainHeaderAction() {
                     <SelectItem key={option.entry} value={option.entry} className="text-xs">
                       <span className="inline-flex items-center gap-1.5">
                         <ChainEntryIcon option={option} className="size-3 shrink-0" />
-                        <span>{option.label}</span>
+                        <span>{friendlyEntryName(option)}</span>
                         <span className="text-muted-foreground">
                           {option.billing === "api"
                             ? option.creditRemainingUsd !== null
                               ? `· ${usd(option.creditRemainingUsd)}`
                               : "· API"
-                            : "· Sub"}
+                            : option.accounts.length === 1 && option.accounts[0]?.utilizationLabel
+                              ? `· ${option.accounts[0].utilizationLabel}`
+                              : "· Sub"}
                         </span>
                       </span>
                     </SelectItem>

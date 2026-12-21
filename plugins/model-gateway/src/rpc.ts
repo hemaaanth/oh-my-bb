@@ -578,7 +578,15 @@ export function createRpcHandlers(
       const enabled = accounts.filter((account) => account.enabled);
       const candidateEntries = new Set<string>(entries);
       if (enabled.some((a) => upstreamKind(a) === "chatgpt-oauth")) candidateEntries.add("chatgpt-oauth:*");
-      if (enabled.some((a) => upstreamKind(a) === "claude-oauth")) candidateEntries.add("claude-oauth:*");
+      const claudeOAuth = enabled.filter((a) => upstreamKind(a) === "claude-oauth");
+      if (claudeOAuth.length > 0) candidateEntries.add("claude-oauth:*");
+      if (claudeOAuth.length > 1) {
+        for (const account of claudeOAuth) candidateEntries.add(account.id);
+      }
+      const chatgptOAuth = enabled.filter((a) => upstreamKind(a) === "chatgpt-oauth");
+      if (chatgptOAuth.length > 1) {
+        for (const account of chatgptOAuth) candidateEntries.add(account.id);
+      }
       for (const account of enabled) {
         const k = upstreamKind(account);
         if (k === "chatgpt-oauth" || k === "claude-oauth") continue;
@@ -612,7 +620,11 @@ export function createRpcHandlers(
         const parsedKind = entry.includes(":") ? upstreamKindSchema.safeParse(entry.slice(0, entry.indexOf(":"))) : null;
         const kind = first !== undefined ? upstreamKind(first) : (parsedKind?.success ? parsedKind.data : null);
         const billing: "subscription" | "api" =
-          kind === "chatgpt-oauth" || kind === "claude-oauth" ? "subscription" : "api";
+          kind === "chatgpt-oauth" ||
+          kind === "claude-oauth" ||
+          (first !== undefined && first.label.endsWith("-subscription"))
+            ? "subscription"
+            : "api";
         const credits = matched.map(remainingCredit).filter((v): v is number => v !== null);
         const creditRemainingUsd = credits.length === 0 ? null : Math.round(credits.reduce((a, b) => a + b, 0) * 100) / 100;
         const mappedModel = requestedModel === null
