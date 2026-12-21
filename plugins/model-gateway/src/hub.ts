@@ -814,6 +814,17 @@ export class AccountPoolHub {
     }
   }
 
+  private maybeRefreshActiveOpenAiCredits(account: Account): void {
+    const now = this.options.now();
+    const last = this.lastUsageRefreshAt.get(account.id) ?? 0;
+    if (now - last < 30_000 || this.usageRefreshes.has(account.id)) return;
+    this.lastUsageRefreshAt.set(account.id, now);
+    const task = this.refreshOpenAiCredits(account)
+      .catch(() => undefined)
+      .finally(() => this.usageRefreshes.delete(account.id));
+    this.usageRefreshes.set(account.id, task);
+  }
+
   private async refreshOpenAiCredits(account: Account): Promise<void> {
     const secret = await this.options.accounts.readSecret(account.id);
     if (secret.kind !== "api-key" || secret.billingSessionKey === undefined) return;
@@ -1232,8 +1243,16 @@ export class AccountPoolHub {
         for (const accounts of candidateGroups(entries[index] ?? [])) {
           const first = accounts[0];
           if (first === undefined) continue;
-          // Once on fallback, tool results stay with the provider that emitted the tools.
-          if (loopAccount && this.capacityProvider(first) !== this.capacityProvider(loopAccount)) continue;
+          // Once on fallback, tool results stay with the provider that emitted the tools —
+          // unless that fallback is out of credit/exhausted, in which case auto-heal forward.
+          const loopExhausted =
+            loopAccount !== undefined &&
+            (rejected.has(loopAccount.id) || this.isOpenAiCreditReserved(loopAccount, now));
+          if (
+            loopAccount &&
+            this.capacityProvider(first) !== this.capacityProvider(loopAccount) &&
+            !(loopExhausted && index > boundIndex)
+          ) continue;
           const upstream = this.upstreamAdapter(first);
           const kind = upstreamKind(first);
           const cross = upstream.provider !== client.provider;
@@ -1350,6 +1369,9 @@ export class AccountPoolHub {
               modelFor,
               fallbackCause: failure?.cause ?? null,
             });
+          }
+          if (result.account !== null && supportsOpenAiCredits(result.account)) {
+            this.maybeRefreshActiveOpenAiCredits(result.account);
           }
           // A compatible key's own thinking and reasoning go back wrapped (fitReplay).
           return cross ||
@@ -1807,6 +1829,9 @@ export class AccountPoolHub {
             const until = this.options.now() + CREDIT_BENCH_MS;
             this.options.quotas.put({ ...observed, heldUntil: until });
             rejected.set(selected.account.id, until);
+            if (supportsOpenAiCredits(selected.account)) {
+              void this.refreshOpenAiCredits(selected.account).catch(() => undefined);
+            }
             failure = {
               status: 429,
               message:
