@@ -7,7 +7,7 @@ import {
   messagesToResponses,
   responsesToMessages,
 } from "./index.js";
-import { decodeThinkingEnvelope } from "./reasoning-envelope.js";
+import { decodeThinkingEnvelope, encodeThinkingEnvelope } from "./reasoning-envelope.js";
 
 type Rec = Record<string, any>;
 // Synthetic Anthropic-compatible stream: thinking, text, then two tool calls.
@@ -114,6 +114,30 @@ describe("Responses -> Messages request", () => {
     ).body;
     expect(plain).toMatchObject({ temperature: 0.2, top_p: 0.9, max_tokens: 900, tool_choice: { type: "tool", name: "shell", disable_parallel_tool_use: true } });
     expect(plain).not.toHaveProperty("thinking");
+  });
+
+  it("drops empty thinking envelopes instead of replaying blank thinking blocks to Anthropic", () => {
+    const emptySig = encodeThinkingEnvelope({ model: MODEL, thinking: "", signature: "sig_empty" });
+    const fullSig = encodeThinkingEnvelope({ model: MODEL, thinking: "Check files", signature: "sig_full" });
+    const { body }: { body: Rec } = responsesToMessages(
+      {
+        input: [
+          { type: "message", role: "user", content: "hi" },
+          { type: "reasoning", encrypted_content: emptySig },
+          { type: "reasoning", encrypted_content: fullSig },
+          { type: "message", role: "assistant", content: "done" },
+          { type: "message", role: "user", content: "next" },
+        ],
+      },
+      { model: MODEL, stream: true },
+    );
+    expect(body.messages[1]).toEqual({
+      role: "assistant",
+      content: [
+        { type: "thinking", thinking: "Check files", signature: "sig_full" },
+        { type: "text", text: "done" },
+      ],
+    });
   });
 
   it("converts nanocodex additional_tools input items into Messages tools", () => {

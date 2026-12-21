@@ -367,6 +367,24 @@ export function translateFor(
   };
 }
 
+function matchChainEntryIndex(
+  chain: readonly string[],
+  expanded: readonly Account[][],
+  route: Pick<ThreadRoute, "upstreamId" | "chainEntry">,
+): number {
+  if (route.chainEntry != null) {
+    const exact = expanded.findIndex(
+      (entry, index) =>
+        chain[index] === route.chainEntry &&
+        entry.some((account) => account.id === route.upstreamId),
+    );
+    if (exact >= 0) return exact;
+  }
+  return expanded.findIndex((entry) =>
+    entry.some((account) => account.id === route.upstreamId),
+  );
+}
+
 export interface ThreadRouteStatus extends ThreadRoute {
   harness: Harness;
   /** Position of the bound upstream in the harness chain; -1 when it left the chain. */
@@ -705,9 +723,8 @@ export class AccountPoolHub {
     const accounts = await this.options.accounts.list();
     const settings = this.options.getSettings();
     const chain = modelChain(harness, chainFor(settings, harness, threadId), accounts, route.requestedModel ?? null, settings.modelRoutes);
-    const entryIndex = expandChain(chain, accounts).findIndex((entry) =>
-      entry.some((account) => account.id === route.upstreamId),
-    );
+    const expanded = expandChain(chain, accounts);
+    const entryIndex = matchChainEntryIndex(chain, expanded, route);
     const account = accounts.find(({ id }) => id === route.upstreamId);
     return {
       ...route,
@@ -737,11 +754,12 @@ export class AccountPoolHub {
     return (await this.recentRoutes(harness)).filter(({ entryIndex }) => entryIndex > 0);
   }
 
-  /** Clears sticky fallback pinning on one thread so an updated thread chain takes effect on the next user turn. */
+  /** Clears fallback pinning and loop affinity on one thread so an updated thread chain takes effect on the next request. */
   unstickThread(threadId: string): void {
     const route = this.options.routes.get(threadId);
-    if (route !== null && route.stickyUntil !== null) {
-      this.options.routes.put({ ...route, stickyUntil: null });
+    if (route !== null) {
+      this.options.routes.delete(threadId);
+      this.options.onRouteChanged(threadId);
     }
   }
 
@@ -1187,9 +1205,7 @@ export class AccountPoolHub {
     const boundIndex =
       route === null || (route.requestedModel != null && route.requestedModel !== model)
         ? -1
-        : entries.findIndex((accounts) =>
-            accounts.some((account) => account.id === route.upstreamId),
-          );
+        : matchChainEntryIndex(chain, entries, route);
     const rejected = new Map<string, number | null>();
     const modelFor = (account: Account) => this.candidateModel(account, client, fitResponses, model);
     const compactionRequest =
@@ -1357,6 +1373,7 @@ export class AccountPoolHub {
               (path === "/v1/messages" || path === "/v1/responses")) {
             this.bindThread(identity, route, {
               index,
+              chainEntry: chain[index] ?? null,
               boundIndex,
               sticky,
               account: result.account,
@@ -1425,6 +1442,7 @@ export class AccountPoolHub {
     route: ThreadRoute | null,
     served: {
       index: number;
+      chainEntry: string | null;
       boundIndex: number;
       sticky: boolean;
       account: Account;
@@ -1465,6 +1483,7 @@ export class AccountPoolHub {
       usedAt: now,
       model: served.model,
       requestedModel: served.requestedModel,
+      chainEntry: served.chainEntry,
       autoModel: served.auto?.model ?? null,
       autoReason: served.auto?.reason ?? null,
       fallbackCause: recordedCause,

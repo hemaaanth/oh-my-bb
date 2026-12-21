@@ -289,8 +289,8 @@ export function responsesToMessages(
         const envelope = decodeThinkingEnvelope(str(item.encrypted_content));
         if (envelope?.model !== model || (envelope.up ?? ANTHROPIC_REPLAY) !== upstream) break;
         if (envelope.redacted !== undefined) push("assistant", [{ type: "redacted_thinking", data: envelope.redacted }]);
-        else if (envelope.signature !== undefined)
-          push("assistant", [{ type: "thinking", thinking: envelope.thinking ?? "", signature: envelope.signature }]);
+        else if (envelope.signature !== undefined && typeof envelope.thinking === "string" && envelope.thinking.length > 0)
+          push("assistant", [{ type: "thinking", thinking: envelope.thinking, signature: envelope.signature }]);
         break;
       }
       case "function_call":

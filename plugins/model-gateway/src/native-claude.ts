@@ -115,11 +115,13 @@ function prepareHistory(payload: Rec) {
     const content = typeof message.content === "string"
       ? [{ type: "text", text: message.content }] : message.content;
     if (!Array.isArray(content)) throw new NativeClaudeError("Claude history has unsupported content.");
-    return { role: message.role, content: content.map((block: unknown) => {
-      if (!record(block) || block.type !== "tool_use") return block;
+    return { role: message.role, content: content.flatMap((block: unknown) => {
+      if (record(block) && block.type === "thinking" && (typeof block.thinking !== "string" || block.thinking.length === 0))
+        return [];
+      if (!record(block) || block.type !== "tool_use") return [block];
       const name = names.get(String(block.name));
       if (!name) throw new NativeClaudeError(`Historical Claude tool ${String(block.name)} is not declared.`);
-      return { ...block, name };
+      return [{ ...block, name }];
     }) };
   });
   if (history.at(-1)?.role !== "user")
