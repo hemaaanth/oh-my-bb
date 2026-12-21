@@ -120,18 +120,23 @@ it("runs managed machines inside the prepared container and uploads stdin outsid
   const created = await instance.create({ ...context(), key: resource.key, attempt: 1, inputs: {} });
   expect(calls[0]!.body).toMatchObject({ from: "verified" });
   expect(created.resource.runtimeContainer).toBe(true);
+  const createCommands = calls.filter(call => call.url.endsWith("/commands")).map(call => (call.body as { command: string }).command);
+  expect(createCommands[0]).toContain("sudo docker unpause bb-sandbox-runtime >/dev/null 2>&1 || true; sudo docker start bb-sandbox-runtime");
   await created.executor.exec({ command: ["node", "-e", "process.stdout.write('hello')"], stdin: "private-bootstrap", timeoutMs: 1000, signal: context().signal, onOutput: () => {} });
   const upload = calls.find(call => call.url.endsWith("/files"));
   expect(upload?.body).toMatchObject({ content: Buffer.from("private-bootstrap").toString("base64"), encoding: "base64" });
   const command = (calls.at(-1)!.body as { command: string }).command;
-  expect(command).toContain("'docker' 'exec' '-i' '-e' 'IS_SANDBOX=1' 'bb-sandbox-runtime'");
+  expect(command).toMatch(/^sudo docker unpause bb-sandbox-runtime >\/dev\/null 2>&1 \|\| true; chmod 600 .+'docker' 'exec' '-i' '-e' 'IS_SANDBOX=1' 'bb-sandbox-runtime'/);
   expect(command).not.toContain("private-bootstrap");
   expect(command).not.toContain(Buffer.from("private-bootstrap").toString("base64"));
+  await created.executor.exec({ command: ["true"], stdin: "", timeoutMs: 1000, signal: context().signal, onOutput: () => {} });
+  expect((calls.at(-1)!.body as { command: string }).command).toMatch(/^sudo docker unpause bb-sandbox-runtime >\/dev\/null 2>&1 \|\| true; 'sudo' 'docker' 'exec'/);
   // Resource metadata owns the execution format even after the active image changes.
   const legacyConfig = backend();
   const resumed = await legacyConfig.resume!({ ...context(), resource: created.resource });
   expect(resumed.resource.runtimeContainer).toBe(true);
   const resumeCommands = calls.filter(call => call.url.endsWith("/commands")).map(call => (call.body as { command: string }).command);
+  expect(resumeCommands.at(-2)).toContain("sudo docker unpause bb-sandbox-runtime >/dev/null 2>&1 || true; sudo docker start bb-sandbox-runtime");
   expect(resumeCommands.at(-1)).toContain("install-daemon.pid");
   expect(resumeCommands.at(-1)).toContain("/cmdline");
 });

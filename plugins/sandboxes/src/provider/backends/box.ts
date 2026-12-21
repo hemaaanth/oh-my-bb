@@ -4,7 +4,7 @@
  * Allocation-key lookup is not implemented, so uncertain cleanup stays retained.
  */
 import { randomUUID } from "node:crypto";
-import { BOAT_RUNTIME_CONTAINER, BOAT_RUNTIME_ROOT, BoatImageClient } from "../../boat-image.js";
+import { BOAT_RUNTIME_CONTAINER, BOAT_RUNTIME_ROOT, BOAT_START_RUNTIME_COMMAND, BoatImageClient } from "../../boat-image.js";
 import { z } from "zod";
 import type {
   MachineExecutor,
@@ -128,8 +128,9 @@ export function createBoxMachineBackend(
       }
       const argv = managed ? ["sudo", "docker", "exec", "-i", "-e", "IS_SANDBOX=1", BOAT_RUNTIME_CONTAINER, "chroot", BOAT_RUNTIME_ROOT, ...request_.command] : request_.command;
       const shell = toShellCommand(argv, managed ? "" : request_.stdin);
+      const unpause = managed ? `sudo docker unpause ${BOAT_RUNTIME_CONTAINER} >/dev/null 2>&1 || true; ` : "";
       const invocation = managed && request_.stdin.length > 0
-        ? `chmod 600 ${inputPath}; ${shell} <${inputPath}; rc=$?; rm -f ${inputPath}; (exit $rc)` : shell;
+        ? `${unpause}chmod 600 ${inputPath}; ${shell} <${inputPath}; rc=$?; rm -f ${inputPath}; (exit $rc)` : `${unpause}${shell}`;
       const command = `${invocation}; printf '${RC_MARKER}%s' "$?"`;
       const result = commandSchema.parse(
         await request(`/sandboxes/${encodeURIComponent(boxId)}/commands`, {
@@ -237,8 +238,7 @@ export function createBoxMachineBackend(
       await context.checkpoint(resource);
       if (resource.runtimeContainer) {
         await waitUntilRunning(created.sandbox.id);
-        await new BoatImageClient(config.apiKey, AbortSignal.any([context.signal, AbortSignal.timeout(330_000)])).command(created.sandbox.id,
-          `sudo systemctl start docker; for attempt in $(seq 1 150); do sudo docker start ${BOAT_RUNTIME_CONTAINER} >/dev/null 2>&1 && sudo docker exec ${BOAT_RUNTIME_CONTAINER} test -r ${BOAT_RUNTIME_ROOT}/proc/self/stat && exit 0; sleep 2; done; exit 1`);
+        await new BoatImageClient(config.apiKey, AbortSignal.any([context.signal, AbortSignal.timeout(330_000)])).command(created.sandbox.id, BOAT_START_RUNTIME_COMMAND);
       }
       return { resource, executor: executorFor(created.sandbox.id, resource.runtimeContainer) };
     },
@@ -303,8 +303,7 @@ export function createBoxMachineBackend(
       );
       await waitUntilRunning(context.resource.providerSandboxId);
       if (context.resource.runtimeContainer) {
-        await new BoatImageClient(config.apiKey, AbortSignal.any([context.signal, AbortSignal.timeout(330_000)])).command(context.resource.providerSandboxId,
-          `sudo systemctl start docker; for attempt in $(seq 1 150); do sudo docker start ${BOAT_RUNTIME_CONTAINER} >/dev/null 2>&1 && sudo docker exec ${BOAT_RUNTIME_CONTAINER} test -r ${BOAT_RUNTIME_ROOT}/proc/self/stat && exit 0; sleep 2; done; exit 1`);
+        await new BoatImageClient(config.apiKey, AbortSignal.any([context.signal, AbortSignal.timeout(330_000)])).command(context.resource.providerSandboxId, BOAT_START_RUNTIME_COMMAND);
         await new BoatImageClient(config.apiKey, AbortSignal.any([context.signal, AbortSignal.timeout(30_000)])).command(context.resource.providerSandboxId,
           `sudo docker exec ${BOAT_RUNTIME_CONTAINER} chroot ${BOAT_RUNTIME_ROOT} node -e ${shQuote(clearStaleDaemonPids)}`);
       }

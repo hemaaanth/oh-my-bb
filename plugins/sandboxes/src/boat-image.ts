@@ -7,6 +7,8 @@ import { shQuote } from "./provider/backends/shell-exec.js";
 
 export const BOAT_RUNTIME_CONTAINER = "bb-sandbox-runtime";
 export const BOAT_RUNTIME_ROOT = "/bb-runtime";
+/** Unpause before docker start so restored snapshots do not keep the runtime container paused. */
+export const BOAT_START_RUNTIME_COMMAND = `sudo systemctl start docker; for attempt in $(seq 1 150); do sudo docker unpause ${BOAT_RUNTIME_CONTAINER} >/dev/null 2>&1 || true; sudo docker start ${BOAT_RUNTIME_CONTAINER} >/dev/null 2>&1 && sudo docker exec ${BOAT_RUNTIME_CONTAINER} test -r ${BOAT_RUNTIME_ROOT}/proc/self/stat && exit 0; sleep 2; done; exit 1`;
 const sandboxSchema = z.object({ sandbox: z.object({ id: z.string(), state: z.string() }) });
 const journalSchema = z.object({ name: z.string().regex(/^[a-z0-9][a-z0-9-]{0,62}$/), ids: z.array(z.string()), saved: z.boolean(), verified: z.boolean().default(false) });
 
@@ -167,7 +169,7 @@ export async function registerBoatImage(input: {
     }
     log("Restoring a new machine to verify the saved runtime and selected tools");
     const restored = await create(name);
-    await client.command(restored, `sudo systemctl start docker; for attempt in $(seq 1 150); do sudo docker start ${BOAT_RUNTIME_CONTAINER} >/dev/null 2>&1 && sudo docker exec ${BOAT_RUNTIME_CONTAINER} test -r ${BOAT_RUNTIME_ROOT}/proc/self/stat && exit 0; sleep 2; done; exit 1`);
+    await client.command(restored, BOAT_START_RUNTIME_COMMAND);
     // A fresh restore must run the same immutable image, without pulling or reinstalling.
     // Boat may recreate the container from a committed image, changing its reference.
     // Its ordered base layers must still be exactly the image pulled by digest.
