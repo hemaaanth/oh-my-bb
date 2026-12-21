@@ -272,6 +272,11 @@ Sandboxes use the same setup manifest during create, heal and resume. Custom
   pill per grant, a combined percentage, and a countdown to the next expiry.
   Hover a pill for its balance and expiry. Unknown balances show a dash. `account billing-balance-disconnect <id>` removes the Console session. Refresh clears unavailable Billing data without affecting routing.
   Renew with the same command or remove with `account billing-disconnect <id>`.
+  OpenAI API accounts (`https://api.openai.com/v1`) support the same live
+  Billing session flow: pipe a `platform.openai.com` session key (`sess-...`)
+  into `bb gateway account billing-connect <openai-api-id> --key-stdin [--org <org-id>] [--org-name <name>] [--owner <chatgpt-id>]`
+  to poll `/dashboard/billing/credit_grants` on refresh, or remove it with
+  `account billing-disconnect <openai-api-id>`.
 - `bb gateway status --thread <id>` shows the upstream, model, chain entry,
   sticky time, and the Jev pick with its reason.
 

@@ -578,6 +578,37 @@ describe("Model usage footer", () => {
     expect(bar.parentElement?.title).toContain("Personal Organization: $40.00 of $50.00 remaining");
   });
 
+  it("refreshes linked live OpenAI billing accounts and surfaces session errors", async () => {
+    const footer = app.experimentalSidebarFooterItems.find((item) => item.id === "gateway-usage");
+    if (footer?.kind !== "disclosure") throw new Error("Missing Gateway usage disclosure");
+    const owner = account({ provider: "codex", label: "chatgpt", email: "example@example.com" });
+    const key = account({
+      provider: "codex", kind: "api-key", label: "openai-api", email: null,
+      baseUrl: "https://api.openai.com/v1",
+      id: "88888888-8888-4888-8888-888888888888",
+      apiCreditSnapshot: {
+        organizationName: "Personal Organization",
+        ownerAccountId: owner.id,
+        observedAt: Date.now(),
+        source: "billing",
+        error: "OpenAI Billing session expired or rejected (HTTP 401). Renew with bb gateway account billing-connect.",
+        grants: [{ grantedUsd: 200, remainingUsd: 186.77, expiresAt: null }],
+      },
+    });
+    const refreshed: string[] = [];
+    const slot = renderSlot(footer, { dismiss: () => {} }, { rpc: {
+      "account.list": () => [owner, key],
+      "account.refreshUsage": ({ accountId }: { accountId: string }) => {
+        refreshed.push(accountId);
+        return { account: null };
+      },
+    } as never });
+    await slot.findByText("example@example.com");
+    expect(slot.getByRole("alert").textContent).toContain("HTTP 401");
+    fireEvent.click(slot.getByRole("button", { name: "Refresh Gateway usage" }));
+    await waitFor(() => expect(refreshed).toEqual([owner.id, key.id]));
+  });
+
   it("shows Grok and Cursor as one collapsed weekly usage row", async () => {
     const footer = app.experimentalSidebarFooterItems.find((item) => item.id === "gateway-usage");
     if (footer?.kind !== "disclosure") throw new Error("Missing Gateway usage disclosure");

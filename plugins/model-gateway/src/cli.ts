@@ -85,7 +85,7 @@ const HELP = [
   "  bb gateway account add --provider claude --api-key <key> [--label <text>] [--priority <n>]  Unsafe: exposes the key in process arguments.",
   "  printf '%s\\n' \"$KEY\" | bb gateway key add <claude-key|anthropic-compatible-key|responses-compatible-key> --label <label> [--base-url <url>] [--priority <n>] --key-stdin",
   "  bb gateway account list [--json]",
-  "  bb gateway account billing-connect <id> --key-stdin | billing-disconnect <id>",
+  "  bb gateway account billing-connect <id> --key-stdin [--org <org-id>] [--org-name <name>] [--owner <chatgpt-id>] | billing-disconnect <id>",
   "  bb gateway account openai-credit-snapshot <id> <json>",
   "  bb gateway x-usage-snapshot [<json>]",
   "  bb gateway x-usage-refresh",
@@ -258,7 +258,17 @@ function formatAccounts(accounts: readonly AccountSummary[]): string {
         formatReset(account.sevenDayResetAt),
         formatLimitWindows(account.limitWindows),
         formatResetCredits(account.resetCredits),
-        account.apiCreditBenefit == null ? "-" : `${account.apiCreditBenefit.organizationName}: USD ${account.apiCreditBenefit.remainingUsd ?? "?"} remaining / ${account.apiCreditBenefit.monthlyUsd}/month; next ${formatReset(account.apiCreditBenefit.nextGrantAt)}`,
+        account.apiCreditBenefit != null
+          ? `${account.apiCreditBenefit.organizationName}: USD ${account.apiCreditBenefit.remainingUsd ?? "?"} remaining / ${account.apiCreditBenefit.monthlyUsd}/month; next ${formatReset(account.apiCreditBenefit.nextGrantAt)}`
+          : account.apiCreditSnapshot == null
+            ? "-"
+            : (() => {
+                const active = account.apiCreditSnapshot.grants.filter((g) => g.expiresAt === null || g.expiresAt > Date.now());
+                const remaining = active.reduce((sum, g) => sum + g.remainingUsd, 0).toFixed(2);
+                const granted = active.reduce((sum, g) => sum + g.grantedUsd, 0).toFixed(2);
+                const suffix = account.apiCreditSnapshot.error ? ` (${account.apiCreditSnapshot.error})` : "";
+                return `${account.apiCreditSnapshot.organizationName}: USD ${remaining} remaining / ${granted}${suffix}`;
+              })(),
         account.apiSpend === undefined ? "-" : account.apiSpend === null ? "Unavailable" :
           `Team balance: ${account.apiSpend.balanceUsd === null ? "no limit" : `USD ${account.apiSpend.balanceUsd}`}; key spend: USD ${account.apiSpend.keySpentUsd}${account.apiSpend.keyLimitUsd === null ? "" : ` / ${account.apiSpend.keyLimitUsd}`}`,
         ...families.map((family) =>
@@ -466,12 +476,12 @@ export function registerPoolCli(
       },
       {
         name: "account-billing-connect",
-        summary: "Connect a Claude Billing session to read subscription API credits",
-        usage: "bb gateway account billing-connect <id> --key-stdin",
+        summary: "Connect a Claude or OpenAI Billing web session to poll API credit grants",
+        usage: "bb gateway account billing-connect <id> --key-stdin [--org <org-id>] [--org-name <name>] [--owner <chatgpt-id>]",
       },
       { name: "account-billing-balance-connect", summary: "Connect a Console session to read the linked subscription grant balance", usage: "bb gateway account billing-balance-connect <id> --key-stdin" },
       { name: "account-billing-balance-disconnect", summary: "Forget the Console balance session", usage: "bb gateway account billing-balance-disconnect <id>" },
-      { name: "account-billing-disconnect", summary: "Forget a Claude Billing session", usage: "bb gateway account billing-disconnect <id>" },
+      { name: "account-billing-disconnect", summary: "Forget a Claude or OpenAI Billing session", usage: "bb gateway account billing-disconnect <id>" },
       {
         name: "account-list",
         summary: "List pool accounts and observed quota",
@@ -602,11 +612,20 @@ export function registerPoolCli(
         if (argv[0] === "account" && ["billing-connect", "billing-disconnect", "billing-balance-connect", "billing-balance-disconnect"].includes(argv[1] ?? "")) {
           const { id: accountId } = accountIdInputSchema.parse({ id: argv[2] });
           const disconnect = argv[1]!.endsWith("disconnect");
-          const flags = parseFlags(argv.slice(3), ["key-stdin"], ["key"]);
+          const flags = parseFlags(argv.slice(3), ["key-stdin"], ["key", "org", "org-name", "owner"]);
           const key = flags.values.get("key");
-          if (!disconnect && (key === undefined || flags.booleans.has("key-stdin"))) throw new Error("Pipe the Claude sessionKey through --key-stdin using the bb CLI.");
+          if (!disconnect && (key === undefined || flags.booleans.has("key-stdin"))) throw new Error("Pipe the Billing session key through --key-stdin using the bb CLI.");
           if (argv[1]!.startsWith("billing-balance")) await operations.connectBillingBalance(accountId, disconnect ? null : key!);
-          else await operations.connectBilling(accountId, disconnect ? null : key!);
+          else {
+            const organizationId = flags.values.get("org");
+            const organizationName = flags.values.get("org-name");
+            const ownerAccountId = flags.values.get("owner");
+            await operations.connectBilling(accountId, disconnect ? null : key!, {
+              ...(organizationId === undefined ? {} : { organizationId }),
+              ...(organizationName === undefined ? {} : { organizationName }),
+              ...(ownerAccountId === undefined ? {} : { ownerAccountId }),
+            });
+          }
           return { exitCode: 0, stdout: disconnect ? "Billing session removed.\n" : "Subscription API credits connected.\n" };
         }
         if (argv[0] === "grok-build-connect" && argv.length === 1) {

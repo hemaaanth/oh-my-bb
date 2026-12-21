@@ -19,6 +19,11 @@ import { GROK_BUILD_CREDENTIAL, GROK_BUILD_URL, grokBuildHeaders } from "./upstr
 import { CURSOR_COMPOSER_CREDENTIAL, CURSOR_COMPOSER_URL, cursorComposerResponse } from "./upstreams/cursor-composer.js";
 import { fetchApiSpend, supportsApiSpend } from "./upstreams/api-spend.js";
 import {
+  fetchOpenAiCreditGrants,
+  OpenAiBillingSessionError,
+  supportsOpenAiCredits,
+} from "./upstreams/openai-credit-grants.js";
+import {
   createCodexAdapter,
   DEFAULT_CODEX_REFRESH_URL,
   DEFAULT_CODEX_USAGE_URL,
@@ -733,7 +738,9 @@ export class AccountPoolHub {
     const accounts = (await this.options.accounts.list()).filter(
       (account) =>
         account.enabled &&
-        (account.kind === "oauth" || supportsApiSpend(account)) &&
+        (account.kind === "oauth" ||
+          supportsApiSpend(account) ||
+          supportsOpenAiCredits(account)) &&
         (accountId === undefined || account.id === accountId),
     );
     await Promise.all(
@@ -763,7 +770,9 @@ export class AccountPoolHub {
     if (running !== undefined) return running;
     this.lastUsageRefreshAt.set(account.id, now);
     const refresh = (account.kind === "api-key"
-      ? this.refreshApiSpend(account)
+      ? supportsApiSpend(account)
+        ? this.refreshApiSpend(account)
+        : this.refreshOpenAiCredits(account)
       : adapter.refreshUsage!({
         account,
         freshSecret: () =>
@@ -786,6 +795,38 @@ export class AccountPoolHub {
     if (spend !== null) {
       this.apiSpend.set(account.id, spend);
       this.options.onAccountsChanged();
+    }
+  }
+
+  private async refreshOpenAiCredits(account: Account): Promise<void> {
+    const secret = await this.options.accounts.readSecret(account.id);
+    if (secret.kind !== "api-key" || secret.billingSessionKey === undefined) return;
+    const existing = this.options.quotas.creditSnapshot(account.id);
+    try {
+      const grants = await fetchOpenAiCreditGrants(
+        this.options.fetch,
+        secret.billingSessionKey,
+        secret.billingOrganizationId,
+        this.options.now(),
+      );
+      if (grants === null) return;
+      this.options.quotas.putCreditSnapshot(account.id, {
+        organizationName: existing?.organizationName ?? "OpenAI API",
+        ...(existing?.ownerAccountId === undefined ? {} : { ownerAccountId: existing.ownerAccountId }),
+        observedAt: this.options.now(),
+        source: "billing",
+        grants,
+      });
+      this.options.onAccountsChanged();
+    } catch (cause) {
+      if (cause instanceof OpenAiBillingSessionError && existing !== undefined) {
+        this.options.quotas.putCreditSnapshot(account.id, {
+          ...existing,
+          source: "billing",
+          error: cause.message,
+        });
+        this.options.onAccountsChanged();
+      }
     }
   }
 

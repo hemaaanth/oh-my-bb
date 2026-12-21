@@ -588,6 +588,12 @@ function antigravityGroupLabel(name: string): string {
   return /gemini/iu.test(name) ? "Gemini" : "Other";
 }
 
+function creditSnapshotNote(credit: ApiCreditSnapshot): string {
+  if (credit.error !== undefined) return ` · ${credit.error}`;
+  if (credit.source === "billing") return ` · Live billing ${relative(credit.observedAt)}`;
+  return ` · Billing snapshot ${shortDate(credit.observedAt)}`;
+}
+
 function GatewayAccountPanel({ account, reconnect, startOpen, linkedCredits = [] }: {
   account: AccountSummary; reconnect: () => void; startOpen: boolean; linkedCredits?: ApiCreditSnapshot[];
 }) {
@@ -607,9 +613,10 @@ function GatewayAccountPanel({ account, reconnect, startOpen, linkedCredits = []
       icon={account.provider === "claude" ? <GatewayClaudeIcon className="size-4 shrink-0" /> : <GatewayChatGPTIcon className="size-4 shrink-0" />}
       note={resetCredits === null ? null :
         <span title="One-off resets that set a usage limit back to zero">{resetCreditsLabel(resetCredits)}</span>}>
-      {snapshot ? <div className="mt-1.5">
+      {snapshot ? <div className="mt-1.5 space-y-1">
         <CreditGrantBar grants={grants} account={account.label} title={snapshot.organizationName}
-          note={` · Billing snapshot ${shortDate(snapshot.observedAt)}`} />
+          note={creditSnapshotNote(snapshot)} />
+        {snapshot.error === undefined ? null : <p role="alert" className="text-2xs text-destructive-text">{snapshot.error}</p>}
       </div> :
       account.error !== null ? <div className="mt-2 space-y-2">
         <p role="alert" className="break-words text-xs text-destructive-text">
@@ -623,10 +630,13 @@ function GatewayAccountPanel({ account, reconnect, startOpen, linkedCredits = []
         {apiCredits == null ? null : <ApiCreditsBar benefit={apiCredits} account={account.label} />}
       </div>}
       {linkedCredits.length === 0 ? null : <div className="mt-1.5 space-y-1">
-        {linkedCredits.map((credit) => <CreditGrantBar key={credit.organizationName}
-          grants={credit.grants.filter((grant) => grant.expiresAt === null || grant.expiresAt > Date.now())}
-          account={account.label} title={credit.organizationName}
-          note={` · Billing snapshot ${shortDate(credit.observedAt)}`} />)}
+        {linkedCredits.map((credit) => <div key={credit.organizationName} className="space-y-1">
+          <CreditGrantBar
+            grants={credit.grants.filter((grant) => grant.expiresAt === null || grant.expiresAt > Date.now())}
+            account={account.label} title={credit.organizationName}
+            note={creditSnapshotNote(credit)} />
+          {credit.error === undefined ? null : <p role="alert" className="text-2xs text-destructive-text">{credit.error}</p>}
+        </div>)}
       </div>}
     </UsagePanel>
   );
@@ -731,10 +741,13 @@ export function GatewayUsageFooter({ dismiss }: { dismiss: () => void }) {
   }, [load]);
   useRealtime(MODEL_GATEWAY_ACCOUNTS_CHANGED, () => { void load(); });
   async function refresh() {
-    if (refreshing || accounts === null) return;
+    if (refreshing || snapshot === null) return;
     setRefreshing(true);
     try {
-      await Promise.all(accounts.filter((account) => account.kind === "oauth").map((account) => rpc.call("account.refreshUsage", { accountId: account.id })));
+      const refreshable = snapshot.accounts.filter((account) =>
+        account.kind === "oauth" ||
+        (account.kind === "api-key" && account.baseUrl === "https://api.openai.com/v1" && account.apiCreditSnapshot?.source === "billing"));
+      await Promise.all(refreshable.map((account) => rpc.call("account.refreshUsage", { accountId: account.id })));
       await load();
     } catch (cause) {
       setError(errorText(cause));

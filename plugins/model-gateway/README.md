@@ -147,21 +147,31 @@ used convention and countdown as subscription limit rows.
 
 ## API-key upstreams (P4)
 
-The Gateway usage footer shows saved OpenAI organization credit grants as a
-dated snapshot. Use the active rows from OpenAI Billing → Credit grants.
-Each grant has `grantedUsd`, `remainingUsd`, and `expiresAt` (Unix milliseconds
-or `null`). Save them against the organization’s OpenAI API account:
+The Gateway usage footer can poll live OpenAI organization credit grants using
+a browser session key (`sess-...`) from `platform.openai.com` (the same web
+session pattern used for Claude Billing, since OpenAI blocks standard API keys
+from `/dashboard/billing/credit_grants`):
+
+```sh
+printf '%s\n' "$OPENAI_SESSION_KEY" | bb gateway account billing-connect <openai-api-account-id> --key-stdin [--org <org-id>] [--org-name <name>] [--owner <chatgpt-account-id>]
+```
+
+Set `--owner` to the signed-in ChatGPT Gateway account ID to show the API bar
+in that account’s footer row. Footer refresh and periodic usage polling keep
+the grants up to date. Remove the session with
+`bb gateway account billing-disconnect <openai-api-account-id>`.
+
+You can still save a manual dated snapshot without a web session key:
 
 ```sh
 bb gateway account openai-credit-snapshot <account-id> '<snapshot-json>'
 ```
 
 The snapshot JSON contains `organizationName`, `observedAt` (Unix
-milliseconds), and `grants`. Set `ownerAccountId` to the signed-in ChatGPT
-Gateway account ID to show the API bar in that account’s footer row.
-Saving replaces that account’s previous
-snapshot. Footer refresh updates subscription quotas; update the OpenAI
-snapshot after checking Billing.
+milliseconds), and `grants` (`grantedUsd`, `remainingUsd`, `expiresAt`). Set
+`ownerAccountId` to the signed-in ChatGPT Gateway account ID to show the API
+bar in that account’s footer row. Saving replaces that account’s previous
+snapshot.
 
 For a unified X Subscription, the footer can show one weekly usage row for
 Grok and Cursor. Record the dashboard reading with

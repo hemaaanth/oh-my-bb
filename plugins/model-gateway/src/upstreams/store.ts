@@ -670,6 +670,10 @@ export class QuotaStore {
       .run(accountId, JSON.stringify(apiCreditSnapshotSchema.parse(snapshot)));
   }
 
+  deleteCreditSnapshot(accountId: string): void {
+    this.db.prepare("DELETE FROM api_credit_snapshot WHERE account_id = ?").run(accountId);
+  }
+
   get(accountId: string): AccountQuota {
     const row = quotaRowSchema
       .optional()

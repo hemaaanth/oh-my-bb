@@ -2292,6 +2292,93 @@ describe("chain failover in the hub", () => {
     expect(updated.filter((account) => account.apiCreditSnapshot !== undefined)).toHaveLength(1);
   });
 
+  it("polls live OpenAI credit grants with a connected web session key", async () => {
+    const gw = await gateway({ withCodex: true });
+    await addKey(gw, "responses-compatible-key", "openai-api", "https://api.openai.com/v1", "sk-openai");
+    const { accounts } = JSON.parse((await gw.cli("account", "list", "--json")).stdout) as { accounts: Account[] };
+    const id = accounts.find((account) => account.label === "openai-api")!.id;
+    const ownerAccountId = accounts.find((account) => account.kind === "oauth" && account.provider === "codex")!.id;
+    const dec27 = Math.floor((T + 6 * 86_400_000) / 1_000);
+    const oct31 = Math.floor((T + 300 * 86_400_000) / 1_000);
+    const grantsResponse = (used: number) => Response.json({
+      grants: {
+        data: [
+          { grant_amount: 200, used_amount: used, expires_at: dec27 },
+          { grant_amount: 50, used_amount: 0, expires_at: oct31 },
+          { grant_amount: 1000, used_amount: 1000, expires_at: null },
+        ],
+      },
+    });
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(grantsResponse(13.23));
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const connect = await gw.cli(
+        "account", "billing-connect", id,
+        "--key", "sess-live-openai",
+        "--org", "org-personal",
+        "--org-name", "Personal Organization",
+        "--owner", ownerAccountId,
+      );
+      expect(connect.exitCode).toBe(0);
+      expect(fetchMock.mock.calls[0]?.[0]).toBe("https://api.openai.com/dashboard/billing/credit_grants");
+      expect(fetchMock.mock.calls[0]?.[1]?.headers).toMatchObject({
+        authorization: "Bearer sess-live-openai",
+        "openai-organization": "org-personal",
+      });
+      const initial = (await gw.host.harness.behavior.callRpc("account.list", null) as AccountSummary[])
+        .find((account) => account.id === id)?.apiCreditSnapshot;
+      expect(initial).toEqual({
+        organizationName: "Personal Organization",
+        ownerAccountId,
+        observedAt: T,
+        source: "billing",
+        grants: [
+          { grantedUsd: 200, remainingUsd: 186.77, expiresAt: dec27 * 1_000 },
+          { grantedUsd: 50, remainingUsd: 50, expiresAt: oct31 * 1_000 },
+        ],
+      });
+
+      // Live refresh polls OpenAI credit grants again and updates balances.
+      gw.upstream.reply = () => grantsResponse(25);
+      gw.setNow(T + 60_000);
+      const refreshed = await gw.host.harness.behavior.callRpc("account.refreshUsage", { accountId: id }) as { account: AccountSummary | null };
+      expect(gw.upstream.requests.at(-1)?.url).toBe("https://api.openai.com/dashboard/billing/credit_grants");
+      expect(gw.upstream.requests.at(-1)?.headers.get("authorization")).toBe("Bearer sess-live-openai");
+      expect(gw.upstream.requests.at(-1)?.headers.get("openai-organization")).toBe("org-personal");
+      expect(refreshed.account?.apiCreditSnapshot).toMatchObject({
+        organizationName: "Personal Organization",
+        ownerAccountId,
+        observedAt: T + 60_000,
+        source: "billing",
+        grants: [
+          { grantedUsd: 200, remainingUsd: 175, expiresAt: dec27 * 1_000 },
+          { grantedUsd: 50, remainingUsd: 50, expiresAt: oct31 * 1_000 },
+        ],
+      });
+
+      // An expired session keeps the last grants and records the session error.
+      gw.upstream.reply = () => new Response(null, { status: 401 });
+      gw.setNow(T + 120_000);
+      const expired = await gw.host.harness.behavior.callRpc("account.refreshUsage", { accountId: id }) as { account: AccountSummary | null };
+      expect(expired.account?.apiCreditSnapshot).toMatchObject({
+        source: "billing",
+        error: expect.stringContaining("HTTP 401"),
+        grants: [
+          { grantedUsd: 200, remainingUsd: 175, expiresAt: dec27 * 1_000 },
+          { grantedUsd: 50, remainingUsd: 50, expiresAt: oct31 * 1_000 },
+        ],
+      });
+
+      // Disconnecting removes the billing session and clears the live snapshot.
+      expect((await gw.cli("account", "billing-disconnect", id)).exitCode).toBe(0);
+      const afterDisconnect = (await gw.host.harness.behavior.callRpc("account.list", null) as AccountSummary[])
+        .find((account) => account.id === id);
+      expect(afterDisconnect?.apiCreditSnapshot).toBeUndefined();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("stores the shared X subscription usage independently of Gateway routing accounts", async () => {
     const gw = await gateway();
     const snapshot = { plan: "Premium", weeklyUtilization: 0.26, resetDate: "2026-11-18",

@@ -1,4 +1,5 @@
 import { fetchApiCreditBenefit, fetchSubscriptionCreditGrants, withCreditGrants } from "./upstreams/api-credit-benefit.js";
+import { fetchOpenAiCreditGrants, supportsOpenAiCredits } from "./upstreams/openai-credit-grants.js";
 import { randomUUID } from "node:crypto";
 import type { PluginKvStorage } from "@get-bb/plugin-sdk";
 import { antigravityUsageSnapshotSchema, xUsageSnapshotSchema, type AntigravityUsageSnapshot, type XUsageSnapshot } from "./contracts.js";
@@ -322,9 +323,22 @@ export class PoolOperations {
     this.onAccountsChanged();
   }
 
-  async connectBilling(id: string, sessionKey: string | null): Promise<void> {
+  async connectBilling(
+    id: string,
+    sessionKey: string | null,
+    options?: {
+      organizationId?: string;
+      organizationName?: string;
+      ownerAccountId?: string;
+    },
+  ): Promise<void> {
     const account = await this.accounts.get(id);
-    if (account?.provider !== "claude" || account.kind !== "oauth") throw new Error("Billing requires a Claude subscription account.");
+    if (account !== null && supportsOpenAiCredits(account)) {
+      await this.connectOpenAiBilling(id, sessionKey, options);
+      return;
+    }
+    if (account?.provider !== "claude" || account.kind !== "oauth")
+      throw new Error("Billing requires a Claude subscription account or an OpenAI API account.");
     if (sessionKey !== null && !/^[^;\s]+$/u.test(sessionKey)) throw new Error("Invalid Billing session key.");
     await this.hub.refreshUsage(id, true);
     const secret = await this.accounts.readSecret(id);
@@ -336,6 +350,58 @@ export class PoolOperations {
     const { billingSessionKey: _, billingConsoleSessionKey: _console, ...withoutBilling } = latest;
     await this.accounts.writeSecret(id, sessionKey === null ? withoutBilling : { ...latest, billingSessionKey: sessionKey });
     this.quotas.put({ ...this.quotas.get(id), apiCreditBenefit: benefit });
+    this.onAccountsChanged();
+  }
+
+  private async connectOpenAiBilling(
+    id: string,
+    sessionKey: string | null,
+    options?: {
+      organizationId?: string;
+      organizationName?: string;
+      ownerAccountId?: string;
+    },
+  ): Promise<void> {
+    if (sessionKey !== null && !/^[^;\s]+$/u.test(sessionKey))
+      throw new Error("Invalid OpenAI Billing session key.");
+    if (options?.organizationId !== undefined && !/^org-[A-Za-z0-9_-]+$/u.test(options.organizationId))
+      throw new Error("Invalid OpenAI organization id (expected org-...).");
+    if (options?.ownerAccountId !== undefined) {
+      const owner = await this.accounts.get(options.ownerAccountId);
+      if (owner?.kind !== "oauth" || owner.provider !== "codex")
+        throw new Error("Choose a signed-in ChatGPT account for the credit bar.");
+    }
+    const existing = this.quotas.creditSnapshot(id);
+    if (sessionKey === null) {
+      const latest = await this.accounts.readSecret(id);
+      if (latest.kind !== "api-key") throw new Error("Account changed during Billing disconnection.");
+      const { billingSessionKey: _, billingOrganizationId: _org, ...withoutBilling } = latest;
+      await this.accounts.writeSecret(id, withoutBilling);
+      if (existing?.source === "billing") this.quotas.deleteCreditSnapshot(id);
+      this.onAccountsChanged();
+      return;
+    }
+    const current = await this.accounts.readSecret(id);
+    if (current.kind !== "api-key") throw new Error("Billing requires an OpenAI API account.");
+    const organizationId = options?.organizationId ?? current.billingOrganizationId;
+    const grants = await fetchOpenAiCreditGrants(fetch, sessionKey, organizationId, this.now());
+    if (grants === null) throw new Error("OpenAI credit grants payload was unreadable.");
+    const latest = await this.accounts.readSecret(id);
+    if (latest.kind !== "api-key") throw new Error("Account changed during Billing connection.");
+    const { billingOrganizationId: _oldOrg, ...baseSecret } = latest;
+    await this.accounts.writeSecret(id, {
+      ...baseSecret,
+      billingSessionKey: sessionKey,
+      ...(organizationId === undefined ? {} : { billingOrganizationId: organizationId }),
+    });
+    const ownerAccountId = options?.ownerAccountId ?? existing?.ownerAccountId;
+    this.quotas.putCreditSnapshot(id, {
+      organizationName: options?.organizationName?.trim() || existing?.organizationName || "OpenAI API",
+      ...(ownerAccountId === undefined ? {} : { ownerAccountId }),
+      observedAt: this.now(),
+      source: "billing",
+      grants,
+    });
     this.onAccountsChanged();
   }
 
@@ -425,16 +491,20 @@ export class PoolOperations {
         ...token,
         hostName: hostNames.get(token.hostId) ?? null,
       })),
-      accounts: status.accounts.map((account) => ({
-        ...account,
-        ...(account.kind === "api-key" && account.baseUrl === "https://api.openai.com/v1"
-          ? { apiCreditSnapshot: this.quotas.creditSnapshot(account.id) }
-          : {}),
-        lastUsedHostName:
-          account.lastUsedHostId === null
-            ? null
-            : (hostNames.get(account.lastUsedHostId) ?? null),
-      })),
+      accounts: status.accounts.map((account) => {
+        const creditSnapshot =
+          account.kind === "api-key" && account.baseUrl === "https://api.openai.com/v1"
+            ? this.quotas.creditSnapshot(account.id)
+            : undefined;
+        return {
+          ...account,
+          ...(creditSnapshot === undefined ? {} : { apiCreditSnapshot: creditSnapshot }),
+          lastUsedHostName:
+            account.lastUsedHostId === null
+              ? null
+              : (hostNames.get(account.lastUsedHostId) ?? null),
+        };
+      }),
       routing: { claude, codex },
       routedThreadsWithoutLocalLogin,
     };

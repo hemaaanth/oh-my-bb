@@ -157,6 +157,8 @@ export const apiCreditSnapshotSchema = z.object({
   organizationName: z.string().trim().min(1).max(120),
   ownerAccountId: z.string().uuid().optional(),
   observedAt: z.number().int().nonnegative(),
+  source: z.enum(["snapshot", "billing"]).optional(),
+  error: z.string().trim().min(1).max(200).optional(),
   grants: z.array(apiCreditGrantSchema.refine((grant) =>
     grant.grantedUsd > 0 && grant.remainingUsd <= grant.grantedUsd)).max(100),
 }).strict();
@@ -249,6 +251,8 @@ export const apiKeySecretSchema = z
   .object({
     kind: z.literal("api-key"),
     apiKey: z.string().min(1),
+    billingSessionKey: z.string().min(1).regex(/^[^;\s]+$/u).optional(),
+    billingOrganizationId: z.string().min(1).regex(/^org-[A-Za-z0-9_-]+$/u).optional(),
   })
   .strict();
 
