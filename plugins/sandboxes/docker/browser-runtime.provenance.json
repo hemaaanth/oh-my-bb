@@ -3,15 +3,15 @@
   "packageName": "bb-plugin-browser",
   "version": "0.3.2",
   "sourceRepository": "https://github.com/hemaaanth/oh-my-bb",
-  "sourceCommit": "d2cd879170649c1bc8b9e031b71545e84e1e020e",
-  "sourcePackageTree": "da761eb74947340eb6bc25356e0b0e16d7fd7b5b",
+  "sourceCommit": "951e25378b4c09a736c51abc123d5cdb02b43c60",
+  "sourcePackageTree": "670180e978dc278a7a4302fa76b809ed1bab23e8",
   "buildRecipe": "gnu-tar-sort-name-mtime-0-owner-0-v1",
-  "inputsSha256": "dbb91c43288d173e99340f17fa6f9e1705d06c64cbe57099221e0f635a3b9ff6",
-  "archiveSha256": "ee792bd6d72d6deabfc8be3b1bf717d655ba655376735f193a576352f3be4c01",
+  "inputsSha256": "912c8dc5c3bde533392c663700b4e297d53346a05554e10b17b71a33f6956d13",
+  "archiveSha256": "46290bdcbbe04e58de7c1bd19a42382fee28e8f2ab54fd87733f9957d12892bf",
   "inputs": {
     "package.json": {
       "mode": 420,
-      "sha256": "9879b970893654eaa45628ef669442eaae036caeacebd0fffc54b8129f920e06"
+      "sha256": "f89097397d155b611af99b2f08cbc7fdbe3ea969cd820dcd7fa5a54e0fa3e140"
     },
     "docker/auth-state.mjs": {
       "mode": 420,
@@ -19,7 +19,7 @@
     },
     "docker/desktop.mjs": {
       "mode": 420,
-      "sha256": "742778590595c7c0d78725f06d580d5afd7b277aa6a618a77c60bc3fa664140c"
+      "sha256": "ccf8fb0ff396d546d0f2f473840b7a66aef5327bacf4e6b96c8d224d694eeb6d"
     },
     "docker/node-runtime.mjs": {
       "mode": 420,
@@ -27,15 +27,15 @@
     },
     "docker/session-events.mjs": {
       "mode": 420,
-      "sha256": "1b5f496f7c1e0ca0de8551b494445e3dd4a8830d2c1c8632b692bdb3664df43c"
+      "sha256": "294c39f9e320bd07b04fca1f4a1cb30d652822e1549861e0cbf3ea19e20c1d50"
     },
     "docker/session.mjs": {
       "mode": 420,
-      "sha256": "9fd0d6438467058139503adf5b0a2c8a1162158900a31ad769df6b1d574e162a"
+      "sha256": "a4fea452ae8159deb80ecad6e3038147ff918ff6075d042bac3144644af720b1"
     },
     "docker/trusted-browser.mjs": {
       "mode": 493,
-      "sha256": "6191006f647acbe3794c1a0b485a7bebd7abb9e7c0c35de340aca72b54cf4548"
+      "sha256": "a20242799c002cd005440c6d78e75fd75451c0d46645c4d1a79a2282acc985b8"
     },
     "browser-extension/Inter-OFL.txt": {
       "mode": 420,
@@ -43,7 +43,7 @@
     },
     "browser-extension/background.js": {
       "mode": 420,
-      "sha256": "4ae48723218db16d85e9d7f6302e488be88f0830c717be3122dc174ccc51b94a"
+      "sha256": "c460b0ccc6efa24d0a47853d6779f24e86483a308d8c84f20e6aaed4eaa88a43"
     },
     "browser-extension/bb.svg": {
       "mode": 420,
@@ -87,7 +87,7 @@
     },
     "browser-extension/page-operations.js": {
       "mode": 420,
-      "sha256": "3d10d8b508a326314e8e770155a989b5113c8a80fd402952720018da8d5fcc29"
+      "sha256": "a3d90f46352f5efa7214945ed32a1f960f5ed9765d77c0e07b696e2f449e4ed4"
     },
     "browser-extension/popup.html": {
       "mode": 420,
@@ -99,7 +99,7 @@
     },
     "browser-extension/relay.js": {
       "mode": 420,
-      "sha256": "ac31d7a169fde69a7aa4bcee5eb001368bd03db62b6f1a51e7e310f909022935"
+      "sha256": "5f5f045b9613754a1c309387a5bf43928b9d7b6cd1e2b2ee72a72d1207f97e3d"
     },
     "THIRD-PARTY-NOTICES": {
       "mode": 420,

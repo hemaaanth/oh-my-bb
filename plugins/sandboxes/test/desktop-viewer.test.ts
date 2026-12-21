@@ -62,6 +62,34 @@ it.each([local,remote,configured])('transfers from the declared trusted actual p
  const proof=await wrapper(origin,origin);
  expect(proof.replies).toHaveLength(1);expect(proof.replies[0]!.origin).toBe(origin);
 });
+it("hides voxl tools, waits for pixels and sends only a frame signal to the Browser panel",async()=>{
+ vi.useFakeTimers();
+ const postMessage=vi.fn(),parent={postMessage},click=vi.fn(),setProperty=vi.fn();
+ const videos=[{readyState:2},{readyState:0}], inner:Record<string,unknown>={
+  "#tools":{style:{setProperty}},"#status":{style:{display:"none"}},"#kb-btn":{click}
+ };
+ const child={contentDocument:{querySelector:(key:string)=>inner[key],querySelectorAll:()=>videos},onload:vi.fn()};
+ const elements={replaceChildren(){},setAttribute(){},removeAttribute(){}},events:Record<string,(event:object)=>Promise<void>>={};
+ const fetch=vi.fn(async()=>({ok:true,status:200,json:async()=>({lease:"l".repeat(43)})}));
+ runInNewContext(viewerScript([remote]),{
+  parent,window:{},location:{pathname:"/",hash:"#"+'t'.repeat(43)+"&panel=1&parentOrigin="+encodeURIComponent(remote)},
+  document:{querySelector:()=>elements,createElement:()=>child,addEventListener(){}},history:{replaceState(){}},
+  URLSearchParams,setInterval,clearInterval,fetch,addEventListener:(name:string,cb:()=>Promise<void>)=>{events[name]=cb;}
+ });
+ await vi.advanceTimersByTimeAsync(1);
+ child.onload({currentTarget:child});
+ expect(setProperty).toHaveBeenCalledWith("display","none","important");
+ await vi.advanceTimersByTimeAsync(200);
+ expect(postMessage.mock.calls.map(([event])=>event.state)).toEqual(["viewing"]);
+ videos[1]!.readyState=2;
+ await vi.advanceTimersByTimeAsync(300);
+ expect(postMessage).toHaveBeenCalledTimes(2);
+ expect(postMessage).toHaveBeenLastCalledWith({protocol:"bb-desktop-v1",state:"frame"},remote);
+ expect(fetch).toHaveBeenCalledOnce();
+ const data={protocol:"bb-desktop-v1",action:"keyboard",id:"k"};
+ await events.message!({source:parent,origin:configured,data});expect(click).not.toHaveBeenCalled();
+ await events.message!({source:parent,origin:remote,data});expect(click).toHaveBeenCalledOnce();
+});
 it.each([
  ['https://other.getbb.app','https://other.getbb.app',true,true],
  ['https://sandbox--40000.getbb.app','https://sandbox--40000.getbb.app',true,true],

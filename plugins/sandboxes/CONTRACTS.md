@@ -93,7 +93,16 @@ message cannot establish trust. CSP lists the same exact origins, not all
 `*.getbb.app` sites.
 
 BB Desktop Viewer v1 requests use `protocol: "bb-desktop-v1"` and a request `id`.
-Both packages validate exact origin, frame source and the current grant fragment.
+The wrapper checks the declared parent against the server's origin allowlist.
+A Browser panel adds `panel=1` to the fragment. In that mode the wrapper hides
+voxl's floating toolbar and skips preparing a pop-out ticket. It reports
+`frame` to the exact parent only after the stream has displayable content.
+The parent checks both frame source and origin. The `keyboard` action opens
+the child's mobile keyboard. Fullscreen belongs to the surrounding panel.
+If the embed does not load, Browser must close the grant before using its
+own page transport.
+
+Other desktop viewers retain the transfer protocol.
 `transfer` returns `url` and absolute `expires`. The same unconsumed ticket is
 reused for the current generation until the outer fifteen-minute grant expires.
 `accept` consumes a placement ticket; `takeover` explicitly returns ownership;
@@ -115,10 +124,9 @@ not a visibility-timer takeover; another app tab or direct link still follows
 the server lease. Mode replacement closes the old grant before opening the next,
 and close drains pending opens. No retiring streams or stacked frames remain.
 
-Browser consumers retain cleanup ownership before the open RPC can have side
-effects. A missing acknowledgement cannot become page-only fallback or a
-successful resume. Unconfirmed close retains both consumer cleanup and the
-Sandboxes owner/hold until a later acknowledged close.
+Browser records cleanup ownership before it calls the open RPC. A lost
+response requires a confirmed close before page fallback or resume.
+An unconfirmed close retains both consumer cleanup and the Sandboxes hold.
 
 Private and shared displays require fixed 1920×1080 geometry. TigerVNC rejects
 remote size changes; voxl resize is disabled. Contain scaling includes upscaling

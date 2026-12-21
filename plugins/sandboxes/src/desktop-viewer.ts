@@ -45,7 +45,30 @@ function notify(state,extra={}){if(parent!==window&&parentOrigin)parent.postMess
 function clearTransfer(){prepared=null;preparing=null;popout.removeAttribute('href');popout.setAttribute('aria-disabled','true')}
 function retire(message='Viewing elsewhere'){clearTransfer();child?.remove();child=null;desktop.replaceChildren(placeholder);status.textContent=message;returnButton.hidden=ended;notify('elsewhere')}
 async function command(action,extra={}){const response=await fetch('/viewer-lease',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+token},body:JSON.stringify({action,lease,...extra})});if(response.status===403){ended=true;lease=null;retire('Session ended');throw Error('Session ended')}if(!response.ok)throw Error('Viewer unavailable');return response.json()}
-function show(secret){if(child&&lease===secret)return;clearTransfer();child?.remove();lease=secret;child=document.createElement('iframe');child.title='Desktop stream';child.allow='clipboard-read; clipboard-write';child.referrerPolicy='no-referrer';child.src='/view?'+new URLSearchParams({token,lease});desktop.replaceChildren(child);notify('viewing');void prepare().catch(()=>{})}
+// A Browser panel supplies its own toolbar and must not show a login redirect.
+const panel=parent!==window&&parentOrigin&&parameters.get('panel')==='1';
+function observeFrame(frame){
+ if(frame!==child)return;
+ const doc=frame.contentDocument,tools=doc?.querySelector('#tools');
+ if(!tools)return;
+ tools.style.setProperty('display','none','important');
+ const timer=setInterval(()=>{
+   if(child!==frame){clearInterval(timer);return;}
+   const videos=[...doc.querySelectorAll('video.stripe')],canvas=doc.querySelector('#screen');
+   if(doc.querySelector('#status')?.style.display!=='none'||!(videos.length?videos.every(v=>v.readyState>=2):canvas?.width>300))return;
+   clearInterval(timer);notify('frame');
+ },100);
+}
+function show(secret){
+ if(child&&lease===secret)return;
+ clearTransfer();child?.remove();lease=secret;
+ child=document.createElement('iframe');child.title='Desktop stream';
+ child.allow='clipboard-read; clipboard-write';child.referrerPolicy='no-referrer';
+ if(panel)child.onload=event=>observeFrame(event.currentTarget);
+ child.src='/view?'+new URLSearchParams({token,lease});
+ desktop.replaceChildren(child);notify('viewing');
+ if(!panel)void prepare().catch(()=>{});
+}
 async function acquire(takeover=false){if(busy)return;busy=true;try{const result=await command('acquire',{takeover,...(!takeover&&ticket?{ticket}:{})});if(result.lease)show(result.lease);else retire()}catch(error){retire(error.message)}finally{busy=false}}
 async function check(){if(!lease||ended)return;const expected=lease;try{const result=await command('status');if(expected===lease&&!result.current){lease=null;retire()}}catch{/* A failed poll never acquires or returns ownership. */}}
 async function prepare(){
@@ -63,7 +86,7 @@ async function prepare(){
 async function transfer(){await initialized;return prepare()}
 popout.onclick=event=>{if(!prepared||prepared.expires<=Date.now()){event.preventDefault();status.textContent='Session link not ready. Use View here first.'}};
 returnButton.onclick=()=>acquire(true);document.querySelector('#fullscreen').onclick=()=>desktop.requestFullscreen?.();document.querySelector('#tools').hidden=parent!==window;
-addEventListener('message',async event=>{if(event.source!==parent||event.origin!==parentOrigin||event.data?.protocol!=='bb-desktop-v1'||typeof event.data.id!=='string')return;const {id,action}=event.data;try{await initialized;let result={};if(action==='transfer')result=await transfer();else if(action==='accept'&&typeof event.data.ticket==='string'){const acquired=await command('acquire',{ticket:event.data.ticket});if(!acquired.lease)throw Error('Transfer expired');show(acquired.lease)}else if(action==='takeover')await acquire(true);else if(action==='release'){await command('release');lease=null;retire()}else return;event.source.postMessage({protocol:'bb-desktop-v1',id,...result},event.origin)}catch(error){event.source.postMessage({protocol:'bb-desktop-v1',id,error:error.message},event.origin)}});
+addEventListener('message',async event=>{if(event.source!==parent||event.origin!==parentOrigin||event.data?.protocol!=='bb-desktop-v1'||typeof event.data.id!=='string')return;const {id,action}=event.data;try{await initialized;let result={};if(panel&&action==='keyboard'){child?.contentDocument?.querySelector('#kb-btn')?.click();return;}if(action==='transfer')result=await transfer();else if(action==='accept'&&typeof event.data.ticket==='string'){const acquired=await command('acquire',{ticket:event.data.ticket});if(!acquired.lease)throw Error('Transfer expired');show(acquired.lease)}else if(action==='takeover')await acquire(true);else if(action==='release'){await command('release');lease=null;retire()}else return;event.source.postMessage({protocol:'bb-desktop-v1',id,...result},event.origin)}catch(error){event.source.postMessage({protocol:'bb-desktop-v1',id,error:error.message},event.origin)}});
 addEventListener('focus',check);document.addEventListener('visibilitychange',()=>{if(!document.hidden)void check()});setInterval(check,1000);
 addEventListener('pagehide',()=>{if(lease)void fetch('/viewer-lease',{method:'POST',keepalive:true,headers:{'Content-Type':'application/json',Authorization:'Bearer '+token},body:JSON.stringify({action:'release',lease})}).catch(()=>{})});
 if(/^[A-Za-z0-9_-]{43}$/.test(token))initialized=acquire();else{ended=true;retire('Session ended')}

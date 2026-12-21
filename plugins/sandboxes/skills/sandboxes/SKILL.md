@@ -187,9 +187,9 @@ it by choosing direct egress. Login sharing seeds isolated sessions without
 continuously overwriting their cookies. No project allowlist is needed.
 
 Sandbox browser sessions default to isolated per-thread profiles and virtual
-displays. Use `browser_handoff` for human login, OAuth or challenges. Its private
-viewer controls the existing session through BB; never expose raw VNC or switch
-the desktop workspace. After Done, observe again and verify the outcome.
+displays. Use `browser_handoff` for login, OAuth or challenges. Open the
+Browser panel from the request. Never expose raw VNC or switch the desktop
+workspace. After Hand back control, observe again and verify the outcome.
 Do not work around a failed browser identity or route by using plain
 agent-browser, changing required state, or selecting direct egress.
 

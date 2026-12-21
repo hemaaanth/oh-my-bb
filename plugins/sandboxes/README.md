@@ -337,11 +337,13 @@ Sandboxes owns machine creation/resume and image integration.
 The image consumes Browser's built `runtime.tar`; it does not contain a second
 browser implementation. Build Browser before building the sandbox image.
 
-Do not expose raw VNC for browser handoff. The Browser attention card opens its
-authenticated private viewer without switching desktop focus or workspaces.
+Browser opens the thread's **Browser** panel. Shared profiles show only
+thread-owned pages. An isolated private display can use the optional desktop
+stream in the same panel. The controls stay outside the stream in fullscreen.
+Never expose raw VNC for handoff.
 
-Each desktop grant permits one viewer, including direct links. Pop-out transfers
-the lease instead of opening a second stream. The card becomes a non-streaming
+Standalone desktop viewers still support pop-out. Each desktop grant permits
+one viewer. Pop-out transfers the lease. The card becomes a non-streaming
 placeholder; use **View here** to return. Fullscreen keeps the existing frame
 and connection. Mode changes close the old stream before starting the new one.
 The wrapper prepares one grant-bounded ticket per ownership generation. The
