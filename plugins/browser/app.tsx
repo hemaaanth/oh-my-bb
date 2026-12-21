@@ -3,13 +3,13 @@ import { definePluginApp, experimental_lazy, experimental_useAppPanel, useBbCont
 import { browserTab } from "./components/browser-tab";
 import { BROWSER_HANDOFF_RENDERER } from "./src/browser-handoff-renderer";
 
-function BrowserReveal() {
-  const { threadId } = useBbContext(), panel = experimental_useAppPanel();
+function BrowserReveal({ threadId }: { threadId: string }) {
+  const { threadId: focused } = useBbContext(), panel = experimental_useAppPanel();
   useRealtime("browser-reveal", useCallback((event: unknown) => {
     const message = event as { threadId?: unknown; issuedAt?: number; } | null;
-    if (threadId && message?.threadId === threadId && typeof message.issuedAt === "number" && Math.abs(Date.now() - message.issuedAt) < 10000)
+    if (focused === threadId && message?.threadId === threadId && typeof message.issuedAt === "number" && Math.abs(Date.now() - message.issuedAt) < 10000)
       panel.openTab({ tab: browserTab });
-  }, [panel, threadId]));
+  }, [panel, threadId, focused]));
   return null;
 }
 
@@ -36,7 +36,8 @@ const LazyBrowserMoreSettings = experimental_lazy(() =>
 );
 
 export default definePluginApp((app) => {
-  app.slots.experimental_appOverlay({ id: "browser-reveal", component: BrowserReveal });
+  // Only the thread pane supplies its panel controller. This row renders no UI.
+  app.slots.experimental_threadHeaderRow({ id: "browser-reveal", component: BrowserReveal });
   // Existing transcripts keep a launcher. They never mount or start a stream.
   app.slots.messageDirective({ id: "browser-live", component: experimental_lazy(() => import("./components/browser-tab").then(m => ({ default: m.BrowserLink }))) });
   app.slots.experimental_tab({

@@ -29,12 +29,18 @@ function panel({ mode = "handoff", desktop = false, visible = true, match = true
 }
 it("reveals only a fresh request for this thread. Transcript cards only open the same tab on click", async () => {
   const openTab = vi.fn(() => true), opts = { context: { threadId }, experimental_panel: { openTab } };
-  const overlay = renderSlot(app.appOverlays[0] as never, {} as never, opts);
-  await overlay.emitRealtime("browser-reveal", { threadId: "thr_other", issuedAt: Date.now() });
-  await overlay.emitRealtime("browser-reveal", { threadId, issuedAt: Date.now() - 20000 });
+  const row = app.threadHeaderRows.find(slot => slot.id === "browser-reveal")!;
+  expect(row).toBeDefined();
+  const props = { threadId, projectId: "proj_fixture", environment: null };
+  const pane = renderSlot(row, props, opts);
+  const other = renderSlot(row, { ...props, threadId: "thr_other" }, opts);
+  await other.emitRealtime("browser-reveal", { threadId, issuedAt: Date.now() });
+  await other.emitRealtime("browser-reveal", { threadId: "thr_other", issuedAt: Date.now() });
+  await pane.emitRealtime("browser-reveal", { threadId: "thr_other", issuedAt: Date.now() });
+  await pane.emitRealtime("browser-reveal", { threadId, issuedAt: Date.now() - 20000 });
   const card = renderSlot(app.messageDirectives[0]!, { message: { threadId }, attributes: { url: "https://old", threadId: "thr_other" } } as never, opts);
   expect(openTab).not.toHaveBeenCalled(); expect(card.container.querySelector("iframe")).toBeNull();
-  await overlay.emitRealtime("browser-reveal", { threadId, issuedAt: Date.now() });
+  await pane.emitRealtime("browser-reveal", { threadId, issuedAt: Date.now() });
   fireEvent.click(await card.findByText("Open browser")); expect(openTab).toHaveBeenCalledTimes(2);
   expect(openTab.mock.calls[0]).toEqual(openTab.mock.calls[1]);
 });
