@@ -3189,6 +3189,15 @@ function compactMetric(option: ThreadChainOptionInfo): {
   tone: "normal" | "paid" | "danger";
 } {
   if (option.billing === "api") {
+    const single = option.accounts.length === 1 ? option.accounts[0]! : null;
+    if (single && single.utilization !== null) {
+      const bad = single.status === "exhausted" || single.status === "held" || single.status === "error";
+      return {
+        utilization: single.utilization,
+        text: single.utilizationLabel,
+        tone: bad ? "danger" : "paid",
+      };
+    }
     return {
       utilization: null,
       text: option.creditRemainingUsd !== null ? usd(option.creditRemainingUsd) : "Paid",
@@ -3231,7 +3240,10 @@ function SortableThreadChainRow({
   const mappedDiff = option.mappedModel !== null && option.mappedModel !== requestedModel
     ? modelDisplayName(option.mappedModel)
     : null;
-  const multiAccount = option.accounts.length > 1 || (option.billing === "api" && option.accounts.some((a) => a.utilization !== null));
+  const multiAccount = option.accounts.length > 1;
+  const grantHint = option.billing === "api" && option.accounts.length === 1 && option.accounts[0]!.utilization !== null
+    ? option.accounts[0]!.label
+    : null;
   const allDead = option.accounts.length > 0 && option.accounts.every((a) =>
     a.status === "exhausted" || a.status === "held" || a.status === "error" || a.status === "disabled");
 
@@ -3261,9 +3273,11 @@ function SortableThreadChainRow({
         <ChainEntryIcon option={option} className="size-3.5 shrink-0" />
         <span className="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
           {displayName}
-          {mappedDiff === null ? null : (
+          {mappedDiff !== null ? (
             <span className="ml-1 font-normal text-muted-foreground">· {mappedDiff}</span>
-          )}
+          ) : grantHint !== null ? (
+            <span className="ml-1 font-normal text-muted-foreground">· {grantHint}</span>
+          ) : null}
         </span>
         {active ? <span className="size-1.5 shrink-0 rounded-full bg-success" title="Active" /> : null}
         {onSplit === undefined ? null : (

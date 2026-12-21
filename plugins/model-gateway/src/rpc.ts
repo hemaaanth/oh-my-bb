@@ -648,37 +648,24 @@ export function createRpcHandlers(
                 .filter((g) => g.expiresAt === null || g.expiresAt > now)
                 .sort((a, b) => (a.expiresAt ?? Infinity) - (b.expiresAt ?? Infinity));
               if (activeGrants.length > 0) {
+                const currentGrant = activeGrants[0]!;
+                const used = currentGrant.grantedUsd > 0
+                  ? Math.max(0, Math.min(1, 1 - currentGrant.remainingUsd / currentGrant.grantedUsd))
+                  : 0;
+                const exp = currentGrant.expiresAt === null
+                  ? ""
+                  : new Date(currentGrant.expiresAt).toLocaleDateString("en-US", { month: "short", day: "numeric" });
+                const totalRemaining = activeGrants.reduce((sum, g) => sum + g.remainingUsd, 0);
                 const reserve = current.openaiCreditReserveUsd;
-                // Grants furthest in the future are the ones protected by reserveUsd.
-                let protectedSum = 0;
-                const protectedIndices = new Set<number>();
-                if (reserve > 0) {
-                  for (let i = activeGrants.length - 1; i >= 0; i--) {
-                    if (protectedSum + activeGrants[i]!.remainingUsd <= reserve + 0.01) {
-                      protectedSum += activeGrants[i]!.remainingUsd;
-                      protectedIndices.add(i);
-                    }
-                  }
-                }
-                return activeGrants.map((grant, idx) => {
-                  const used = grant.grantedUsd > 0 ? Math.max(0, Math.min(1, 1 - grant.remainingUsd / grant.grantedUsd)) : 0;
-                  const exp = grant.expiresAt === null
-                    ? ""
-                    : ` · ${new Date(grant.expiresAt).toLocaleDateString("en-US", { month: "short", day: "numeric" })}`;
-                  const isProtected = protectedIndices.has(idx);
-                  return {
-                    id: `${account.id}:grant:${idx}`,
-                    label: `$${grant.remainingUsd.toFixed(2)} / $${Math.round(grant.grantedUsd)}${exp}${isProtected ? " (reserved)" : ""}`,
-                    provider: account.provider,
-                    status: grant.remainingUsd <= 0
-                      ? ("exhausted" as const)
-                      : isProtected
-                        ? ("disabled" as const)
-                        : account.status,
-                    utilization: used,
-                    utilizationLabel: `${Math.round(used * 100)}%`,
-                  };
-                });
+                const spendable = Math.max(0, Math.round((totalRemaining - reserve) * 100) / 100);
+                return [{
+                  id: account.id,
+                  label: exp ? `${exp}${reserve > 0 ? ` · $${Math.round(spendable)} left` : ""}` : account.label,
+                  provider: account.provider,
+                  status: account.status,
+                  utilization: used,
+                  utilizationLabel: `${Math.round(used * 100)}%`,
+                }];
               }
             }
             const util = peakUtil(account);
