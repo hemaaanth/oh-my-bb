@@ -5,9 +5,10 @@ import { browserSyncHostContract, provisionBrowser } from "./browser-sync.js";
 import { browserViewerHostContract } from "./viewer-contract.js";
 import { browserTaskHostContract } from "./fast.js";
 
-function run(threadId: string, argv: string[], signal: AbortSignal, maxBytes: number) {
-  const { promise, resolve } = Promise.withResolvers<{ ok: boolean; data: string }>();
-  const child = spawn("bb-browser", argv, { env: { ...process.env, BB_THREAD_ID: threadId }, stdio: ["ignore", "pipe", "ignore"], signal: AbortSignal.any([signal, AbortSignal.timeout(25_000)]) });
+function run(threadId: string, argv: string[], signal: AbortSignal, maxBytes: number, input?: string) {
+  const { promise, resolve } = Promise.withResolvers<{ ok: boolean; data: string; }>();
+  const child = spawn("bb-browser", argv, { env: { ...process.env, BB_THREAD_ID: threadId }, stdio: ["pipe", "pipe", "ignore"], signal: AbortSignal.any([signal, AbortSignal.timeout(25_000)]) });
+  child.stdin.on("error", () => { }).end(input);
   let output = "";
   child.stdout.on("data", chunk => { output += chunk; if (output.length > maxBytes) child.kill(); });
   child.once("error", () => resolve({ ok: false, data: "" }));
@@ -19,8 +20,12 @@ export default experimental_defineHostEntry({
   handlers: {
     browserThreadControl: (input, context) => browserThreadControl(input, context.signal),
     provisionBrowser: (input, context) => provisionBrowser(input.payload, context.signal),
-    browserDesktopTarget:async(input,context)=>{const result=await run(input.threadId,["thread","desktop",...(input.watch?["--watch"]:[])],context.signal,8192);if(!result.ok)return null;return JSON.parse(result.data);},
-    browserViewerControl: (input, context) => run(input.threadId, ["thread", "viewer", JSON.stringify(input.action)], context.signal, 8 * 1024 * 1024),
+    browserViewTarget: async ({ threadId }, context) => {
+      const result = await run(threadId, ["thread", "view-info"], context.signal, 8192);
+      if (!result.ok) throw Error("Open the browser first and check the host has an updated bb-browser");
+      return JSON.parse(result.data);
+    },
+    browserViewerControl: ({ threadId, action }, context) => run(threadId, ["thread", "viewer", "--stdin"], context.signal, 8 * 1024 * 1024, JSON.stringify(action)),
     browserTaskStep: (input, context) => run(input.threadId, input.action.operation === "observe" ? ["observe"] : ["act", JSON.stringify(input.action)], context.signal, 128 * 1024),
   },
 });

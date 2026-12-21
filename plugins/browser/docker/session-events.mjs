@@ -33,23 +33,26 @@ ws.onclose = () => { void (async()=>{if(!record.native&&!await alive(record)){
 async function scan() {
   const request=await read(join(directory,'dialog-request.json'));
   if(request){
-    const dialog=await read(join(directory,'dialog.json'));const sessionId=[...sessions].find(([,target])=>target===dialog?.targetId)?.[0];
+    const dialog=await read(join(directory,'dialog.json'));const sessionId=[...sessions].find(([,target])=>target===dialog?.targetId&&target===request.targetId)?.[0];
     let result={id:request.id,ok:false,error:'Dialog is no longer open; inspect current state'};
     try{if(sessionId){await call('Page.handleJavaScriptDialog',{accept:!!request.accept,promptText:String(request.promptText||'')},sessionId);result={id:request.id,ok:true};}}catch(error){result.error=error.message;}
     persist(join(directory,'dialog-result.json'),result);await rm(join(directory,'dialog-request.json'),{force:true});await writes;
   }
   const current = await read(join(directory,'session.json'));
   if (!current || current.session !== record.session || !await alive(record) || record.native && !await read(record.ownerRecord)) { ws.close(); return; }
-  const hold = join(home,'threads',thread+'.hold'); let held = false;
-  try { held = Date.now() - (await stat(hold)).mtimeMs < 16 * 60_000; } catch {}
-  if (!record.native && !held && Date.now() - (current.lastUsed || Date.now()) > 30 * 60_000) {
+  const hold = join(home,'threads',thread+'.hold');
+  // The short viewer grant can renew during the longer pending interaction.
+  const held = async () => {
+    try { return Date.now() - (await stat(hold)).mtimeMs < (process.env.IS_SANDBOX === '1' ? 1 : 24) * 3_600_000; }
+    catch { return false; }
+  };
+  if (!record.native && !await held() && Date.now() - (current.lastUsed || Date.now()) > 30 * 60_000) {
     const lock=join(directory,'lock');
     try { await mkdir(lock); } catch(error) { if(error.code==='EEXIST')return;throw error; }
     try {
     await writeFile(join(lock,'owner'),JSON.stringify({pid:process.pid,start:await start(process.pid)}),{mode:0o600});
     const latest=await read(join(directory,'session.json'));
-    let heldNow=false;try{heldNow=Date.now()-(await stat(hold)).mtimeMs<16*60_000;}catch{}
-    if(latest?.session!==record.session||heldNow||Date.now()-(latest.lastUsed||Date.now())<=30*60_000)return;
+    if(latest?.session!==record.session||await held()||Date.now()-(latest.lastUsed||Date.now())<=30*60_000)return;
     for(const child of [record,record.display])if(await alive(child))try{process.kill(child.pid,'SIGTERM');}catch{}
     // Keep ownership until death is confirmed; the next scan escalates a stuck process.
     await new Promise(resolve=>setTimeout(resolve,1000));

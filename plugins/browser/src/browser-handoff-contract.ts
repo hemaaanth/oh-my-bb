@@ -9,17 +9,28 @@ export const browserHandoffHostContract = defineRpcContract({
     output: z.object({ ok: z.boolean(), error: z.string().max(2000).optional(), placement: z.enum(["desktop", "private"]).optional(), workspace: z.string().max(80).optional() }),
   },
 });
-export const browserLiveState=z.object({kind:z.enum(["closed","local","watch","handoff"]),url:z.string().optional()});
-export type BrowserLiveState=z.infer<typeof browserLiveState>;
+const generation = z.string().uuid(), connection = z.string().uuid();
+const session = { threadId, generation };
+const lease = { ...session, connection };
+export const browserLiveState = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("closed") }),
+  z.object({ kind: z.enum(["watch", "handoff", "manual"]), generation, instructions: z.string().optional() })
+]);
+export type BrowserLiveState = z.infer<typeof browserLiveState>;
+const binding = { expires: z.number(), control: z.boolean() };
+const browserConnection = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("page"), token: z.string(), ...binding }),
+  z.object({ kind: z.literal("desktop"), url: z.string(), ...binding }),
+  z.object({ kind: z.literal("elsewhere") })
+]);
+export type BrowserConnection = z.infer<typeof browserConnection>;
 export const browserHandoffRpcContract = defineRpcContract({
-  openBrowserView:{input:z.object({threadId}).strict(),output:browserLiveState},
-  getBrowserView:{input:z.object({threadId}).strict(),output:browserLiveState},
-  closeBrowserView:{input:z.object({threadId}).strict(),output:z.null()},
-  showBrowserHandoff: { input: z.object({ threadId }).strict(), output: z.object({ ok: z.boolean() }) },
-  refreshBrowserHandoff: {
-    input: z.object({ threadId }).strict(),
-    output: z.object({ viewerUrl: z.string().optional(), viewerExpiresAt: z.number().optional(), inlineViewer: z.boolean() }),
-  },
+  openBrowserView: { input: z.object({ threadId }).strict(), output: browserLiveState },
+  getBrowserView: { input: z.object({ threadId }).strict(), output: browserLiveState },
+  closeBrowserView: { input: z.object({ threadId, generation: generation.optional() }).strict(), output: z.null() },
+  connectBrowserView: { input: z.object({ ...lease, control: z.boolean(), pageOnly: z.boolean().optional(), previous: connection.optional() }).strict(), output: browserConnection },
+  disconnectBrowserView: { input: z.object(lease).strict(), output: z.null() },
+  returnBrowserControl: { input: z.object(lease).strict(), output: z.null() },
 });
 
 export const browserHandoffAnswer = z.union([

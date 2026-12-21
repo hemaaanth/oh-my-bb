@@ -151,7 +151,7 @@ it('raises the calling thread window on private displays during thread desktop',
  runInNewContext(`(function(){const op="desktop",args=["desktop"];${desktopOp}})()`,{
   plannedIdentity:()=>({backend:'native',thread:'thr_a',binding:{kind:'temporary'}}),
   withNativeBrowser:(_:unknown,launch:boolean,f:(b:unknown)=>unknown)=>{expect(launch).toBe(false);return f({pid:10,placement:'private',display:{name:':99',authority:'/a',vncSocket:'/tmp/s',pid:11,start:1}});},
-  privateDisplayLive:(b:any)=>b.display,
+  privateDisplayLive:(b:any)=>b.display,desktopTarget:(_:unknown,d:{name:string})=>({display:d.name}),
   existsSync:()=>true,threadHoldPath:()=>'/hold',
   withThreadLock:(_:unknown,f:()=>unknown)=>f(),
   readThreadRecord:()=>({windowId:42,sessions:{s1:'t1'}}),

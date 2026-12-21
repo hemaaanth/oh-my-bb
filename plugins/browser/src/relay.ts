@@ -35,6 +35,22 @@ export function registerRelay(bb: BbPluginApi, cookies: BrowserCookieConnection,
       onClose(s) { clearTimeout(timer); if (socket === s) fail(); },
     };
   }, { auth: "none" });
+  async function send(threadId:string,argv:string[]) {
+    if (!socket || !identity || !await cookies.authorized(pairedToken)) { socket?.close(); fail(); throw new Error("Paired browser relay unavailable or revoked. Open the updated extension in the selected regular profile."); }
+    const pinned = await bb.storage.kv.get(`relay:${threadId}`);
+    const key = `${identity.installation}:${identity.run}`;
+    if (pinned && pinned !== key && argv[0] !== "close") throw new Error("Browser restarted or profile changed. Close this thread's stale relay session before opening another; no tab was selected.");
+    await bb.storage.kv.set(`relay:${threadId}`, key);
+    const id = randomUUID();
+    const { promise, resolve, reject } = Promise.withResolvers<unknown>();
+    const timer = setTimeout(() => { pending.delete(id); reject(new Error("Browser relay operation deadline (30s); inspect state before retrying")); }, 30_000);
+    pending.set(id, { resolve, reject, timer });
+    const thread = await bb.sdk.threads.get({threadId}).catch(() => null);
+    socket.send(JSON.stringify({ id, threadId, label:thread?.title || threadId, argv: argv, deadline: Date.now() + 29_000 }));
+    const result = await promise;
+    if (argv[0] === "close") await bb.storage.kv.delete(`relay:${threadId}`);
+    return result;
+  }
   bb.cli.register({ name: "browser-runtime", summary: "Internal bb-browser transport; use bb-browser", run: async (argv, context) => {
     try {
       const threadId = context.threadId;
@@ -50,20 +66,9 @@ export function registerRelay(bb: BbPluginApi, cookies: BrowserCookieConnection,
         if (request.argv[1] !== "--allow-model") throw new Error("Fast tasks require explicit --allow-model for this task");
         return { exitCode: 0, stdout: JSON.stringify(await fastTask(bb, await settings(), threadId, JSON.parse(request.argv.slice(2).join(" ")))) + "\n" };
       }
-      if (!socket || !identity || !await cookies.authorized(pairedToken)) { socket?.close(); fail(); throw new Error("Paired browser relay unavailable or revoked. Open the updated extension in the selected regular profile."); }
-      const pinned = await bb.storage.kv.get(`relay:${threadId}`);
-      const key = `${identity.installation}:${identity.run}`;
-      if (pinned && pinned !== key && request.argv[0] !== "close") throw new Error("Browser restarted or profile changed. Close this thread's stale relay session before opening another; no tab was selected.");
-      await bb.storage.kv.set(`relay:${threadId}`, key);
-      const id = randomUUID();
-      const { promise, resolve, reject } = Promise.withResolvers<unknown>();
-      const timer = setTimeout(() => { pending.delete(id); reject(new Error("Browser relay operation deadline (30s); inspect state before retrying")); }, 30_000);
-      pending.set(id, { resolve, reject, timer });
-      const thread = await bb.sdk.threads.get({threadId}).catch(() => null);
-      socket.send(JSON.stringify({ id, threadId, label:thread?.title || threadId, argv: request.argv, deadline: Date.now() + 29_000 }));
-      const result = await promise;
-      if (request.argv[0] === "close") await bb.storage.kv.delete(`relay:${threadId}`);
+      const result = await send(threadId, request.argv);
       return { exitCode: 0, stdout: JSON.stringify(result) + "\n" };
     } catch (error) { return { exitCode: 1, stderr: `${error instanceof Error ? error.message : "Browser relay failed"}\n` }; }
   } });
+  return (threadId:string,action:unknown) => send(threadId,["thread","viewer",JSON.stringify(action)]);
 }

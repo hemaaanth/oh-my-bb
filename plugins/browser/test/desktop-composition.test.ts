@@ -24,10 +24,10 @@ it.runIf(!!process.env.BB_TEST_SANDBOXES_SOURCE).each(['open-loss','close-loss']
   if(!child.connected)return Promise.reject(Error('Sandboxes fixture disconnected: '+errors));
   const job=Promise.withResolvers<unknown>(),id=++serial;jobs.set(id,job);child.send({id,method,input});return job.promise;
  };
- // Browser streams only a sandbox's private display. Sandbox holds stay in Browser's test.
+ // Browser supplies a verified isolated display. Sandbox holds stay in Browser’s test.
  const host=makeHostResponse({id:'host_fixture',machineProviderId:'sandbox-fixture',status:'connected'}),thread=makeThreadResponse({id:'thr_fixture',environmentId:'env_fixture'}),actions:string[]=[],rpc:string[]=[];
- const fake=createFakePluginHost({pluginId:'browser',experimental_hostEntry:true,settings:{sandboxesIntegration:true},sdk:{threads:{get:async()=>thread},environments:{get:async()=>({hostId:host.id})},hosts:{get:async()=>host},plugins:{callRpc:async({method,input})=>{rpc.push(method);if(method==='browserHoldV1')return null as never;return await call(method,input) as never;}}},experimental_callHostRpc:async({method,input})=>{
-  if(method==='browserDesktopTarget')return {display:':1234',authority:'/private/authority',owner:{pid:42,start:'100'},displayOwner:{pid:43,start:'101'}};
+ const fake=createFakePluginHost({pluginId:'browser',experimental_hostEntry:true,settings:{sandboxesIntegration:true},sdk:{threads:{get:async()=>thread},environments:{get:async()=>({hostId:host.id})},hosts:{get:async()=>host},plugins:{list:async()=>({plugins:[{id:'sandboxes',status:'running'}]} as never),callRpc:async({method,input})=>{rpc.push(method);if(method==='browserHoldV1')return null as never;return await call(method,input) as never;}}},experimental_callHostRpc:async({method,input})=>{
+  if(method==='browserViewTarget')return {kind:"desktop",target:{display:':1234',authority:'/private/authority',owner:{pid:42,start:'100'},displayOwner:{pid:43,start:'101'}}};
   const action=z.object({action:z.string()}).parse(input).action;actions.push(action);return {ok:true};
  }});
  const inspect=async()=>z.object({sessionLive:z.boolean(),holds:z.array(z.string()),calls:z.array(z.string())}).parse(await call('inspect'));
@@ -35,11 +35,14 @@ it.runIf(!!process.env.BB_TEST_SANDBOXES_SOURCE).each(['open-loss','close-loss']
   await ready.promise;await browserPlugin(fake.bb,async()=>JSON.stringify({state:'disconnected',url:null}));
   if(scenario==='close-loss')await call('openNormally');
   const pending=fake.harness.behavior.callAgentTool('browser_handoff',{reason:'login',instructions:'Fixture'},{threadId:thread.id});
-  if(scenario==='close-loss'){
-   await vi.waitFor(()=>expect(fake.harness.pendingInteractions).toHaveLength(1));
-   fake.harness.behavior.submitInteraction(fake.harness.pendingInteractions[0]!.id,{done:true});
-   expect(await pending).toMatchObject({isError:true});
-  }else{await expect(pending).rejects.toThrow();expect(fake.harness.pendingInteractions).toHaveLength(0);}
+  await vi.waitFor(()=>expect(fake.harness.pendingInteractions).toHaveLength(1));
+  const item=fake.harness.pendingInteractions[0]!;
+  const {generation}=z.object({generation:z.string()}).parse(item.payload);
+  const connect=fake.harness.behavior.callRpc('connectBrowserView',{threadId:thread.id,generation,connection:crypto.randomUUID(),control:true});
+  if(scenario==='open-loss')await expect(connect).rejects.toThrow();
+  else expect(await connect).toMatchObject({kind:'desktop'});
+  fake.harness.behavior.submitInteraction(item.id,{done:true});
+  expect(await pending).toMatchObject({isError:true});
   expect(actions).toEqual(['pause','discard']);expect(rpc).toContain('desktopCloseV1');
   const uncertain=await inspect();expect(uncertain).toMatchObject({sessionLive:true,holds:[expect.any(String)]});
   await expect(fake.harness.behavior.callRpc('closeBrowserView',{threadId:thread.id})).rejects.toThrow();

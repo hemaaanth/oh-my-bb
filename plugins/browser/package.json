@@ -1,7 +1,7 @@
 {
   "name": "bb-plugin-browser",
   "version": "0.3.2",
-  "description": "Automate Brave with isolated logins, live viewing and manual handoff.",
+  "description": "Watch Brave, take control and hand it back in each thread’s Browser panel.",
   "type": "module",
   "bin": {
     "bb-browser": "docker/trusted-browser.mjs"
@@ -13,7 +13,7 @@
   },
   "bb": {
     "name": "Browser",
-    "description": "Automate Brave with isolated logins, live viewing and manual handoff.",
+    "description": "Watch Brave, take control and hand it back in each thread’s Browser panel.",
     "branding": {
       "icon": "Globe"
     },

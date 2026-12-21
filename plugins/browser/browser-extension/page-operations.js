@@ -108,16 +108,53 @@ export async function pageOperation(call, argv, { owned = true, dialog = null } 
     if (result.exceptionDetails) throw Error(result.exceptionDetails.text + ': ' + (result.exceptionDetails.exception?.description || 'page evaluation failed'));
     return result.result?.value;
   };
-  if (owned && command !== 'dialog' && !dialog) await call('Emulation.setFocusEmulationEnabled', { enabled: true });
+  // OMP whileDrawing technique (MIT, see THIRD-PARTY-NOTICES). Keep background
+  // tabs drawing for this one capture without activating or revealing them.
+  const capture = async options => {
+    try {
+      await call('Page.startScreencast', {format:'jpeg',quality:1,maxWidth:1,maxHeight:1});
+      return await call('Page.captureScreenshot', options);
+    } finally { await call('Page.stopScreencast').catch(() => {}); }
+  };
+  if (owned && command !== 'dialog' && command !== 'viewer' && !dialog) await call('Emulation.setFocusEmulationEnabled', { enabled: true });
   if (command === 'viewer') {
     const action = JSON.parse(args.join(' '));
-    if (action.type === 'frame') return dialog?{data:'',dialog}:pageOperation(call, ['screenshot'], {owned:false});
-    if(action.type==='scroll'){if(!Number.isFinite(action.deltaY)||Math.abs(action.deltaY)>1000)throw Error('Invalid viewer scroll');return call('Input.dispatchMouseEvent',{type:'mouseWheel',x:100,y:100,deltaX:0,deltaY:action.deltaY});}
+    if (dialog) {
+      if (action.type === 'frame') return {data:'',dialog};
+      if (action.type !== 'dialog') throw Error('Resolve the open dialog first');
+    } else {
+      const documentId = async () => (await call('Page.getFrameTree')).frameTree.frame.loaderId;
+      const document = await documentId();
+      if (!document) throw Error('Page unavailable');
+      if (action.type === 'frame') {
+        const {cssVisualViewport: viewport} = await call('Page.getLayoutMetrics');
+        const {data} = await capture({format:'jpeg',quality:85,captureBeyondViewport:false});
+        if (document !== await documentId()) throw Error('Page changed while capturing');
+        return {data,document,width:viewport.clientWidth,height:viewport.clientHeight};
+      }
+      if (action.document !== document) throw Error('Page changed before input');
+      if(owned)await call('Emulation.setFocusEmulationEnabled',{enabled:true});
+    }
+    if(action.type==='scroll'){
+      if(!Number.isFinite(action.deltaY)||Math.abs(action.deltaY)>1000)throw Error('Invalid viewer scroll');
+      return call('Input.dispatchMouseEvent',{type:'mouseWheel',x:action.x,y:action.y,deltaX:0,deltaY:action.deltaY});
+    }
     if(action.type==='dialog'){if(!dialog)throw Error('No pending JavaScript dialog');return call('Page.handleJavaScriptDialog',{accept:!!action.accept,promptText:String(action.promptText||'').slice(0,4096)});}
     if (action.type === 'text') return call('Input.insertText', {text:String(action.text || '').slice(0,4096)});
-    if (action.type === 'key') {if(action.modifiers?.length)throw Error('Keyboard shortcuts require a private desktop viewer');return pageOperation(call, ['press',String(action.key || '').slice(0,40)], {owned:false});}
-    if (action.type !== 'pointer' || !['up','down','move'].includes(action.event) || !Number.isFinite(action.x) || !Number.isFinite(action.y) || action.x < 0 || action.x > 16384 || action.y < 0 || action.y > 16384) throw Error('Invalid viewer input');
-    return call('Input.dispatchMouseEvent', {type:action.event === 'move' ? 'mouseMoved' : action.event === 'up' ? 'mouseReleased' : 'mousePressed',x:action.x,y:action.y,button:'left',clickCount:1});
+    if (action.type === 'key') {
+      const key=String(action.key||'').slice(0,40), codes={Enter:13,Tab:9,Escape:27,Backspace:8,Delete:46,ArrowLeft:37,ArrowUp:38,ArrowRight:39,ArrowDown:40,Home:36,End:35,PageUp:33,PageDown:34};
+      const modifiers=(action.modifiers||[]).reduce((n,m)=>n|({Alt:1,Control:2,Meta:4,Shift:8}[m]||0),0);
+      const event={key,modifiers,windowsVirtualKeyCode:codes[key]||(key.length===1?key.toUpperCase().charCodeAt(0):0)};
+      await call('Input.dispatchKeyEvent',{...event,type:'keyDown',...(key==='Enter'?{text:'\r'}:{})});
+      return call('Input.dispatchKeyEvent',{...event,type:'keyUp'});
+    }
+    if (action.type !== 'pointer' || !['up','down','move','tap'].includes(action.event) || !Number.isFinite(action.x) || !Number.isFinite(action.y) || action.x < 0 || action.x > 16384 || action.y < 0 || action.y > 16384) throw Error('Invalid viewer input');
+    // A host command opens one debugger session. Touch state cannot cross sessions.
+    if (action.event === 'tap') {
+      await call('Input.dispatchTouchEvent', {type:'touchStart',touchPoints:[{x:action.x,y:action.y}]});
+      return call('Input.dispatchTouchEvent', {type:'touchEnd',touchPoints:[]});
+    }
+    return call('Input.dispatchMouseEvent', {type:action.event === 'move' ? 'mouseMoved' : action.event === 'up' ? 'mouseReleased' : 'mousePressed',x:action.x,y:action.y,buttons:action.event==='up'?0:1,button:'left',clickCount:1});
   }
   if (command === 'settle') {
     const timeout = args.length ? Number(args[0]) : 3000;
@@ -145,24 +182,19 @@ export async function pageOperation(call, argv, { owned = true, dialog = null } 
     return call('Page.handleJavaScriptDialog', { accept: args[0] === 'accept', promptText: args[1] || '' });
   }
   if (command === 'screenshot') {
-    // OMP whileDrawing technique (MIT; see THIRD-PARTY-NOTICES): no activation or visibility override.
     const scaleIndex = args.indexOf('--scale');
     const scale = scaleIndex < 0 ? 1 : Number(args[scaleIndex + 1]);
     if (!Number.isFinite(scale) || scale < 1 || scale > 4) throw Error('Screenshot scale must be between 1 and 4');
     const full = args.includes('--full');
     if (full && scaleIndex >= 0) throw Error('Screenshot scale cannot be combined with full-page capture');
-    try {
-      await call('Page.startScreencast',{format:'jpeg',quality:1,maxWidth:1,maxHeight:1});
-      const options = {format:'png',captureBeyondViewport:full};
-      if (scale !== 1) {
-        const metrics = await call('Page.getLayoutMetrics');
-        const viewport = metrics.cssVisualViewport || metrics.visualViewport;
-        if (!viewport?.clientWidth || !viewport?.clientHeight) throw Error('Screenshot viewport is unavailable');
-        options.clip = {x:0,y:0,width:viewport.clientWidth,height:viewport.clientHeight,scale};
-      }
-      return await call('Page.captureScreenshot',options);
+    const options = {format:'png',captureBeyondViewport:full};
+    if (scale !== 1) {
+      const metrics = await call('Page.getLayoutMetrics');
+      const viewport = metrics.cssVisualViewport || metrics.visualViewport;
+      if (!viewport?.clientWidth || !viewport?.clientHeight) throw Error('Screenshot viewport is unavailable');
+      options.clip = {x:0,y:0,width:viewport.clientWidth,height:viewport.clientHeight,scale};
     }
-    finally{await call('Page.stopScreencast').catch(()=>{});}
+    return capture(options);
   }
   if (command === 'press' || command === 'key') { await call('Input.dispatchKeyEvent', { type: 'keyDown', key: args[0] }); await call('Input.dispatchKeyEvent', { type: 'keyUp', key: args[0] }); return { key: args[0] }; }
   if (command === 'scroll') return call('Input.dispatchMouseEvent', { type: 'mouseWheel', x: 100, y: 100, deltaX: 0, deltaY: (args[0] === 'up' ? -1 : 1) * Math.min(Number(args[1]) || 500, 10000) });

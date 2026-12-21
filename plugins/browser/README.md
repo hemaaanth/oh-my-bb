@@ -41,25 +41,41 @@ extension in that managed profile. The native doctor's live check verifies the
 browser identity and state through its diagnostic session; it does not prove this
 thread-group extension prerequisite. Thread cleanup does not require grouping.
 
-On sandbox hosts, headed isolated and native handoffs use the optional Sandboxes voxl service for the existing private display. The authenticated viewer streams H.264 and accepts mouse, keyboard and paste. Browser chrome, popups and native dialogs stay in the same session. File-chooser interception is released before handoff. Raw VNC has an owner-only Unix socket and no TCP listener. Geometry stays 1920×1080 in watch and control modes. The whole desktop scales up or down with contain fitting and letterboxing; it is never cropped or resized to the card.
+### One Browser panel
 
-Each desktop grant has one server-enforced viewer lease, including direct links. A second page cannot automatically take over. The wrapper prepares one single-use transfer ticket per ownership generation, valid no longer than the grant. Open session calls BB's public navigation API synchronously with that prepared HTTPS URL. It respects the client's browser preference and does not require a popup window handle. Standalone viewers use a prepared `noopener` link. Issuing or opening the link does not revoke inline viewing; destination ticket consumption does. The inline viewer then becomes a non-streaming **Viewing elsewhere** placeholder. Use **View here** to return explicitly, including after closing the pop-out. A failed launch leaves ownership unchanged. Fullscreen keeps the same frame and connection. Revoked workers are removed rather than left reconnecting. Done, Reply, Cancel and expiry close the viewer before resume/discard. Lost unload or polling requests never imply completion or automatic return.
+Open **Browser** in the thread panel or choose **Open browser** on the request.
+The panel starts in view-only mode. **Take control** pauses automation. Use
+**Hand back control** when finished, including in fullscreen. Reply sends
+direction to the agent. Cancel stops the task and closes its owned session.
+Hiding the panel disconnects the viewer and preserves a pending request.
 
-Without desktop integration, relay and scratch headless handoffs offer page-only controls and explain that browser chrome and OS dialogs are unavailable. On the user's own computer, desktop-placed handoffs name their workspace and never expose the `/viewer` fallback; private-display handoffs stream through Sandboxes in a new browser tab. Native private windows are not on the user's workspace. Regular-profile/relay and scratch headless viewers stay page-only; they never expose a personal desktop. Browser does not install, probe or enable Sandboxes at startup.
+The panel uses BB's signed-in connection for page frames and input. It checks
+the thread's tab list, selected target and current document before input.
+Shared profiles and local workspace windows always use the page path. It also
+works with a paired relay and headless sessions. The page can show web dialogs
+and owned popups. It cannot show browser menus, OS dialogs or file pickers.
 
-Viewer origin policy includes this server's loopback URL, configured `BB_APP_URL`
-and its own connected public URL from the supported `bb connect status --json`
-command. This is read only when issuing a viewer, not at startup. It does not
-probe optional plugins or trust the sandbox's port-tunnel origin. Embedded
-viewers declare their actual parent in the fragment; the host allowlist and
-exact parent window/origin checks must both match. Page-only links are
-app-relative, so local and Connect clients keep their current BB origin.
+A full desktop requires an isolated private display and the optional Sandboxes
+integration. On that path voxl streams the fixed 1920×1080 desktop. The toolbar
+stays outside the page. The panel waits for a frame from the expected embed.
+If Connect blocks the embed or it stalls, Browser first closes the desktop
+grant. Only a confirmed close permits the switch to page controls.
 
-Browser records desktop cleanup ownership before calling Sandboxes. An
-uncertain open is an error, not permission to offer page-only fallback.
-Unconfirmed revocation keeps cleanup ownership and blocks resume; the existing
-discard path stops the browser task. Explicit close and disposal retry retained
-cleanup. A later successful acknowledgement releases the hold.
+Only the current connection can return control. The host must confirm that
+input has stopped before automation resumes. An unconfirmed desktop close
+keeps cleanup ownership for a later retry. Viewer grants expire after at most
+15 minutes. The visible panel renews them. A pending human request lasts up to
+one hour on a sandbox or 24 hours on a local host.
+
+BB's authenticated POST route accepts JSON only from this server's loopback
+URL, configured `BB_APP_URL` and own active Connect origin. The panel keeps
+the page grant in memory. Messages, tool results and panel parameters carry
+no viewer URLs. Old chat previews only open the current panel on click.
+
+Update the plugin and the host's `bb-browser` together after handoffs finish.
+The plugin checks for `thread view-info` before it pauses the browser. Older
+hosts must update before they can serve the panel. Update the extension for
+paired relay sessions and the embedded runtime for new sandbox images.
 
 ### Native profiles and migration
 
@@ -140,16 +156,21 @@ Open/close acknowledgement loss must not offer fallback or resume, and cleanup
 ownership must survive until a confirmed close. The default standalone suite
 skips this explicitly opted-in cross-package check.
 
-Real voxl fixtures cover 320×180 through 3840×2160 viewers and a narrow 360×640
-container, with a fixed 1920×1080 stream and full corner visibility. The narrow
-container letterboxes. Tiny standalone wrapper tools can overlap its upper-right
-corner; embedded wrappers hide those tools. Arbitrary one-pixel containers are
-not a supported scaling promise. These fixtures do not prove the deployed BB
-card/panel or a real-site login.
+For a rendered check, open four fixture tabs in one thread and another page in
+a second thread with the same profile. Switch the first panel to a different
+tab. Confirm that the second thread can navigate while the first is paused.
+Type test data, enter fullscreen, then hand back. Verify both target pages.
+Repeat with a disposable native profile and voxl. Check all four corners in a
+narrow panel. Deny the embed and verify the same panel recovers with the page.
 
 Before deployment, run a real provider image with two simultaneous headed sessions and different fixture accounts. Verify manual OAuth/bot-check handoff through the remote BB URL, viewer expiry/reconnect/cancel, sandbox hold/release, process crash recovery and resource cleanup. Verify home public IP, DNS and WebRTC behavior on the approved Tailscale exit node, then stop its route and prove Brave fails closed. These require provider allocation, tailnet policy and approved credentials. Local fixture success is not evidence for those external gates.
 
 ## Changelog
+
+### Unreleased
+
+- Show one Browser panel for watching and manual input. Keep handback in fullscreen.
+- Restrict shared profiles to thread-owned pages. Retire the Type form and external viewer links.
 
 ### 0.3.2
 
@@ -200,24 +221,20 @@ Browser enrollment uses the existing Sandboxes Tailscale enrollment key by defau
 
 Historical provider results belong to the private implementation, not this public-package review. They are not proof of a public cutover. This review uses disposable local Brave sessions and synthetic accounts. Provider allocation, approved home routing, production BB cards and migration activation require separate owner-authorized acceptance.
 
-### Streaming sandbox handoff
-
-Headed sandbox handoffs now request Sandboxes' shared VNC service for the same paused private display. The viewer streams through voxl and supports direct mouse, keyboard, paste and reconnection. There is no screenshot-polling input transport for this path. Done, Cancel and expiry revoke the viewer before automation resumes or the browser closes. Native/paired regular-profile and scratch headless viewers remain page-scoped; they never expose a personal desktop through VNC.
-
-
-### Inline viewing
-
-Sandbox handoffs open the authenticated desktop in a new browser tab from the compact action card, because per-port `getbb.app` shares may need top-level BB Connect sign-in that cannot finish inside an iframe. Done and Cancel still control pause/resume and revoke access. Agent instructions show a `browser_live` view-only card by default when browser work starts. The agent emits `::browser-live{}` immediately in a progress message before further browser actions, then reuses that card throughout the session. If the embedded preview does not respond within six seconds, the card offers **Open in browser** and **Retry** controls. Closing the card or asking for hidden browsing suppresses automatic reopening. Unavailable streaming does not enable integrations or trigger repeated viewer retries. Automation continues; server-side view-only VNC blocks keyboard, pointer and clipboard input. A handoff replaces the watch grant with interactive access. Closing a view stops streaming without closing an active browser. Watching and interactive handoffs preserve the fixed desktop resolution and fit it into the available viewer space. Watching retains an idle session until the view expires (fifteen minutes); archive/deletion revokes it. Local handoffs use BB attention notifications and never change the user's workspace. Historical directives do not open new streams automatically.
-
 ### Placement on a local host
 
-`BB_BROWSER_DISPLAY` (or `<bb-browser home>/display`) chooses where the native Brave runs: `auto` (the default), `desktop` or `private`. In `auto`, a lit and unlocked Hyprland monitor means someone is at the computer, so Brave uses the configured workspace. A connected phone or web client does not change that. When no monitor is lit and unlocked, a bb Connect client that is connected or was active in the last five minutes selects `private`. Without hypridle or hyprlock, a screen that never sleeps always counts as present; set `BB_BROWSER_DISPLAY=private` before you leave.
+Set `BB_BROWSER_DISPLAY` to `auto`, `desktop` or `private`. Auto chooses
+a private display for recent remote activity or a locked or dark screen with
+remote presence. Otherwise it uses the configured local workspace.
 
 In `auto`, a running Brave keeps its placement until it closes. A presence change never restarts it in the middle of a sign-in. An explicit `desktop` or `private` setting still moves a running Brave, but only when no thread holds it or waits on a handoff. Brave restores its session after that restart, but tabs and their target IDs are not guaranteed to survive.
 
 bb-browser finds the one live Hyprland session itself. Agent shells that lack `HYPRLAND_INSTANCE_SIGNATURE` still place windows on the workspace.
 
-The private display is TigerVNC (`Xvnc` or `Xtigervnc`) with Openbox on an owner-only Unix socket. TCP is off and access needs an X authority cookie. Brave draws only on that display. It keeps the login session bus, because its cookie key is in that session's unlocked keyring. On both sandbox hosts and local private displays, `bb-browser thread desktop [--watch]` gives Sandboxes the display, and Sandboxes streams it through voxl (`~/.cargo/bin` is searched). Both sandbox and local private-display handoffs open the voxl URL in a new browser tab because per-port `getbb.app` shares may need top-level BB sign-in that cannot load inside an iframe. Sandbox `browser_live` embeds a view-only preview in chat and falls back to **Open in browser** or **Retry** if the frame stalls. When Brave stays on the local desktop, the handoff card names the workspace with no `/viewer` link and never changes the user's workspace. `pause` reports the placement and workspace for that card.
+The private display runs TigerVNC with Openbox. Only the owner can use its
+Unix socket. TCP is off. Brave keeps the login session bus for its keyring.
+Only an isolated private display can be streamed. See [One Browser panel](#one-browser-panel)
+for viewer behavior. The panel never exposes the host screen.
 
 ### Global sandbox settings
 
@@ -257,10 +274,6 @@ Browser user-agent and fast-task controls are ordinary Preferences rows. An empt
 Fast-task options are disabled until the private API key is set in Configuration. Only a configured/not-configured boolean reaches the app. A credential change refreshes the controls. The backend also refuses enabling fast tasks or configuring a model/endpoint without a key. No paid model request runs to display settings.
 
 The retired continuous-cookie-sync toggle, scheduled fan-out, host sync handler and local active-session import have been removed. Pairing and authentication snapshots for new sessions remain supported. Existing paired records and private snapshots are preserved; old compatibility routes are only transport for the retained pairing, not continuous sync into active sessions.
-
-### Browser handoff replies
-
-Handoff cards use icon actions for Done, Reply and Cancel. Details is a separate disclosure note. Reply sends bounded user context back to the waiting agent without asserting that the browser action succeeded. The browser resumes for the agent to follow that direction; its viewer grant is still revoked first. Failed viewer cleanup still prevents resumption. Done retains its explicit completion-and-verify behavior. Cancel still discards the waiting session.
 
 ### Page readiness and form filling
 
@@ -302,5 +315,3 @@ private browser data.
 A paired relay can reload its own extension with
 `BB_BROWSER_BACKEND=relay bb-browser extension reload`. This refuses to reload
 while a handoff is paused. Its idle heartbeat keeps the MV3 worker connected.
-
-Native thread display placement also follows `BB_BROWSER_DISPLAY=auto|desktop|private` (or the display setting file). Explicit `desktop` overrides remote presence while preserving the separate thread profile. Desktop windows stay on the configured workspace without focus changes. Only a sandbox's private display supports full desktop streaming; local hosts use page-only controls.

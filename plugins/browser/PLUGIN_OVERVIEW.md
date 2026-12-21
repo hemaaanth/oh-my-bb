@@ -1,20 +1,20 @@
-Browser gives each native BB thread a separately owned Brave window and named tab group. Threads in the same project and browser identity share sign-ins and site storage. Disposable profiles are available for isolated work. Native browsers can use the configured local workspace or a private desktop.
-An optional extension can relay an explicitly paired regular profile, or export
-cookies while that browser stays open. A toolbar popup shows connection and sync
-health. Authentication sharing is off until enabled.
+Watch Brave and take control in BB’s Browser panel. Each thread owns its
+window and tabs. Native threads with the same project and profile share
+sign-ins and site storage. Choose a separate profile for another account
+or a disposable profile for isolated work.
 
-Watch a sandbox's private browser desktop inside chat with the optional Sandboxes
-integration (with a direct **Open in browser** fallback if the inline frame
-stalls). Login, OAuth and bot-check handoffs pause automation and open the same
-desktop in a new browser tab for mouse and keyboard input. Its fixed 1920×1080
-screen scales without cropping. Only one viewer streams at once. Pop-out
-transfers ownership; **View here** returns it. Fullscreen keeps the same
-connection.
+When the agent needs help, choose **Open browser** and **Take control**.
+Sign in or complete the action on the page, then **Hand back control**.
+The controls stay visible in fullscreen. Reply sends the agent a note.
+Cancel stops the browser task.
 
-Without desktop integration, relay and scratch headless handoffs offer page-only controls. Browser chrome
-and OS dialogs are unavailable there. Native placement follows `BB_BROWSER_DISPLAY=auto|desktop|private`. Auto uses a private display when you have recent remote activity or when the screen is off/locked with remote presence, and otherwise uses the configured local workspace. A running browser keeps its placement until it closes. Desktop placement never focuses the window. On your own computer, desktop-placed handoffs name the workspace with no remote page viewer; private-display handoffs stream through Sandboxes in a new tab. Existing native profiles are preserved, not copied.
-Default authentication seeds apply once; new sign-ins stay private to the thread.
-Some sites require manual login. A copied seed does not verify the account.
+Shared profiles show only this thread’s pages. An isolated private display
+can also show browser menus and system dialogs through the optional Sandboxes
+integration. If the desktop cannot load, the panel can switch to page controls
+after it closes the desktop connection. Your personal desktop stays private.
+
+An optional extension connects a regular Brave or Chrome profile. You choose
+whether to export cookies. Some sites still require a manual sign-in.
 
 ## Getting started
 

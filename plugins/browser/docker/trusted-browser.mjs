@@ -2683,9 +2683,13 @@ let step = 'connect';
      if(!(record.tabOrder || Object.values(record.sessions || {})).includes(target.targetId)) continue;
      try { if ((await call('Browser.getWindowForTarget', {targetId:target.targetId})).windowId === record.windowId) owned.push(target); } catch {}
    }
-   // OAuth popups belong to the thread that opened them, even in a new window.
-   const known = new Set(owned.map(t => t.targetId));
-   for (let i = 0; i < targets.length; i++) for (const t of targets) if (known.has(t.openerId) && !known.has(t.targetId)) { known.add(t.targetId); owned.push(t); }
+   // OAuth popups belong to the opener. Chrome tab groups cannot span windows.
+   if (input.op !== 'group') {
+     const known = new Set(owned.map(t => t.targetId));
+     for (const parent of owned) for (const t of targets) if (t.openerId === parent.targetId && !known.has(t.targetId)) {
+       known.add(t.targetId); owned.push(t);
+     }
+   }
  }
  const order = record?.tabOrder || [];
  owned.sort((a, b) => {
@@ -2732,7 +2736,9 @@ let step = 'connect';
    ws.close(); process.stdout.write('{}'); return;
  }
  if (input.op === 'page') {
+   if(input.viewerSelection && owned.some(t=>t.targetId===input.viewerSelection))input.targetId=input.viewerSelection;
    if (!owned.some(t => t.targetId === input.targetId)) throw Error('Target does not belong to this thread');
+   if(input.dialog?.targetId!==input.targetId)input.dialog=null;
    const session = (await call('Target.attachToTarget', {targetId:input.targetId, flatten:true})).sessionId;
    try {
      const {pageOperation} = await import(input.operations);
@@ -2819,9 +2825,9 @@ let step = 'connect';
 function threadCdp(identity, browser, op, extra = {}) {
   const result = spawnSync(nodeRuntime(), ["-e", THREAD_CDP], {
     input: JSON.stringify({ port: browser.port, op, record: readThreadRecord(identity), privateDisplay:browser.placement==="private" && (!identity.shared || (op==="ensure" || op==="new") && !sharedNativeHandoff(identity)), ...extra }),
-    encoding: "utf8", timeout: 20_000, maxBuffer: 1024 * 1024,
+    encoding: "utf8", timeout: 20_000, maxBuffer: op === 'page' ? 8 * 1024 * 1024 : 1024 * 1024,
   });
-  if (result.status !== 0) fail(`could not manage this thread's browser window (${firstLine(result.stderr) || "timed out"}); no other window was selected`);
+  if (result.status !== 0) fail(`could not manage this thread's browser window (${firstLine(result.stderr) || op + " timed out"}); no other window was selected`);
   try { return JSON.parse(result.stdout); } catch { fail("invalid browser window response"); }
 }
 function ensureNativeGroup(identity, browser) {
@@ -2843,11 +2849,12 @@ function ensureNativeEvents(identity, browser) {
   const child=spawn(nodeRuntime(),[join(runtimeDirectory,'session-events.mjs'),directory,home,threadOwner()],{detached:true,stdio:'ignore'});child.on('error',()=>{});child.unref();
   writePrivate(join(directory,'worker.json'),JSON.stringify({pid:child.pid,start:processStart(child.pid),session:session.session}));
 }
-function nativeDialog(identity,args) {
+function nativeDialog(identity,args,targetId) {
   const directory=nativeEventsDirectory(identity);let dialog=null;try{dialog=JSON.parse(readFileSync(join(directory,'dialog.json'),'utf8'));}catch{}
   if(!args[0]||args[0]==='inspect'){console.log(JSON.stringify({pending:dialog}));return 0;}
   if(!dialog||!['accept','dismiss'].includes(args[0]))fail('No pending dialog or unsupported dialog decision');
-  const id=`${process.pid}-${Date.now()}`;writePrivate(join(directory,'dialog-request.json'),JSON.stringify({id,accept:args[0]==='accept',promptText:args[1]||''}));
+  if(targetId && dialog.targetId!==targetId)fail('Selected dialog unavailable');
+  const id=`${process.pid}-${Date.now()}`;writePrivate(join(directory,'dialog-request.json'),JSON.stringify({id,targetId:dialog.targetId,accept:args[0]==='accept',promptText:args[1]||''}));
   const result=waitFor(()=>{try{const r=JSON.parse(readFileSync(join(directory,'dialog-result.json'),'utf8'));return r.id===id?r:null;}catch{return null;}},15000);
   if(!result?.ok)fail(result?.error||'Dialog decision deadline; inspect before retrying');
   console.log(JSON.stringify({handled:true}));return 0;
@@ -2947,6 +2954,9 @@ function closeThreadBrowser(identity, session = null, beforeAction) {
   if (identity.backend === "existing") { verifyExistingBrowser(identity); return withThreadLock(identity, () => close({port:identity.port})); }
   return close(null);
 }
+function desktopTarget(browser,display) {
+  return {display:display.name, authority:display.authority, vncSocket:display.vncSocket, owner:{pid:browser.pid, start:processStart(browser.pid)}, displayOwner:{pid:display.pid, start:display.start}};
+}
 function threadCommand(args) {
   if (!threadOwner()) fail("thread commands require BB_THREAD_ID");
   const op = args[0];
@@ -2981,6 +2991,25 @@ function threadCommand(args) {
     console.log(JSON.stringify({ok:true, workspace:nativeWorkspace(), ...(placement?{placement}:{})})); return 0;
   }
   if (op === "resume") { plannedIdentity();rmSync(threadHoldPath(), {force:true}); return 0; }
+  if (op === "view-info") {
+    const identity = plannedIdentity();
+    const page = browser => withThreadLock(identity, () => {
+      const record = readThreadRecord(identity), current = record?.sessions?.[record.lastSession];
+      if (!current || !threadCdp(identity, browser, "list").tabs.some(tab => tab.targetId === current)) fail("Thread page unavailable");
+      console.log('{"kind":"page"}'); return 0;
+    });
+    if (identity.backend === "existing") { verifyExistingBrowser(identity); return page({port:identity.port}); }
+    if (identity.backend !== "native") fail("No page viewer for this browser backend");
+    return withNativeBrowser(identity, false, browser => {
+      if (!browser || !readThreadRecord(identity)) fail("Thread browser unavailable");
+      // Local workspaces and shared profiles can only show the recorded page.
+      if (browser.placement !== "private" || identity.shared || identity.binding?.kind !== "temporary") return page(browser);
+      const display = privateDisplayLive(browser);
+      if (!display) fail("Private display unavailable");
+      console.log(JSON.stringify({kind:'desktop',target:desktopTarget(browser,display)}));
+      return 0;
+    });
+  }
   if (op === "desktop") {
     // The private display a remote viewer streams. Never the Hyprland desktop.
     if (args.length > 2 || (args[1] && args[1] !== "--watch")) fail("usage: bb-browser thread desktop [--watch]");
@@ -2992,8 +3021,8 @@ function threadCommand(args) {
       const display = privateDisplayLive(browser);
       if (!display) fail(identity.thread?"Thread private desktop unavailable; open this browser first":"the browser runs on this host's own desktop; open the browser workspace there");
       if (!existsSync(threadHoldPath()) && args[1] !== "--watch") fail("pause this thread's browser for interactive access, or pass --watch");
-      if (identity.thread) withThreadLock(identity, () => { if (readThreadRecord(identity)) threadCdp(identity, browser, "focus"); });
-      console.log(JSON.stringify({display:display.name, authority:display.authority, vncSocket:display.vncSocket, owner:{pid:browser.pid, start:processStart(browser.pid)}, displayOwner:{pid:display.pid, start:display.start}}));
+      withThreadLock(identity, () => threadCdp(identity, browser, "focus"));
+      console.log(JSON.stringify(desktopTarget(browser,display)));
       return 0;
     });
   }
@@ -3002,19 +3031,26 @@ function threadCommand(args) {
   const identity = plannedIdentity();
   if (op === "discard") rmSync(threadHoldPath(), {force:true});
   if(op === 'viewer') {
-    if(!existsSync(threadHoldPath()))fail('Viewer expired; this thread is not paused');
+    const action=JSON.parse(args.slice(1).join(' ')||'{}');
     const view=browser=>withThreadLock(identity,()=>{
+      if (!browser) fail('Thread page unavailable');
+      if(action.type!=='frame'&&!existsSync(threadHoldPath()))fail('Viewer expired; this thread is not paused');
       const record=readThreadRecord(identity);if(!record)fail('Thread browser is no longer open');
-      const action=JSON.parse(args.slice(1).join(' ')||'{}');
-      if(action.type==='dialog')return nativeDialog(identity,[action.accept?'accept':'dismiss',action.promptText||'']);
-      const tabs=threadCdp(identity,browser,'list').tabs;
+      // Never persist the user's choice as the agent's next target.
+      let selected;
+      try{selected=JSON.parse(readFileSync(threadHoldPath(),'utf8')).targetId;}catch{}
+      // The capture path can check the selection in the same connection.
+      const tabs=action.type!=='frame'&&(selected||action.type==='tab')?threadCdp(identity,browser,'list').tabs:[];
+      const targetId=tabs.some(t=>t.targetId===selected)?selected:record.sessions?.[record.lastSession];
+      if(!targetId || (action.type!=='frame' && action.current!==targetId))fail('The selected page changed');
       if(action.type==='tab'){
         if(!tabs.some(t=>t.targetId===action.target))fail('Viewer target does not belong to this thread');
-        record.viewerTargetId=action.target;writePrivate(threadRecordPath(identity),JSON.stringify(record));console.log(JSON.stringify({selected:action.target}));return 0;
+        writePrivate(threadHoldPath(),JSON.stringify({targetId:action.target}));
+        console.log(JSON.stringify({selected:action.target}));return 0;
       }
-      const targetId=tabs.some(t=>t.targetId===record.viewerTargetId)?record.viewerTargetId:record.sessions?.[record.lastSession]||Object.values(record.sessions||{})[0];
+      if(action.type==='dialog')return nativeDialog(identity,[action.accept?'accept':'dismiss',action.promptText||''],targetId);
       let dialog=null;try{dialog=JSON.parse(readFileSync(join(nativeEventsDirectory(identity),'dialog.json'),'utf8'));}catch{}
-      const output=threadCdp(identity,browser,'page',{targetId,argv:['viewer',JSON.stringify(action)],dialog,operations:new URL('../browser-extension/page-operations.js',import.meta.url).href});
+      const output=threadCdp(identity,browser,'page',{targetId,viewerSelection:action.type==='frame'?selected:undefined,argv:['viewer',JSON.stringify(action)],dialog,operations:new URL('../browser-extension/page-operations.js',import.meta.url).href});
       console.log(JSON.stringify(output));return 0;
     });
     if(identity.backend === 'native')return withNativeBrowser(identity,false,view);
@@ -3379,7 +3415,7 @@ const USAGE = `bb-browser — Brave through agent-browser with a pinned identity
   bb-browser thread label [chat title]        refresh or override this thread's label
   bb-browser workspace <number|name:NAME|special:NAME>  set the native workspace (default 8)
   bb-browser thread pause|resume|show|close|discard  handoff and cleanup for BB_THREAD_ID
-  bb-browser thread desktop [--watch]               private display target for a remote viewer
+  bb-browser thread desktop [--watch]               isolated private display for the Browser panel
   bb-browser doctor [--offline] [--json]      verify Brave, user agent, egress, and state
   bb-browser egress up|status                 start or inspect Tailscale home egress
   bb-browser state import <name> [file|-]     import cookies/localStorage (values never printed)
@@ -3412,7 +3448,7 @@ Live cookie snapshots use no helper tabs.
 Without a thread ID, legacy explicit sessions share the browser.
 Use browser_handoff in BB when the user must sign in or finish another manual
 action. Its native attention card pauses automation and preserves the window
-until Done or Cancel. thread pause/resume/show/close/discard are its host controls.
+until Hand back control, Reply or Cancel. Watch in the Browser panel.
 BB also cleans up on idle, failure, archive and deletion on connected hosts.
 Native mode refuses --state-name, BB_BROWSER_STATE, --args, --idle-timeout,
 state save, cookies clear, storage clear and set credentials. Managed profiles load the imported default state once, deferred during manual handoff.
@@ -3593,6 +3629,8 @@ let wroteBackendFile = "";
 
 function main(argv) {
   wroteBackendFile = "";
+  const privateInput = argv[0]==='thread' && argv[1]==='viewer' && argv[2]==='--stdin';
+  if (privateInput) argv = ['thread','viewer',readFileSync(0,'utf8')];
   const [command, ...rest] = argv;
   if (command === "profiles") return profilesCommand(rest);
   if (command === "--version" && rest.length === 0) {
@@ -3611,13 +3649,14 @@ function main(argv) {
     }else{
       if(backend&&!['native','existing','agent','isolated','relay'].includes(backend))fail('Unknown browser backend');
       backend=backend||(usesUserspaceTailscale()?'isolated':selectedBackend(argv.some(arg=>arg==='--state-name'||arg.startsWith('--state-name='))?'selected':undefined));env.BB_BROWSER_BACKEND=backend;
-      if(command!=='doctor'){writePrivate(file,backend+'\n');wroteBackendFile=file;}
+      if(command!=='doctor' && !(command==='thread' && ['view-info','viewer'].includes(rest[0]))){writePrivate(file,backend+'\n');wroteBackendFile=file;}
     }
   }
   const isolated = backend === 'isolated' || !backend && usesUserspaceTailscale() && !!threadOwner();
   const runtimeCommand = command && (!['help','--help','-h','provision','state','egress','workspace','layout','render'].includes(command) || isolated && command === 'state' && rest[0] === 'save');
   if (runtimeCommand && (backend === "relay" || command === "fast")) {
     if (!threadOwner()) fail("relay requires BB_THREAD_ID");
+    if (privateInput) fail("Use the paired relay directly for viewer input");
     const result = spawnSync("bb", ["plugin", "run", "browser", Buffer.from(JSON.stringify({argv})).toString("base64url")], {encoding:'utf8', timeout:command === 'fast' ? 70_000 : 35_000,maxBuffer:12*1024*1024});
     const relayUnavailable = backend === "relay" && result.status !== 0 && /Paired browser relay unavailable or revoked/u.test(result.stderr || "");
     if(relayUnavailable && command === "thread" && rest[0] === "discard"){

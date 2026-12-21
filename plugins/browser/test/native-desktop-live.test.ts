@@ -46,13 +46,13 @@ child.once('exit',(code,signal)=>{appendFileSync(process.env.BB_TEST_ENGINE_EXIT
   if(req.url==='/motion'){res.setHeader('Content-Type','text/html');res.end('<!doctype html><title>Native motion fixture</title><style>body{margin:0;background:#121212;color:white}#box{position:absolute;top:200px;width:40px;height:350px;background:rgb(255,0,0);animation:move 3s linear infinite}@keyframes move{from{transform:translateX(100px)}to{transform:translateX(1700px)}}</style><span id="counter"></span><div id="box"></div><script>let n=0;function tick(){document.querySelector("#counter").textContent=++n;requestAnimationFrame(tick)}requestAnimationFrame(tick)</script>');return;}
   const account=new URL(req.url!,'http://fixture').searchParams.get('account');
   if(account)res.setHeader('Set-Cookie',`fixture=${account}; Path=/; SameSite=Lax; Max-Age=3600`);
-  res.setHeader('Content-Type','text/html');res.end('<!doctype html><title>Native desktop fixture</title><h1>Native fixture</h1><label>Name<input id="name"></label><button onclick="document.querySelector(\'h1\').textContent=\'Saved \'+document.querySelector(\'#name\').value">Save</button>');
+  res.setHeader('Content-Type','text/html');res.end('<!doctype html><title>Native desktop fixture</title><h1>Native fixture</h1><label>Name<input id="name"></label><button onclick="document.querySelector(\'h1\').textContent=\'Saved \'+document.querySelector(\'#name\').value">Save</button><button id="oauth" onclick="window.fixturePopup=window.open(\'/popup\',\'oauth\',\'popup,width=600,height=420\');this.textContent=window.fixturePopup?\'Opened\':\'Blocked\'">Sign in</button>');
  });
  await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
  const address=server.address();if(!address||typeof address==='string')throw Error('Fixture listener unavailable');const url=`http://127.0.0.1:${address.port}`;
  const env={...process.env,BB_BROWSER_HOME:root,BB_PROJECT_ID:'proj_native_fixture',BB_BROWSER_NATIVE_SEED:'default',BB_BROWSER_NATIVE_PROFILE_MODE:'project',BB_BROWSER_BACKEND:'native',BB_BROWSER_DISPLAY:'private',BB_BROWSER_PROFILE:'Brave-native-fixture',BB_BROWSER_EGRESS:'direct',BB_BROWSER_STATE:'',BB_BROWSER_REQUIRED_STATE:'',XDG_CONFIG_HOME:join(root,'config'),BB_BROWSER_EXECUTABLE:supervisor,BB_TEST_REAL_BRAVE:process.env.BB_TEST_BRAVE_EXECUTABLE||'/opt/brave-origin-bin/brave',BB_TEST_CHROME_WRAPPER:process.env.BB_TEST_CHROME_WRAPPER||'/opt/brave-origin-bin/brave-origin',BB_TEST_ENGINE_EXITS:exits};
- const start=(thread:string,args:string[])=>{
-  const result=Promise.withResolvers<string>(),child=spawn('bb-browser',args,{env:{...env,BB_THREAD_ID:thread,...(thread==='thr_native_fixture_missing'?{BB_BROWSER_PROFILE:'Brave-native-no-seed-fixture'}:{}),...(thread==='thr_native_disposable'?{BB_BROWSER_NATIVE_PROFILE_MODE:'isolated',BB_BROWSER_NATIVE_SEED:''}:{})},stdio:['ignore','pipe','pipe']});let out='',error='';
+ const start=(thread:string,args:string[],input?:string)=>{
+  const result=Promise.withResolvers<string>(),child=spawn('bb-browser',args,{env:{...env,BB_THREAD_ID:thread,...(thread==='thr_native_fixture_missing'?{BB_BROWSER_PROFILE:'Brave-native-no-seed-fixture'}:{}),...(thread==='thr_native_disposable'?{BB_BROWSER_NATIVE_PROFILE_MODE:'isolated',BB_BROWSER_NATIVE_SEED:''}:{})},stdio:['pipe','pipe','pipe']});let out='',error='';child.stdin.on('error',()=>{}).end(input);
   child.stdout.on('data',chunk=>out+=chunk);child.stderr.on('data',chunk=>error+=chunk);child.once('error',result.reject);child.once('close',code=>code===0?result.resolve(out):result.reject(Error(thread+' '+args.join(' ')+': '+error)));
   return {pid:child.pid!,result:result.promise};
  };
@@ -78,6 +78,7 @@ child.once('exit',(code,signal)=>{appendFileSync(process.env.BB_TEST_ENGINE_EXIT
   const desktopOwners=new Set<string>();
   const fake=createFakePluginHost({pluginId:'browser',experimental_hostEntry:true,sdk:{threads:{get:async()=>thread},environments:{get:async()=>({hostId:host.id})},hosts:{get:async()=>host}},experimental_callHostRpc:async call=>{
    const input=call.input as {threadId:string;action:string};expect(input.threadId).toBe(id);
+   if(call.method==='browserViewTarget')return JSON.parse(await run(id,['thread','view-info']));
    if(input.action==='close'||input.action==='discard')expect(desktopOwners.has(id)).toBe(false);
    await run(id,['thread',input.action]);return {ok:true};
   }});
@@ -107,6 +108,55 @@ child.once('exit',(code,signal)=>{appendFileSync(process.env.BB_TEST_ENGINE_EXIT
    expect(result.data.tabs.map((tab:{targetId:string})=>tab.targetId)).toEqual(windows[index].tabOrder);
   }
   await expect(run(threads[0]!,['thread','desktop','--watch'])).rejects.toThrow('only supports the thread');
+  // Reproduce a second thread navigating on the same display during sign-in.
+  const page=async(action:object,thread=threads[0]!)=>JSON.parse(await start(thread,['thread','viewer','--stdin'],JSON.stringify(action)).result);
+  expect(JSON.parse(await run(threads[0]!,['thread','view-info']))).toEqual({kind:'page'});
+  const first=await page({type:'frame'});
+  expect(first.tabs.map((t:{url:string})=>t.url)).toEqual([url+'/?account=A']);
+  await expect(page({type:'text',text:'blocked'})).rejects.toThrow('not paused');
+  const point=await value(threads[0]!,'(()=>{const r=document.querySelector("#name").getBoundingClientRect();return {x:r.x+5,y:r.y+5}})()');
+  await run(threads[0]!,['thread','pause']);
+  await run(threads[1]!,['open',url+'/?account=B']);
+  const pausedFrame=await page({type:'frame'});
+  expect(pausedFrame.current).toBe(first.current);
+  expect(pausedFrame.tabs).toEqual(first.tabs);
+  const binding={current:pausedFrame.current,document:pausedFrame.document};
+  await expect(page({type:'tab',target:windows[1].tabOrder[0],...binding})).rejects.toThrow('does not belong');
+  await expect(page({type:'text',...binding,document:'old',text:'wrong'})).rejects.toThrow();
+  for(const event of ['down','up'])await page({type:'pointer',event,...point,...binding});
+  await page({type:'text',...binding,text:'only A'});
+  await run(threads[0]!,['thread','resume']);
+  expect(await value(threads[1]!,'document.querySelector("#name").value')).toBe('');
+  expect(await value(threads[0]!,'document.querySelector("#name").value')).toBe('only A');
+  // Reverse the roles. A stays usable while B controls its own OAuth popup.
+  const second=threads[1]!,other=(action:object)=>page(action,second);
+  const button=await value(second,'(()=>{const r=document.querySelector("#oauth").getBoundingClientRect();return {x:r.x+5,y:r.y+5}})()');
+  await run(second,['thread','pause']);
+  const ready=await other({type:'frame'});
+  for(const event of ['down','up'])await other({type:'pointer',event,...button,current:ready.current,document:ready.document});
+  await expect.poll(async()=> (await other({type:'frame'})).tabs.some((tab:{url:string})=>tab.url===url+'/popup'),{timeout:5000}).toBe(true);
+  const initialB=await other({type:'frame'});
+  const popup=initialB.tabs.find((tab:{url:string})=>tab.url===url+'/popup');
+  expect(popup).toBeDefined();
+  expect((await page({type:'frame'})).tabs).toEqual(first.tabs);
+  await other({type:'tab',current:initialB.current,target:popup.id});
+  await run(threads[0]!,['tab','new',url+'/unrelated']);
+  const popupFrame=await other({type:'frame'});expect(popupFrame.current).toBe(popup.id);
+  expect(popupFrame.tabs).toEqual(initialB.tabs);
+  for(let i=0;i<12;i++){
+   const frame=await other({type:'frame'});
+   expect(frame.current).toBe(popup.id);expect(frame.data.length).toBeGreaterThan(100);
+  }
+  await expect(other({type:'tab',current:initialB.current,target:initialB.current})).rejects.toThrow('changed');
+  const popupPage={current:popup.id,document:popupFrame.document};
+  await other({type:'pointer',event:'tap',...point,...popupPage});
+  await other({type:'text',...popupPage,text:'only B'});
+  await run(second,['thread','resume']);
+  expect((await other({type:'frame'})).current).toBe(initialB.current);
+  expect(await value(second,'window.fixturePopup.document.querySelector("#name").value')).toBe('only B');
+  expect(await value(threads[0]!,'document.querySelector("#name").value')).toBe('');
+  await run(threads[0]!,['tab','close','1']);
+  expect(await value(threads[0]!,'document.querySelector("#name").value')).toBe('only A');
   await run(threads[1]!,['close','--all']);
   expect((await record(threads[0]!)).pid).toBe(a.pid);
   expect(await value(threads[0]!,'location.search')).toBe('?account=A');
@@ -148,7 +198,7 @@ child.once('exit',(code,signal)=>{appendFileSync(process.env.BB_TEST_ENGINE_EXIT
   expect(JSON.parse(await leaseCommand.result).data.result).toEqual({leaseFinished:true});await closing.result;
   await retired(threads[0]!,reopened,'close racing a real active command lease');
   await run(threads[0]!,['open',url]);const watched=await record(threads[0]!),events=lifecycle(threads[0]!);
-  expect(await events.harness.behavior.callRpc('openBrowserView',{threadId:events.thread.id})).toMatchObject({kind:'local'});
+  expect(await events.harness.behavior.callRpc('openBrowserView',{threadId:events.thread.id})).toMatchObject({kind:'watch'});
   await events.harness.behavior.emitThreadEvent('thread.archived',{thread:events.thread});
   await retired(threads[0]!,watched,'archive retires an unheld shared native browser');
   await run(threads[0]!,['open',url]);const held=await record(threads[0]!);
@@ -164,6 +214,7 @@ child.once('exit',(code,signal)=>{appendFileSync(process.env.BB_TEST_ENGINE_EXIT
   const disposable=await record(isolated);
   expect(disposable.profile).not.toBe(a.profile);
   expect(await value(isolated,'document.cookie')).toBe('fixture=disposable');
+  expect(JSON.parse(await run(isolated,['thread','view-info']))).toMatchObject({kind:'desktop',target:{display:disposable.display.name}});
   expect(JSON.parse(await run(isolated,['thread','desktop','--watch'])).display).toBe(disposable.display.name);
   await run(isolated,['close','--all']);await retired(isolated,disposable,'isolated native close');
   expect(await contents(join(disposable.profile,'Local State'))).toBeNull();

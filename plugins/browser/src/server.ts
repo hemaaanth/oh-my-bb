@@ -8,7 +8,6 @@ import { loadBrowserSettings } from "./preferences.js";
 import { registerBrowserHandoff, BROWSER_AGENT_INSTRUCTIONS } from "./browser-handoff.js";
 import { registerBrowserProvisioning } from "./browser-sync.js";
 import { trustedBrowserPayload } from "./trusted-browser.js";
-import {browserViewerHostContract} from "./viewer-contract.js";
 import { registerRelay } from "./relay.js";
 import type {ConnectStatus} from "./viewer-origins.js";
 
@@ -56,29 +55,23 @@ export default async function plugin(bb: BbPluginApi,connect?:ConnectStatus) {
     if (held) await requireSandboxes();
     await bb.sdk.plugins.callRpc({ pluginId: "sandboxes", method: "browserHoldV1", input: { hostId, threadId, held }, outputSchema: z.null() });
   };
-  const desktopClient=bb.hosts.experimental_client({contract:browserViewerHostContract}),desktopSessions=new Set<string>();
+  const desktopSessions=new Set<string>();
   const closeDesktop=async(threadId:string)=>{if(!desktopSessions.has(threadId))return;await bb.sdk.plugins.callRpc({pluginId:'sandboxes',method:'desktopCloseV1',input:{threadId},outputSchema:z.null()});desktopSessions.delete(threadId);};
   bb.onDispose(async()=>{await Promise.allSettled([...desktopSessions].map(closeDesktop));});
-  registerBrowserHandoff(bb, { openDesktop:async(hostId,threadId,viewOnly=false)=>{
-    await closeDesktop(threadId);
-    const host=await bb.sdk.hosts.get({hostId}),sandbox=!!host.machineProviderId?.startsWith('sandbox-');
-    // Inline live watch stays sandbox-only. A local host uses a bb Connect port
-    // share on a getbb.app subdomain whose sign-in cannot load inside a chat
-    // iframe, so local streaming is used only for interactive handoffs opened in
-    // a new tab.
-    if(!sandbox&&viewOnly)return null;
-    if(!sandbox&&!(await settings.get()).sandboxesIntegration)return null;
-    await requireSandboxes();
-    const target=await desktopClient.call('browserDesktopTarget',{threadId,watch:viewOnly},{hostId,timeoutMs:30000});
-    if(!target)return null; // Paired regular profiles, scratch headless sessions, and desktop-placed browsers do not stream a desktop.
-    desktopSessions.add(threadId);
-    const result=await bb.sdk.plugins.callRpc({pluginId:'sandboxes',method:'desktopOpenV1',input:{threadId,target,viewOnly},outputSchema:z.object({url:z.string(),expires:z.number()})});
-    return result.url;
-  },closeDesktop,hold, release: (hostId, threadId) => hold(hostId, threadId, false) },connect);
-  registerRelay(bb, cookies, () => settings.get(),async(threadId,held,generation)=>{
+  const relay=registerRelay(bb, cookies, () => settings.get(),async(threadId,held,generation)=>{
     const thread=await bb.sdk.threads.get({threadId});if(!thread.environmentId)throw Error('This thread has no sandbox network host');
     return network((await bb.sdk.environments.get({environmentId:thread.environmentId})).hostId,threadId,held,generation);
   });
+  registerBrowserHandoff(bb, { relay, openDesktop:async(threadId,target,viewOnly)=>{
+    if (!(await settings.get()).sandboxesIntegration) return null;
+    // Check availability only on demand. After open is sent a missing response
+    // needs a confirmed close before the page can take over.
+    const installed = await bb.sdk.plugins.list().catch(() => null);
+    if (!installed?.plugins.some(p => p.id === 'sandboxes' && p.status === 'running')) return null;
+    desktopSessions.add(threadId);
+    return bb.sdk.plugins.callRpc({pluginId:'sandboxes',method:'desktopOpenV1',input:{threadId,target,viewOnly},
+      outputSchema:z.object({url:z.string().regex(/^https:\/\/[a-zA-Z0-9-]+--\d+\.[a-zA-Z0-9.-]+\/#[-\w]{43}$/),expires:z.number()})});
+  },closeDesktop,hold, release: (hostId, threadId) => hold(hostId, threadId, false) },connect);
   const contract = defineRpcContract({
     prepareSandboxV1: { input: z.object({ hostId: z.string() }), output: z.record(z.string(), z.unknown()) },
     legacyHttpV1: { input: z.object({ path: z.enum(["/cookie-sync/pair", "/cookie-sync/snapshot"]), method: z.enum(["POST", "OPTIONS"]), origin: z.string(), authorization: z.string(), body: z.string().max(5 * 1024 * 1024) }), output: z.object({ status: z.number(), body: z.string(), origin: z.string() }) },

@@ -37,16 +37,16 @@ it("Browser loads without Sandboxes and does not enable fast credentials",async(
 });
 it("viewer grants isolate threads and expire on revoke without exposing a desktop listener",async()=>{
  const fake=createFakePluginHost({pluginId:'browser',appUrl:'https://app.example',experimental_hostEntry:true,experimental_callHostRpc:async({input})=>({ok:true,data:JSON.stringify({data:Buffer.from(z.object({threadId:z.string()}).parse(input).threadId).toString('base64')})})});dispose.push(()=>fake.harness.lifecycle.dispose());
- const viewer=registerViewer(fake.bb,async()=>JSON.stringify({state:'disconnected',url:null})),a=new URL(await viewer.issue('thr_a','host_a'),fake.bb.server.loopbackBaseUrl).searchParams.get('token')!,b=new URL(await viewer.issue('thr_b','host_b'),fake.bb.server.loopbackBaseUrl).searchParams.get('token')!;
- const headers={'content-type':'application/json',origin:'https://app.example'};
- const acquire=async(token:string,takeover=false)=>z.object({owner:z.string().nullable()}).parse(await(await fake.harness.behavior.fetchHttp('POST','/viewer-lease',{headers,body:JSON.stringify({token,takeover})})).json()).owner;
- const post=(token:string,owner:string|null)=>fake.harness.behavior.fetchHttp('POST','/viewer-control',{headers,body:JSON.stringify({token,owner,action:{type:'frame'}})});
- expect((await post('bad-token',null)).status).toBe(403);
- const firstOwner=await acquire(a),otherOwner=await acquire(b);expect(await acquire(a)).toBeNull();
- const first=await post(a,firstOwner);expect(first.status).toBe(200);expect(await first.json()).toEqual({data:Buffer.from('thr_a').toString('base64')});
- const nextOwner=await acquire(a,true);expect((await post(a,firstOwner)).status).toBe(409);expect((await post(a,null)).status).toBe(409);
- expect((await post(a,nextOwner)).status).toBe(200);
- viewer.revoke('thr_a');expect((await post(a,nextOwner)).status).toBe(403);expect((await post(b,otherOwner)).status).toBe(200);
+ const viewer=registerViewer(fake.bb,async()=>JSON.stringify({state:'disconnected',url:null}));
+ const a=await viewer.issue('thr_a','host_a',true),b=await viewer.issue('thr_b','host_b',true);
+ const post=(token:string,action:object={type:"frame"})=>fake.harness.behavior.fetchHttp('POST','/viewer-control',{
+  headers:{'content-type':'application/json',origin:'https://app.example','x-bb-browser-grant':token},body:JSON.stringify(action)});
+ expect((await post('bad-token')).status).toBe(403);
+ expect((await post(a.token,{type:"text",text:"blocked",document:"doc",current:"a"})).status).toBe(403);
+ const first=await post(a.token);expect(first.status).toBe(200);expect(await first.json()).toEqual({data:Buffer.from('thr_a').toString('base64')});
+ const next=await viewer.issue('thr_a','host_a',false);expect((await post(a.token)).status).toBe(403);
+ expect((await post(next.token)).status).toBe(200);
+ await viewer.revoke('thr_a');expect((await post(next.token)).status).toBe(403);expect((await post(b.token)).status).toBe(200);
  expect(fake.harness.experimental_hostRpcCalls.map(call=>call.hostId)).toEqual(['host_a','host_a','host_b']);
 });
 it('does not let delayed legacy migration replace a new Browser pairing or authentication seed',async()=>{
@@ -96,21 +96,23 @@ it('applies the two global browser policies to every sandbox without sharing see
  expect(JSON.stringify(fake.harness.logEntries)).not.toContain('private-fixture');
 });
 
-it('keeps a desktop handoff on the user computer without /viewer or Sandboxes RPCs',async()=>{
+it('offers the owned local page without /viewer or Sandboxes RPCs',async()=>{
  const {makeHostResponse,makeThreadResponse}=await import('@get-bb/plugin-sdk/testing');
  const thread=makeThreadResponse({id:'thr_local',environmentId:'env_local'});
  const host=makeHostResponse({id:'local',name:'My desktop',status:'connected',machineProviderId:null});
  const pluginCalls:string[]=[];
  const fake=createFakePluginHost({pluginId:'browser',experimental_hostEntry:true,settings:{sandboxesIntegration:true},
-  experimental_callHostRpc:async({method,input})=>method==='browserThreadControl'?{ok:true,...((input as {action:string}).action==='pause'?{placement:'desktop',workspace:'8'}:{})}:{surface:'fixture'},
+  experimental_callHostRpc:async({method,input})=>method==='browserThreadControl'?{ok:true,...((input as {action:string}).action==='pause'?{placement:'desktop',workspace:'8'}:{})}:{kind:'page'},
   sdk:{threads:{get:async()=>thread},environments:{get:async()=>({hostId:host.id})},hosts:{get:async()=>host},
    plugins:{callRpc:async({method})=>{pluginCalls.push(method);throw Error('unexpected RPC '+method);}}},
  });dispose.push(()=>fake.harness.lifecycle.dispose());
  await plugin(fake.bb,async()=>JSON.stringify({state:'disconnected',url:null}));
- expect(await fake.harness.behavior.callAgentTool('browser_live',{action:'open'},{threadId:thread.id})).toContain('only on sandbox hosts');
+ expect(await fake.harness.behavior.callAgentTool('browser_live',{action:'open'},{threadId:thread.id})).toContain('side panel');
  const done=fake.harness.behavior.callAgentTool('browser_handoff',{reason:'login',instructions:'Sign in, then select Done.'},{threadId:thread.id});
  await vi.waitFor(()=>expect(fake.harness.pendingInteractions).toHaveLength(1));
- expect(fake.harness.pendingInteractions[0]!.payload).toMatchObject({inlineViewer:false,viewerNotice:expect.stringContaining('workspace 8 of My desktop')});
+ expect(fake.harness.pendingInteractions[0]!.payload).toMatchObject({workspace:'8 on My desktop'});
+ const {generation}=z.object({generation:z.string()}).parse(fake.harness.pendingInteractions[0]!.payload);
+ expect(await fake.harness.behavior.callRpc('connectBrowserView',{threadId:thread.id,generation,connection:crypto.randomUUID(),control:false})).toMatchObject({kind:"page"});
  expect(fake.harness.pendingInteractions[0]!.payload).not.toHaveProperty('viewerUrl');
  fake.harness.behavior.submitInteraction(fake.harness.pendingInteractions[0]!.id,{done:true});await done;
  // Desktop-placed local handoffs never open a desktop share or /viewer.
@@ -118,7 +120,7 @@ it('keeps a desktop handoff on the user computer without /viewer or Sandboxes RP
  expect(pluginCalls.filter(method=>method.startsWith('desktop'))).toEqual([]);
 });
 
-it('streams a local private-display handoff through Sandboxes in a new tab',async()=>{
+it.each([true,false])('connects an isolated desktop on demand or uses the page when unavailable (installed %s)',async installed=>{
  const {makeHostResponse,makeThreadResponse}=await import('@get-bb/plugin-sdk/testing');
  const thread=makeThreadResponse({id:'thr_local_priv',environmentId:'env_local'});
  const host=makeHostResponse({id:'local',name:'My desktop',status:'connected',machineProviderId:null});
@@ -126,14 +128,17 @@ it('streams a local private-display handoff through Sandboxes in a new tab',asyn
  const fake=createFakePluginHost({pluginId:'browser',experimental_hostEntry:true,settings:{sandboxesIntegration:true},
   experimental_callHostRpc:async({method,input})=>method==='browserThreadControl'
    ?{ok:true,...((input as {action:string}).action==='pause'?{placement:'private',workspace:'8'}:{})}
-   :{display:':200',authority:'/private/Xauthority',vncSocket:'/tmp/bb-vnc-0123456789abcdef0123456789abcdef.sock',owner:{pid:42,start:'100'},displayOwner:{pid:43,start:'101'}},
+   :{kind:'desktop',target:{display:':200',authority:'/private/Xauthority',vncSocket:'/tmp/bb-vnc-0123456789abcdef0123456789abcdef.sock',owner:{pid:42,start:'100'},displayOwner:{pid:43,start:'101'}}},
   sdk:{threads:{get:async()=>thread},environments:{get:async()=>({hostId:host.id})},hosts:{get:async()=>host},
-   plugins:{callRpc:async({method})=>{pluginCalls.push(method);if(method==='desktopOpenV1')return {url:'https://owner--4567.getbb.app/#grant',expires:Date.now()+60000} as never;if(method==='desktopCloseV1')return null as never;throw Error('unexpected RPC '+method);}}},
+   plugins:{list:async()=>({plugins:installed?[{id:'sandboxes',status:'running'}]:[]} as never),
+    callRpc:async({method})=>{pluginCalls.push(method);if(method==='desktopOpenV1')return {url:'https://owner--4567.getbb.app/#0123456789abcdef0123456789abcdef0123456789a',expires:Date.now()+60000} as never;if(method==='desktopCloseV1')return null as never;throw Error('unexpected RPC '+method);}}},
  });dispose.push(()=>fake.harness.lifecycle.dispose());
  await plugin(fake.bb,async()=>JSON.stringify({state:'connected',url:'https://owner.getbb.app'}));
  const done=fake.harness.behavior.callAgentTool('browser_handoff',{reason:'login',instructions:'Sign in, then select Done.'},{threadId:thread.id});
  await vi.waitFor(()=>expect(fake.harness.pendingInteractions).toHaveLength(1));
- expect(fake.harness.pendingInteractions[0]!.payload).toMatchObject({inlineViewer:false,viewerUrl:'https://owner--4567.getbb.app/#grant',viewerNotice:expect.stringContaining('new tab')});
+ const {generation}=z.object({generation:z.string()}).parse(fake.harness.pendingInteractions[0]!.payload);
+ expect(pluginCalls).toEqual([]);
+ expect(await fake.harness.behavior.callRpc('connectBrowserView',{threadId:thread.id,generation,connection:crypto.randomUUID(),control:true})).toMatchObject(installed?{kind:"desktop",url:'https://owner--4567.getbb.app/#0123456789abcdef0123456789abcdef0123456789a'}:{kind:"page",control:true});
  fake.harness.behavior.submitInteraction(fake.harness.pendingInteractions[0]!.id,{done:true});await done;
- expect(pluginCalls).toEqual(['desktopOpenV1','desktopCloseV1']);
+ expect(pluginCalls).toEqual(installed?['desktopOpenV1','desktopCloseV1']:[]);
 });

@@ -23,7 +23,13 @@ it('keeps native home-routing restrictions', () => {
   expect(() => select('private', 'thr_test', true)).toThrow('local only');
 });
 it('does not pin .backend on doctor and allows relay discard when relay is unavailable', () => {
-  expect(source).toContain("if(command!=='doctor'){writePrivate(file,backend+'\\n');wroteBackendFile=file;}");
+  const pin = source.slice(source.indexOf("      if(command!=='doctor'"), source.indexOf("\n    }\n  }\n  const isolated = backend"));
+  for (const [command, args, shouldPin] of [["doctor", [], false], ["thread", ["view-info"], false],
+    ["thread", ["viewer"], false], ["open", [], true], ["thread", ["pause"], true]] as const) {
+    let pinned = false;
+    runInNewContext(pin, { command, rest: args, file: "binding", backend: "native", writePrivate: () => { pinned = true; } });
+    expect(pinned).toBe(shouldPin);
+  }
   expect(source).toContain('if(relayUnavailable && command === "thread" && rest[0] === "discard")');
   expect(source).toContain('if (process.exitCode !== 0 && wroteBackendFile) rmSync(wroteBackendFile, { force: true });');
 });

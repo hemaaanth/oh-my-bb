@@ -2,7 +2,7 @@
 import { loadPluginApp, renderSlot } from '@get-bb/plugin-sdk/testing/app';
 import { act, fireEvent, waitFor } from '@testing-library/react';
 import { expect, it } from 'vitest';
-import type { BrowserPreferencesView } from '../src/preferences.js';
+import { preferencesSchema, type BrowserPreferencesView } from '../src/preferences.js';
 const app = await loadPluginApp(() => import('../app'));
 
 const initial: BrowserPreferencesView = { migrationPending: false, fastApiKeyConfigured: false, values: {
@@ -16,7 +16,8 @@ it('preserves saved choices during loading and unsaved edits during realtime ref
   let incoming = initial, first = true, fail = true;
   const slot = renderSlot(app.settingsSections.find(section => section.id === 'preferences')!, {}, { rpc: {
     browserPreferences: () => { if (first) { first = false; return pending.promise; } return incoming; },
-    updateBrowserPreferences: (patch: Partial<BrowserPreferencesView['values']>) => {
+    updateBrowserPreferences: input => {
+      const patch = preferencesSchema.partial().parse(input);
       if (fail) throw Error('Fixture save failure');
       incoming = { ...incoming, values: { ...incoming.values, ...patch } }; return incoming;
     },

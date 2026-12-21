@@ -1,10 +1,18 @@
-import "./components/browser-handoff.css";
-import { definePluginApp, experimental_lazy } from "@get-bb/plugin-sdk/app";
+import { useCallback } from "react";
+import { definePluginApp, experimental_lazy, experimental_useAppPanel, useBbContext, useRealtime } from "@get-bb/plugin-sdk/app";
+import { browserTab } from "./components/browser-tab";
 import { BROWSER_HANDOFF_RENDERER } from "./src/browser-handoff-renderer";
 
-const LazyBrowserLive = experimental_lazy(() =>
-  import("./components/browser-live").then((module) => ({ default: module.BrowserLive })),
-);
+function BrowserReveal() {
+  const { threadId } = useBbContext(), panel = experimental_useAppPanel();
+  useRealtime("browser-reveal", useCallback((event: unknown) => {
+    const message = event as { threadId?: unknown; issuedAt?: number; } | null;
+    if (threadId && message?.threadId === threadId && typeof message.issuedAt === "number" && Math.abs(Date.now() - message.issuedAt) < 10000)
+      panel.openTab({ tab: browserTab });
+  }, [panel, threadId]));
+  return null;
+}
+
 const LazyBrowserLiveTab = experimental_lazy(() =>
   import("./components/browser-live-tab").then((module) => ({ default: module.BrowserLiveTab })),
 );
@@ -28,21 +36,12 @@ const LazyBrowserMoreSettings = experimental_lazy(() =>
 );
 
 export default definePluginApp((app) => {
-  app.slots.messageDirective({ id: "browser-live", component: LazyBrowserLive });
+  app.slots.experimental_appOverlay({ id: "browser-reveal", component: BrowserReveal });
+  // Existing transcripts keep a launcher. They never mount or start a stream.
+  app.slots.messageDirective({ id: "browser-live", component: experimental_lazy(() => import("./components/browser-tab").then(m => ({ default: m.BrowserLink }))) });
   app.slots.experimental_tab({
-    context: { kind: "thread" },
-    availability: "action",
-    id: "live-browser",
-    title: "Live browser",
-    icon: "Globe",
-    layout: "flush",
-    component: LazyBrowserLiveTab,
-    run({ panel }) {
-      panel.openTab({
-        tab: { id: "live-browser", context: { kind: "thread" }, availability: "action" },
-        title: "Live browser",
-      });
-    },
+    ...browserTab, title: "Browser", icon: "Globe", layout: "flush", component: LazyBrowserLiveTab,
+    run({ panel }) { panel.openTab({ tab: browserTab }); },
   });
   app.slots.pendingInteraction({ id: BROWSER_HANDOFF_RENDERER, component: LazyBrowserHandoff });
   app.slots.settingsSection({ id: "preferences", component: LazyBrowserPreferencesSettings });

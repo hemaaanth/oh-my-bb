@@ -74,7 +74,17 @@ async function execute(request) {
   let state = sessions.get(request.threadId);
   if (!state) { state = { owned: [], borrowed: [], grouped: [], paused: false, label: request.label || request.threadId }; sessions.set(request.threadId, state); }
   const viewerAction=command==='thread'&&args[0]==='viewer'?JSON.parse(args.slice(1).join(' ')||'{}'):null;
-  const selected=viewerAction?.type==='tab'?Number(viewerAction.target):command==='tab'&&args[0]==='borrow'?Number(args[1]):command==='tab'&&/^\d+$/.test(args[0]||'')?Number(args[0]):state.current;
+  if (viewerAction && state.viewerTargetId) {
+    try { await chrome.tabs.get(state.viewerTargetId); }
+    catch { delete state.viewerTargetId; await save(); }
+  }
+  const current=viewerAction&&state.paused?state.viewerTargetId??state.current:state.current;
+  if (command === 'thread' && args[0] === 'view-info') {
+    if (!current || cancelled.has(current) || ![...state.owned, ...state.borrowed].includes(current)) throw Error('Thread page unavailable');
+    await chrome.tabs.get(current);
+    return {kind:'relay'};
+  }
+  const selected=viewerAction?.type==='tab'?Number(viewerAction.target):command==='tab'&&args[0]==='borrow'?Number(args[1]):command==='tab'&&/^\d+$/.test(args[0]||'')?Number(args[0]):current;
   if(selected!==state.current&&!(command==='tab'&&args[0]==='borrow')&&![...state.owned,...state.borrowed].includes(selected))throw Error('Target does not belong to this thread');
   const needsLease=command!=='close'&&command!=='doctor'&&command!=='identity'&&!(command==='tab'&&['discover','list'].includes(args[0]))&&!(command==='thread'&&['label','resume','discard','show'].includes(args[0]));
   if(needsLease){
@@ -84,20 +94,23 @@ async function execute(request) {
   }
   if (command === 'thread') {
     if (args[0] === 'pause') state.paused = true;
-    else if (args[0] === 'resume') state.paused = false;
+    else if (args[0] === 'resume') { state.paused = false; delete state.viewerTargetId; }
     else if (args[0] === 'show') return { ok: true, message: 'Open the regular profile manually; BB never activates it.' };
     else if (args[0] === 'label') { state.label = args[1] || request.threadId; for (const id of state.owned) await group(state, id, state.label); }
     else if (args[0] === 'discard') { state.paused = false; return execute({ ...request, argv: ['close', '--all'] }); }
     else if (args[0] === 'viewer') {
-      if (!state.paused || ![...state.owned, ...state.borrowed].includes(selected)) throw Error('Viewer expired or target is not owned');
-      if(viewerAction.type==='tab'){state.current=selected;await save();return {selected:String(selected)};}
-      if(cancelled.has(state.current))throw Error('Debugger attachment cancelled by user');
-      if (!attached.has(state.current)) { await chrome.debugger.attach({tabId:state.current},'1.3'); attached.add(state.current); }
-      const call=(method,params={})=>debuggerCommand(state.current,method,params,request.deadline,state.owned.includes(state.current)?state.windowId:undefined);
-      const result=await pageOperation(call, ['viewer',JSON.stringify(viewerAction)], {owned:state.owned.includes(state.current),dialog:dialogs.get(state.current)||null});
+      if ((!state.paused && viewerAction.type!=='frame') || ![...state.owned,...state.borrowed].includes(selected)) throw Error('Viewer expired or target is not owned');
+      if(viewerAction.type!=='frame'&&viewerAction.current!==String(current))throw Error('Selected tab changed');
+      if(viewerAction.type==='tab'){state.viewerTargetId=selected;await save();return {selected:String(selected)};}
+      if(cancelled.has(selected))throw Error('Debugger attachment cancelled by user');
+      if (!attached.has(selected)) { await chrome.debugger.attach({tabId:selected},'1.3'); attached.add(selected); }
+      const owned=state.owned.includes(selected),dialog=dialogs.get(selected)||null;
+      // The panel follows its selected target, including background tabs and popups.
+      const call=(method,params={})=>debuggerCommand(selected,method,params,request.deadline);
+      const result=await pageOperation(call,['viewer',JSON.stringify(viewerAction)],{owned,dialog});
       if(viewerAction.type==='frame'){
         const tabs=[];for(const id of [...state.owned,...state.borrowed])try{const t=await chrome.tabs.get(id);tabs.push({id:String(id),title:t.title,url:t.url});}catch{}
-        return {...result,tabs,current:String(state.current),dialog:dialogs.get(state.current)||null};
+        return {...result,tabs,current:String(selected),dialog};
       }
       return result;
     }

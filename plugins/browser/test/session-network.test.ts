@@ -40,7 +40,7 @@ it('does not launch a replacement if the browser dies after the expected-session
     existsSync:()=>false,openSync:()=>1,closeSync:()=>{},
     spawn:()=>{launches++;throw Error('Unexpected replacement');},
     fetch:async()=>{throw Error('Existing browser died');},
-    process:{pid:456,env:{BB_BROWSER_HEADLESS:'1'}},join,dirname,createHash,AbortSignal,
+    process:{pid:456,getuid:()=>1000,env:{BB_BROWSER_HEADLESS:'1'}},join,dirname,createHash,AbortSignal,
   });
   await expect(run).rejects.toThrow('Existing browser died');
   expect(launches).toBe(0);expect(browserReads).toBe(2);

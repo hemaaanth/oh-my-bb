@@ -15,7 +15,7 @@ import { registerViewer } from "../src/viewer.js";
 const { WebSocketServer } = createRequire(import.meta.url)("ws");
 
 it.runIf(process.env.BB_TEST_REAL_BROWSER === '1')('drives the actual paired extension without claiming or closing personal fixture tabs',async()=>{
- const root=await mkdtemp(join(tmpdir(),'browser-relay-real-'));let handler:ExperimentalPluginWebSocketHandler|undefined,viewerOffline=false;
+ const root=await mkdtemp(join(tmpdir(),'browser-relay-real-'));let handler:ExperimentalPluginWebSocketHandler|undefined;
  const server=createServer(async(req,res)=>{
   try{const chunks:Buffer[]=[];for await(const chunk of req)chunks.push(Buffer.from(chunk));
    if(req.url==='/command'){const body=JSON.parse(Buffer.concat(chunks).toString());const result=await fake.harness.behavior.runCli([Buffer.from(JSON.stringify({argv:body.argv})).toString('base64url')],{threadId:body.threadId});res.writeHead(result.exitCode===0?200:400,{'content-type':'application/json'});res.end(JSON.stringify(result));return;}
@@ -30,31 +30,44 @@ it.runIf(process.env.BB_TEST_REAL_BROWSER === '1')('drives the actual paired ext
   void handlers.onOpen?.(adapter);ws.on('message',(data:Buffer)=>void handlers.onMessage?.(adapter,data.toString()));ws.on('close',(code:number,reason:Buffer)=>void handlers.onClose?.(adapter,{code,reason:reason.toString()}));
  }));
  await new Promise<void>(done=>server.listen(0,'127.0.0.1',done));const address=server.address();if(!address||typeof address==='string')throw Error('No fixture listener');const base=`http://127.0.0.1:${address.port}`;
- const fake=createFakePluginHost({pluginId:'browser',appUrl:base,experimental_hostEntry:true,experimental_callHostRpc:async({input})=>{const request=input as {threadId:string,action:unknown};if(viewerOffline)return {ok:false,data:''};try{return {ok:true,data:await run(['thread','viewer',JSON.stringify(request.action)],request.threadId,'')};}catch{return {ok:false,data:''};}},sdk:{threads:{get:async({threadId})=>({title:'Fixture '+threadId}) as never}}});
+ const fake=createFakePluginHost({pluginId:'browser',appUrl:base,experimental_hostEntry:true,sdk:{threads:{get:async({threadId})=>({title:'Fixture '+threadId}) as never}}});
  const viewer=registerViewer(fake.bb,async()=>JSON.stringify({state:'disconnected',url:null}));
  const settings=fake.bb.settings.define(browserSettingDescriptors),cookies=new BrowserCookieConnection(fake.bb,join(root,'cookies'));await cookies.register();
- vi.spyOn(fake.bb.http,'experimental_websocket').mockImplementation((_path,callback)=>{handler=callback;});registerRelay(fake.bb,cookies,()=>settings.get());
+ vi.spyOn(fake.bb.http,'experimental_websocket').mockImplementation((_path,callback)=>{handler=callback;});const relay=registerRelay(fake.bb,cookies,()=>settings.get());
  const shim=join(root,'bb');await writeFile(shim,`#!${process.execPath}\nconst q=JSON.parse(Buffer.from(process.argv.at(-1),'base64url').toString());fetch(${JSON.stringify(base+'/command')},{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({argv:q.argv,threadId:process.env.BB_THREAD_ID})}).then(r=>r.json()).then(r=>{if(r.stdout)process.stdout.write(r.stdout);if(r.stderr)process.stderr.write(r.stderr);process.exitCode=r.exitCode}).catch(e=>{console.error(e.message);process.exitCode=1});\n`,{mode:0o700});
  const env:NodeJS.ProcessEnv={...process.env,HOME:root,XDG_CONFIG_HOME:join(root,'config'),BB_BROWSER_HOME:join(root,'runtime'),BB_BROWSER_BACKEND:'native',BB_BROWSER_PROFILE:'Brave-relay-fixture',BB_BROWSER_EGRESS:'direct',BB_BROWSER_STATE:'',BB_BROWSER_EXECUTABLE:process.env.BB_TEST_BRAVE_EXECUTABLE||'/opt/brave.com/brave/brave',BB_THREAD_ID:'thr_pairing_fixture'};
  const run=(args:string[],relayThread?:string,backend='relay')=>{const {promise,resolve:done,reject}=Promise.withResolvers<string>();const child=spawn(process.execPath,[resolve('docker/trusted-browser.mjs'),...args],{env:relayThread?{...env,BB_BROWSER_BACKEND:backend,BB_THREAD_ID:relayThread,BB_BROWSER_HEADLESS:backend==='isolated'?'1':'',PATH:root+':'+env.PATH}:env,stdio:['ignore','pipe','pipe']});let out='',error='';child.stdout.on('data',chunk=>out+=chunk);child.stderr.on('data',chunk=>error+=chunk);child.once('error',reject);child.once('close',code=>code===0?done(out):reject(Error(args.join(" ")+": "+error)));return promise;};
- const view=(args:string[])=>run(args,'thr_viewer','isolated');
  try{
   const pairing=await cookies.beginPairing(),origin=await browserExtensionOrigin();await run(['open',origin+'/options.html']);await run(['fill','#server',base]);await run(['fill','#code',pairing.code]);await run(['click','button[type=submit]']);await expect.poll(async()=>(await cookies.status()).paired).toBe(true);
   await run(['tab','new',base+'/fixture']);
   await expect.poll(async()=>{try{return JSON.parse(await run(['doctor'],'thr_a')).connected;}catch{return false;}}).toBe(true);
+  await expect(run(['thread','view-info'],'thr_a')).rejects.toThrow('unavailable');
   await run(['open',base+'/fixture'],'thr_a');
+  expect(JSON.parse(await run(['thread','view-info'],'thr_a'))).toEqual({kind:'relay'});
   const doctor=JSON.parse(await run(['doctor'],'thr_a'));expect(doctor.targetWindow).toBe(doctor.ownedWindow);
   await expect(run(['observe'],'thr_a','native')).rejects.toThrow('different browser backend');
+  const firstId=JSON.parse(await run(['tab','list'],'thr_a')).tabs[0].id;
+  await run(['tab','new',base+'/fixture'],'thr_a');
+  await run(['tab',String(firstId)],'thr_a');
   const point=JSON.parse(await run(['eval','(()=>{const r=document.querySelector("#name").getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2};})()'],'thr_a'));await run(['thread','pause'],'thr_a','');
-  const viewerUrl=new URL(await viewer.issue('thr_a','fixture-host'),base);await view(['open',viewerUrl.href]);
-  await expect.poll(()=>view(['eval','document.querySelector("#status").textContent']),{timeout:15000}).toContain('Connected');
-  await expect.poll(()=>view(['eval','document.querySelector("#screen").naturalWidth>0'])).toContain('true');
-  await view(['eval',`(async()=>{const s=document.querySelector('#screen'),r=s.getBoundingClientRect(),p=${JSON.stringify(point)};for(const type of ['mousedown','mouseup'])s.dispatchEvent(new MouseEvent(type,{bubbles:true,clientX:r.left+p.x*r.width/s.naturalWidth,clientY:r.top+p.y*r.height/s.naturalHeight}));await chain;return true;})()`]);
-  await view(['fill','#text','Human relay']);expect(await view(['eval','document.querySelector("#text").value'])).toContain('Human relay');await view(['click','#input button']);await view(['eval','chain.then(()=>true)']);
-  viewerOffline=true;await expect.poll(()=>view(['eval','document.querySelector("#status").textContent']),{timeout:10000}).toContain('Session unavailable');viewerOffline=false;
-  await view(['click','header > button']);await expect.poll(()=>view(['eval','document.querySelector("#status").textContent']),{timeout:10000}).toContain('Connected');
-  await view(['screenshot',join(root,'viewer.png')]);viewer.revoke('thr_a');
-  await expect.poll(()=>view(['eval','document.querySelector("#status").textContent']),{timeout:10000}).toContain('Viewer expired');
+  const {token}=await viewer.issue("thr_a","fixture-host",false,relay);
+  const post=(action:object)=>fake.harness.behavior.fetchHttp("POST","/viewer-control",{
+    headers:{"content-type":"application/json",origin:base,"x-bb-browser-grant":token},body:JSON.stringify(action)});
+  const capture=async()=>{
+   const response=await post({type:"frame"});expect(response.status).toBe(200);
+   return await response.json() as {current:string;document:string;data:string;tabs:{id:string}[]};
+  };
+  const frame=await capture();
+  const second=frame.tabs.find(t=>t.id!==frame.current)!.id;
+  expect(frame.tabs).toHaveLength(2);expect(frame.current).toBe(String(firstId));
+  expect((await post({type:'tab',current:frame.current,target:second})).status).toBe(200);
+  for(let i=0;i<4;i++)expect((await capture()).current).toBe(second);
+  expect((await post({type:'tab',current:second,target:frame.current})).status).toBe(200);
+  expect(frame.data.length).toBeGreaterThan(100);
+  const {current,document:doc}=frame;
+  for(const event of ["down","up"])expect((await post({type:"pointer",current,document:doc,event,...point})).status).toBe(200);
+  expect((await post({type:"text",current,document:doc,text:"Human relay"})).status).toBe(200);
+  await viewer.revoke("thr_a");expect((await post({type:"frame"})).status).toBe(403);
   await run(['thread','resume'],'thr_a','');expect(await run(['eval','document.querySelector("#name").value'],'thr_a')).toContain('Human relay');
   const image=join(root,'relay.png');await run(['screenshot',image],'thr_a');expect((await readFile(image)).subarray(1,4).toString()).toBe('PNG');
   let observation=JSON.parse(await run(['observe'],'thr_a'));const input=observation.controls.find((row:{tag:string})=>row.tag==='input');await run(['act',JSON.stringify({revision:observation.revision,target:input.id,operation:'fill',value:'Relay Alice'})],'thr_a');
@@ -68,7 +81,7 @@ it.runIf(process.env.BB_TEST_REAL_BROWSER === '1')('drives the actual paired ext
   await run(['close','--all'],'thr_a');
   const still=JSON.parse(await run(['tab','discover'],'thr_c')).tabs;expect(still.some((tab:{id:number})=>tab.id===personal.id)).toBe(true);expect(still.some((tab:{id:number})=>own.some((owned:{id:number})=>owned.id===tab.id))).toBe(false);
  }finally{
-  await view(['thread','discard']).catch(()=>{});for(const thread of ['thr_a','thr_b','thr_c'])await run(['thread','discard'],thread,'').catch(()=>{});await run(['thread','discard']).catch(()=>{});
+  for(const thread of ['thr_a','thr_b','thr_c'])await run(['thread','discard'],thread,'').catch(()=>{});await run(['thread','discard']).catch(()=>{});
   const profile=join(root,'config/BraveSoftware/Brave-relay-fixture');let owner=0;try{owner=Number(/-(\d+)$/.exec(await readlink(join(profile,'SingletonLock')))?.[1]);}catch{}
   if(owner){const command=(await readFile('/proc/'+owner+'/cmdline','utf8')).replaceAll('\0',' ');if(!command.includes(' --user-data-dir='+profile+' ')||command.includes(' --type='))throw Error('Refused to stop an unrelated browser');process.kill(owner,'SIGTERM');await expect.poll(async()=>{try{return (await readFile('/proc/'+owner+'/stat','utf8')).split(') ').at(-1)!.split(' ')[0]==='Z';}catch{return true;}},{timeout:5000}).toBe(true);}
   for(const client of wss.clients)client.terminate();wss.close();server.closeAllConnections();await new Promise<void>(done=>server.close(()=>done()));await fake.harness.lifecycle.dispose();vi.restoreAllMocks();await rm(root,{recursive:true,force:true});

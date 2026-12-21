@@ -1,199 +1,167 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  experimental_Icon as Icon,
-  useRealtime,
-  useRpc,
-  type ExperimentalThreadTabProps,
-  type JsonValue,
+  experimental_Icon as Icon, experimental_useTabVisible, useRealtime, useRpc, useSdk,
+  type ExperimentalThreadActionTabProps,
 } from "@get-bb/plugin-sdk/app";
-import type {
-  browserHandoffRpcContract,
-  BrowserLiveState,
-} from "../src/browser-handoff-contract";
-import { BrowserFrame, ViewerStallNotice } from "./browser-live";
-import { acquireDockedBrowser } from "./docked-view";
-import { useViewerPopout } from "./viewer-controls";
+import type { browserHandoffRpcContract, BrowserConnection, BrowserLiveState } from "../src/browser-handoff-contract";
+import { BROWSER_HANDOFF_RENDERER } from "../src/browser-handoff-renderer";
+import { PageSurface, usePage } from "./browser-page";
+import { Button } from "./ui/button";
 
-const focusRing =
-  "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
-
-function TabIconButton({
-  label,
-  icon,
-  onClick,
-  disabled,
-}: {
-  label: string;
-  icon: string;
-  onClick: () => void;
-  disabled?: boolean;
-}) {
-  return (
-    <button
-      type="button"
-      aria-label={label}
-      title={label}
-      disabled={disabled}
-      onClick={onClick}
-      className={`inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground hover:bg-state-hover hover:text-foreground disabled:pointer-events-none disabled:opacity-50 ${focusRing}`}
-    >
-      <Icon name={icon} aria-hidden className="size-3.5" />
-    </button>
-  );
+export function BrowserLiveTab({ threadId }: ExperimentalThreadActionTabProps) {
+  const visible = experimental_useTabVisible();
+  const [foreground, setForeground] = useState(() => !document.hidden);
+  useEffect(() => {
+    const check = () => setForeground(!document.hidden);
+    document.addEventListener("visibilitychange", check);
+    return () => document.removeEventListener("visibilitychange", check);
+  }, []);
+  return visible && foreground ? <Browser key={threadId} threadId={threadId} /> : null;
 }
 
-export function BrowserLiveTab({
-  threadId,
-}: ExperimentalThreadTabProps & { params: JsonValue | null }) {
+function Browser({ threadId }: { threadId: string; }) {
   const rpc = useRpc<typeof browserHandoffRpcContract>();
-  const [view, setView] = useState<BrowserLiveState | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [attempt, setAttempt] = useState(0);
-  const frame = useRef<HTMLIFrameElement>(null);
-
-  useEffect(() => acquireDockedBrowser(threadId), [threadId]);
-
-  const refresh = useCallback(() => {
-    setView(null);
-    setError(null);
-    void rpc
-      .call("getBrowserView", { threadId })
-      .then(setView)
-      .catch(() => setError("Couldn’t load the live view."));
-  }, [rpc, threadId]);
-
+  const [view, setView] = useState<BrowserLiveState>(), [error, setError] = useState("");
+  const request = useRef(0);
+  const load = useCallback(async (open = false) => {
+    const seq = ++request.current;
+    try {
+      const next = await rpc.call(open ? "openBrowserView" : "getBrowserView", { threadId });
+      if (seq !== request.current) return;
+      setView(next);
+      setError("");
+    } catch { if (seq === request.current) setError("Can’t reach this browser. Check that it’s open on the host."); }
+  }, [threadId, rpc]);
+  const refresh = useCallback(() => void load(), [load]);
   useEffect(refresh, [refresh]);
   useRealtime("browser-view:" + threadId, refresh);
+  if (error || !view || view.kind === "closed") return <div className="flex h-full flex-col items-center justify-center gap-3 p-5 text-center text-sm text-muted-foreground">
+    <span role="status">{error || (!view ? "Connecting…" : "This thread has no live view.")}</span>
+    {(error || view?.kind === "closed") && <Button size="sm" variant="outline" onClick={() => load(true)}>{error ? "Retry" : "Open browser"}</Button>}
+  </div>;
+  return <Session key={view.generation} threadId={threadId} view={view} refresh={refresh} />;
+}
 
-  const change = async (open: boolean) => {
-    setBusy(true);
-    setError(null);
+function Session({ threadId, view, refresh }: { threadId: string; view: Exclude<BrowserLiveState, { kind: "closed"; }>; refresh: () => void; }) {
+  const { generation } = view;
+  const rpc = useRpc<typeof browserHandoffRpcContract>(), sdk = useSdk();
+  const [grant, setGrant] = useState<BrowserConnection>(), [error, setError] = useState("");
+  const [expanded, setExpanded] = useState(false), [ready, setReady] = useState(false), [returning, setReturning] = useState(false);
+  const root = useRef<HTMLDivElement>(null), frame = useRef<HTMLIFrameElement>(null), connection = useRef<string | undefined>(undefined);
+  const page = usePage(grant?.kind === "page" ? grant.token : undefined);
+  const control = grant && grant.kind !== "elsewhere" && grant.control;
+  const connect = useCallback(async (take = false, pageOnly = false, previous?: string) => {
+    const id = crypto.randomUUID();
+    connection.current = id;
+    setGrant(undefined); setError(""); setReady(false);
     try {
-      if (open) {
-        setView(await rpc.call("openBrowserView", { threadId }));
-      } else {
-        await rpc.call("closeBrowserView", { threadId });
-        setView({ kind: "closed" });
-      }
+      const next = await rpc.call("connectBrowserView", { threadId, generation, connection: id, control: take, ...previous ? { previous } : {}, pageOnly });
+      if (id === connection.current) setGrant(next);
+      else await rpc.call("disconnectBrowserView", { threadId, generation, connection: id });
     } catch {
-      setError(
-        open
-          ? "The browser isn’t running. Ask the agent to open it again."
-          : "Couldn’t close the view.",
-      );
-    } finally {
-      setBusy(false);
+      if (id === connection.current) {
+        setError("Can’t reach the browser. Check that it’s still open on the host.");
+        refresh();
+      }
     }
+  }, [rpc, threadId, generation, refresh]);
+  useEffect(() => {
+    void connect();
+    return () => {
+      const id = connection.current;
+      connection.current = undefined;
+      if (id) void rpc.call("disconnectBrowserView", { threadId, generation, connection: id }).catch(() => { });
+    };
+  }, [connect, rpc, generation, threadId]);
+  useEffect(() => {
+    if (!grant || grant.kind === "elsewhere" || returning || error || page.error) return;
+    const remaining = grant.expires - Date.now();
+    const timer = window.setTimeout(() => void connect(grant.control, grant.kind === "page", connection.current), Math.max(1000, remaining - Math.min(10_000, remaining / 5)));
+    return () => window.clearTimeout(timer);
+  }, [grant, connect, returning, error, page.error]);
+  useEffect(() => {
+    if (grant?.kind !== "desktop" || !frame.current) return;
+    const origin = new URL(grant.url).origin, child = frame.current.contentWindow;
+    // Never display a Connect login page. Fall back to this thread's page through BB.
+    const timer = window.setTimeout(() => void connect(grant.control, true, connection.current), 8000);
+    const listen = (event: MessageEvent) => {
+      if (event.source !== child || event.origin !== origin || event.data?.protocol !== "bb-desktop-v1") return;
+      if (event.data.state === "frame") { window.clearTimeout(timer); setReady(true); }
+      if (event.data.state === "elsewhere") { window.clearTimeout(timer); setError("The desktop disconnected."); }
+    };
+    window.addEventListener("message", listen);
+    return () => { window.clearTimeout(timer); window.removeEventListener("message", listen); };
+  }, [grant, connect]);
+
+  const handBack = async () => {
+    const id = connection.current;
+    if (!id || returning) return;
+    setReturning(true);
+    try {
+      await page.flush();
+      setGrant(undefined);
+      const pending = view.kind === "handoff" ? (await sdk.threads.interactions.list({ threadId })).find(item => {
+        if (item.status !== "pending" || item.threadId !== threadId || item.origin?.kind !== "plugin" ||
+          item.origin.pluginId !== "browser" || item.origin.rendererId !== BROWSER_HANDOFF_RENDERER || item.payload.kind !== "plugin") return false;
+        const data = item.payload.data;
+        return data && typeof data === "object" && "generation" in data && data.generation === generation;
+      }) : null;
+      if (view.kind === "handoff" && !pending) throw Error();
+      await rpc.call("returnBrowserControl", { threadId, generation, connection: id });
+      if (pending) await sdk.threads.interactions.respond({ threadId, interactionId: pending.id, value: { done: true } });
+      refresh();
+    } catch {
+      await rpc.call("disconnectBrowserView", { threadId, generation, connection: id }).catch(() => { });
+      setError("Couldn’t confirm handback. Reconnect to check the browser.");
+      refresh();
+    }
+    finally { setReturning(false); }
   };
-
-  const watching = view?.kind === "watch" && view.url ? view.url : null;
-  const popout = useViewerPopout(frame, watching, attempt);
-
-  const statusText = error
-    ? error
-    : view === null
-      ? "Loading…"
-      : watching
-        ? "View only"
-        : view.kind === "local"
-          ? "Live view works on sandbox hosts. On this computer, a browser handoff gives page controls."
-          : view.kind === "handoff"
-            ? "Use the browser handoff in this chat."
-            : busy
-              ? "Opening…"
-              : "Closed";
-
-  return (
-    <div className="flex h-full min-h-0 flex-col bg-background text-sm">
-      <header className="flex h-8 shrink-0 items-center gap-1.5 border-b border-border px-3 text-xs">
-        <Icon name="Globe" aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
-        <span className="shrink-0 font-medium text-foreground">Live browser</span>
-        <span
-          role={error ? "alert" : undefined}
-          className={`min-w-0 flex-1 truncate ${error ? "text-destructive" : "text-muted-foreground"}`}
-          title={statusText}
-        >
-          {statusText}
-        </span>
-        {watching ? (
-          <span className="flex shrink-0 items-center gap-0.5">
-            <TabIconButton
-              label="Fullscreen"
-              icon="Maximize2"
-              onClick={() => void frame.current?.requestFullscreen?.().catch(() => {})}
-            />
-            <TabIconButton
-              label="Open in new tab"
-              icon="ExternalLink"
-              disabled={!popout.canOpen}
-              onClick={() => {
-                try {
-                  popout.open();
-                } catch (cause) {
-                  setError(
-                    cause instanceof Error ? cause.message : "Couldn’t open the session.",
-                  );
-                }
-              }}
-            />
-            <TabIconButton
-              label="Close view"
-              icon="X"
-              disabled={busy}
-              onClick={() => void change(false)}
-            />
-          </span>
-        ) : view?.kind === "closed" ? (
-          <TabIconButton
-            label="Show live browser"
-            icon="Eye"
-            disabled={busy}
-            onClick={() => void change(true)}
-          />
-        ) : null}
-      </header>
-      {watching && popout.stalled ? (
-        <ViewerStallNotice
-          onOpen={() => {
-            try {
-              popout.openInBrowser();
-            } catch (cause) {
-              setError(
-                cause instanceof Error ? cause.message : "Couldn’t open the session.",
-              );
-            }
-          }}
-          onRetry={() => {
-            setError(null);
-            setAttempt((n) => n + 1);
-          }}
-        />
-      ) : null}
-      <div className="min-h-0 flex-1">
-        {watching ? (
-          <BrowserFrame key={attempt} url={watching} frameRef={frame} fill />
-        ) : (
-          <div className="flex h-full items-center justify-center p-4 text-center">
-            <div className="max-w-xs space-y-2">
-              <p className={`text-xs ${error ? "text-destructive" : "text-muted-foreground"}`}>
-                {statusText}
-              </p>
-              {view?.kind === "closed" ? (
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => void change(true)}
-                  className={`inline-flex items-center gap-1.5 rounded-md border border-border px-2.5 py-1 text-xs font-medium text-foreground hover:bg-state-hover disabled:opacity-50 ${focusRing}`}
-                >
-                  <Icon name="Eye" aria-hidden className="size-3.5" />
-                  Show live browser
-                </button>
-              ) : null}
-            </div>
-          </div>
-        )}
+  useEffect(() => {
+    const sync = () => setExpanded(document.fullscreenElement === root.current);
+    const escape = (e: KeyboardEvent) => { if (e.key === "Escape" && !document.fullscreenElement) setExpanded(false); };
+    document.addEventListener("fullscreenchange", sync); document.addEventListener("keydown", escape);
+    return () => { document.removeEventListener("fullscreenchange", sync); document.removeEventListener("keydown", escape); };
+  }, []);
+  const resize = async () => {
+    if (document.fullscreenElement === root.current) return document.exitFullscreen();
+    if (expanded) return setExpanded(false);
+    try { await root.current!.requestFullscreen(); } catch { setExpanded(true); }
+  };
+  const image = page.frame, tabs = image?.tabs ?? [], selected = tabs.find(t => t.id === image?.current);
+  const site = selected?.url && URL.canParse(selected.url) ? new URL(selected.url).host : "";
+  const label = selected?.title || site || (grant?.kind === "desktop" ? "Private desktop" : "Browser");
+  const problem = error || page.error;
+  const loaded = grant?.kind === "desktop" ? ready : !!image;
+  const resizeLabel = expanded ? "Exit fullscreen" : "Fullscreen";
+  const desktop = grant?.kind === "desktop" ? new URL(grant.url) : null;
+  if (desktop) desktop.hash += "&parentOrigin=" + encodeURIComponent(location.origin) + "&panel=1";
+  return <div ref={root} className={"flex min-h-0 flex-col bg-background text-foreground " + (expanded ? "fixed inset-0 z-50" : "h-full")}>
+    <header className="flex min-h-12 shrink-0 flex-wrap items-center gap-1 border-b border-border px-2 py-1.5">
+      <div title={site || label} className="relative flex h-8 min-w-0 flex-1 items-center gap-1.5 overflow-hidden rounded-md px-1.5 text-xs focus-within:ring-1 focus-within:ring-ring">
+        <Icon name="Globe" className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+        <span className="truncate"><bdi>{label}</bdi>{site && site !== label && <span className="ml-2 text-muted-foreground">{site}</span>}</span>
+        {image && tabs.length > 1 && <><span className="shrink-0 text-muted-foreground">{tabs.length} tabs</span>{control && <Icon name="ChevronDown" className="size-3 shrink-0" aria-hidden />}
+          <select aria-label="Browser tabs" className="absolute inset-0 w-full cursor-pointer opacity-0" disabled={!control || returning}
+            value={image.current} onChange={e => page.send({ type: "tab", current: image.current, target: e.target.value })}>
+            {tabs.map((tab, i) => <option key={tab.id} value={tab.id}>{tab.title || "Tab " + (i + 1)}</option>)}
+          </select></>}
       </div>
+      {grant && !problem && (loaded || grant.kind === "elsewhere") && (control ? <Button size="sm" disabled={returning} onClick={handBack}>Hand back control</Button>
+        : <Button size="sm" onClick={() => connect(true, grant.kind === "page", grant.kind === "elsewhere" ? undefined : connection.current)}>{grant.kind === "elsewhere" ? "Take control here" : "Take control"}</Button>)}
+      {control && desktop && ready && <Button size="icon" variant="ghost" aria-label="Keyboard" className="hidden size-8 [@media(pointer:coarse)]:inline-flex" onClick={() =>
+        frame.current?.contentWindow?.postMessage({ protocol: "bb-desktop-v1", action: "keyboard", id: crypto.randomUUID() }, desktop.origin)}><Icon name="Keyboard" aria-hidden /></Button>}
+      <Button variant="ghost" size="icon" className="size-8 shrink-0" aria-label={resizeLabel} onClick={resize}><Icon name={expanded ? "Minimize2" : "Maximize2"} aria-hidden /></Button>
+    </header>
+    {view.instructions && <p className="max-h-[24%] shrink-0 overflow-y-auto whitespace-pre-wrap break-words border-b border-border px-3 py-2 text-sm">{view.instructions}</p>}
+    <div className="relative min-h-0 flex-1 overflow-hidden">
+      {desktop && !problem && <iframe ref={frame} title="Browser session" src={desktop.href} sandbox="allow-scripts allow-same-origin" referrerPolicy="no-referrer"
+        tabIndex={ready && control && !returning ? 0 : -1} className="absolute inset-0 h-full w-full border-0" style={{ opacity: ready ? 1 : 0, pointerEvents: ready && control && !returning ? "auto" : "none" }} />}
+      {image && !problem && grant?.kind === "page" && <PageSurface key={image.current + ":" + image.document} frame={image} send={page.send} control={grant.control && !returning} />}
+      {(!loaded || problem) && <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 p-4 text-center text-sm text-muted-foreground">
+        <span role={problem ? "alert" : "status"}>{problem || (grant?.kind === "elsewhere" ? "Open in another panel." : "Connecting…")}</span>
+        {problem && <Button size="sm" variant="outline" onClick={() => connect(!!control, true, grant && grant.kind !== "elsewhere" ? connection.current : undefined)}>Retry</Button>}
+      </div>}
     </div>
-  );
+  </div>;
 }

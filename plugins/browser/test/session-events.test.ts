@@ -4,7 +4,7 @@ import { expect, it } from 'vitest';
 
 const source = readFileSync(new URL('../docker/session-events.mjs', import.meta.url), 'utf8').replace(/^import .*;\n/gm, '');
 
-async function monitor({held = false, idle = false, native = false, dead = false, replaced = false, busy = false, refreshed = false} = {}) {
+async function monitor({held = false, ageMinutes = 0, idle = false, native = false, dead = false, replaced = false, busy = false, refreshed = false} = {}) {
   const killed: Array<[number, string]> = [], removed: string[] = [], written: string[] = [];
   const released: string[][] = [], closed = Promise.withResolvers<void>();
   let reads = 0;
@@ -25,7 +25,7 @@ async function monitor({held = false, idle = false, native = false, dead = false
     close() {this.onclose?.();}
   }
   await runInNewContext(`(async () => { ${source} })()`, {
-    process: {argv: ['node', 'monitor', '/session', '/home', 'thr_fixture'], pid: 456, kill: (pid: number, signal: string) => killed.push([pid, signal]), on() {}, exit() {closed.resolve();}},
+    process: {env:{IS_SANDBOX:"1"}, argv: ['node', 'monitor', '/session', '/home', 'thr_fixture'], pid: 456, kill: (pid: number, signal: string) => killed.push([pid, signal]), on() {}, exit() {closed.resolve();}},
     readFile: async (path: string) => {
       if (path.endsWith('/session.json')) {
         reads++;
@@ -40,7 +40,7 @@ async function monitor({held = false, idle = false, native = false, dead = false
     writeFile: async (path: string) => {written.push(path);}, rename: async () => {},
     mkdir: async () => {if(busy)throw Object.assign(Error('busy'),{code:'EEXIST'});},
     rm: async (path: string) => {removed.push(path);},
-    stat: async () => {if (!held) throw Error('ENOENT'); return {mtimeMs: Date.now()};},
+    stat: async () => {if (!held) throw Error('ENOENT'); return {mtimeMs: Date.now() - ageMinutes * 60_000};},
     join: (...parts: string[]) => parts.join('/'),
     fetch: async () => ({json: async () => ({webSocketDebuggerUrl: 'ws://fixture'})}),
     WebSocket: Socket, AbortSignal, Promise, queueMicrotask,
@@ -59,7 +59,8 @@ it('keeps a healthy isolated browser above the former RSS and lifetime CPU caps'
   expect(await monitor()).toEqual({killed: [], removed: [], written: []});
 });
 it('keeps an active manual handoff even when agent activity is older than idle retention', async () => {
-  expect(await monitor({idle: true, held: true})).toEqual({killed: [], removed: [], written: []});
+  expect(await monitor({idle: true, held: true, ageMinutes: 45})).toEqual({killed: [], removed: [], written: []});
+  expect(await monitor({idle: true, held: true, ageMinutes: 61})).toEqual(await monitor({idle: true}));
 });
 it('still reaps an idle isolated browser without an active handoff', async () => {
   const result = await monitor({idle: true});

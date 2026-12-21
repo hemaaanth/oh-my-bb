@@ -5,7 +5,7 @@ import { existsSync, openSync, closeSync, readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { pageOperation } from '../browser-extension/page-operations.js';
-import { desktopOperation,prepareDesktop } from './desktop.mjs';
+import { prepareDesktop } from './desktop.mjs';
 import { nodeRuntime } from './node-runtime.mjs';
 import { importState, verifyAccount, validateState, databaseState } from './auth-state.mjs';
 
@@ -42,6 +42,13 @@ for (let i = 0; i < 300; i++) {
   catch (error) { if (error.code !== 'EEXIST') throw error; const owner = await read(join(lock, 'owner')); if (owner && !await alive(owner)) await rm(lock, { recursive: true, force: true }); else await new Promise(resolve => setTimeout(resolve, 100)); }
 }
 if (!locked) throw Error('Session busy (30s); no browser input sent');
+const runtime = join('/tmp', 'bb-ab-' + process.getuid() + '-' + createHash('sha256').update(home).digest('hex').slice(0,16));
+const namespace = session => 'bb-i-' + session.slice(0,12);
+function engine(session, ...args) {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('AGENT_BROWSER_')));
+  return spawnSync('agent-browser', ['--config', input.agentConfig, '--namespace', namespace(session), '--session', 'default', ...args],
+    { encoding: 'utf8', timeout: 30000, env: { ...env, AGENT_BROWSER_SOCKET_DIR: runtime } });
+}
 let ws, record;
 try {
   record = await read(recordFile);
@@ -56,6 +63,8 @@ try {
   const viewer = command === 'thread' && args[0] === 'viewer';
   const viewerInput=viewer?JSON.parse(args.slice(1).join(' ')||'{}'):null;
   const control = command === 'thread';
+  const inspecting = control && args[0]==='view-info';
+  if(viewer && viewerInput.type!=='frame' && !existsSync(holdFile))throw Error('Viewer expired');
   const seeding = command === 'identity' && args[0] === 'seed';
   const verifying = command === 'identity' && args[0] === 'verify';
   if (existsSync(holdFile) && !control && !seeding && !verifying && command !== 'close') throw Error('Browser paused for manual handoff');
@@ -68,14 +77,20 @@ try {
     await mkdir(dirname(holdFile), { recursive: true, mode: 0o700 }); await writeFile(holdFile, 'manual\n', { mode: 0o600 });
     console.log(JSON.stringify({ ok: true, session: record.session, host: record.host }));
   } else if (control && args[0] === 'resume') { await rm(holdFile, { force: true }); console.log('{"ok":true}'); }
-  else if(control&&args[0]==='desktop'){
+  else if (inspecting && record?.display || control && args[0] === 'desktop') {
     if(record?.display&&record.display.geometry!=='1920x1080')throw Error('This desktop uses an old geometry. Drain it with its original runtime before reopening; it was not resized.');
-    if((!existsSync(holdFile)&&args[1]!=='--watch')||!await alive(record)||!await alive(record.display))throw Error('A running headed isolated session is required; pause it for interactive access');
-    console.log(JSON.stringify({display:record.display.name,authority:record.display.authority,vncSocket:record.display.vncSocket,owner:{pid:record.pid,start:record.start},displayOwner:{pid:record.display.pid,start:record.display.start}}));
+    if((!inspecting&&!existsSync(holdFile)&&args[1]!=='--watch')||!await alive(record)||!await alive(record.display))throw Error('A running headed isolated session is required; pause it for interactive access');
+    const target={display:record.display.name,authority:record.display.authority,vncSocket:record.display.vncSocket,owner:{pid:record.pid,start:record.start},displayOwner:{pid:record.display.pid,start:record.display.start}};
+    console.log(JSON.stringify(inspecting?{kind:'desktop',target}:target));
   }
   else if (command === 'close' || control && ['close', 'discard'].includes(args[0])) {
     if (existsSync(holdFile) && args[0] !== 'discard') { console.log('{"ok":true,"held":true}'); }
     else {
+      // Detach only this session's engine. Killing Brave alone leaves its worker running.
+      if (/^[a-f0-9]{32}$/.test(record?.session) && existsSync(join(runtime, 'namespaces', namespace(record.session), 'run', 'default.sock'))) {
+        const closed = engine(record.session, 'close');
+        if (closed.status !== 0) throw Error('Could not detach the isolated browser worker. Retry closing this session.');
+      }
       const owner=await profileOwner(join(directory,'profile'));
       for (const child of [owner,record?.display?.manager,record?.display]) await stop(child);
       await rm(recordFile, { force: true }); await rm(holdFile, { force: true }); console.log('{"ok":true}');
@@ -84,10 +99,11 @@ try {
     if(viewer&&!existsSync(holdFile))throw Error('Viewer expired');
     const dialogArgs=viewer?[viewerInput.accept?'accept':'dismiss',viewerInput.promptText||'']:args;
     const dialog=await read(join(directory,'dialog.json'));
+    if(viewer&&(!dialog||viewerInput.current!==dialog.targetId))throw Error('Selected dialog unavailable');
     if(!dialogArgs[0]||dialogArgs[0]==='inspect')console.log(JSON.stringify({pending:dialog}));
     else {
       if(!dialog||!['accept','dismiss'].includes(dialogArgs[0]))throw Error('No pending dialog or unsupported dialog operation');
-      const id=randomBytes(12).toString('hex');await privateWrite(join(directory,'dialog-request.json'),{id,accept:dialogArgs[0]==='accept',promptText:dialogArgs[1]||''});
+      const id=randomBytes(12).toString('hex');await privateWrite(join(directory,'dialog-request.json'),{id,targetId:dialog.targetId,accept:dialogArgs[0]==='accept',promptText:dialogArgs[1]||''});
       let answer;for(let i=0;i<150;i++){answer=await read(join(directory,'dialog-result.json'));if(answer?.id===id)break;await new Promise(resolve=>setTimeout(resolve,100));}
       if(answer?.id!==id||!answer.ok)throw Error(answer?.error||'Dialog decision deadline; inspect before retrying');
       console.log(JSON.stringify({handled:true,accepted:dialogArgs[0]==='accept'}));
@@ -156,11 +172,6 @@ try {
     if(!await alive(record.monitor)){const events=spawn(nodeRuntime(),[fileURLToPath(new URL('./session-events.mjs',import.meta.url)),directory,home,thread],{detached:true,stdio:'ignore'});events.on('error',()=>{});events.unref();record.monitor={pid:events.pid,start:await processStart(events.pid)};await privateWrite(recordFile,record);}
     const fingerprint = createHash('sha256').update(JSON.stringify([identity.mode, identity.proxy, identity.userAgent])).digest('hex');
     if (record.fingerprint !== fingerprint) throw Error('Session network or identity changed. Close the session before changing its routing; no fallback used');
-    if(viewer&&record.display){
-      if(!existsSync(holdFile))throw Error('Viewer expired; session is not paused');
-      console.log(JSON.stringify(desktopOperation(record.display,viewerInput)));
-      await privateWrite(recordFile,{...record,lastUsed:Date.now()});
-    }else{
     const version = await (await fetch('http://127.0.0.1:' + record.port + '/json/version', { signal: AbortSignal.timeout(5000) })).json();
     const endpoint = new URL(version.webSocketDebuggerUrl);
     if (endpoint.hostname !== '127.0.0.1' && endpoint.hostname !== 'localhost') throw Error('Nonlocal debugger refused');
@@ -177,20 +188,29 @@ try {
       else if (message.method === 'Page.screencastFrame') void call('Page.screencastFrameAck', { sessionId: message.params.sessionId }, message.sessionId).catch(() => {});
     };
     const targets = (await call('Target.getTargets')).targetInfos.filter(t => t.type === 'page');
-    const runtime=join('/tmp','bb-ab-'+process.getuid()+'-'+createHash('sha256').update(home).digest('hex').slice(0,16)),namespace='bb-i-'+record.session.slice(0,12);await mkdir(runtime,{recursive:true,mode:0o700});await chmod(runtime,0o700);
-    const pinDirectory = join(runtime,'namespaces',namespace,'run'); await mkdir(pinDirectory,{recursive:true,mode:0o700});
+    await mkdir(runtime,{recursive:true,mode:0o700});await chmod(runtime,0o700);
+    const pinDirectory = join(runtime,'namespaces',namespace(record.session),'run'); await mkdir(pinDirectory,{recursive:true,mode:0o700});
     const pinFile = join(pinDirectory,'default.target');
     const pinned = await read(pinFile);
     const usable=targets.filter(t=>!/^chrome(?:-extension)?:/.test(t.url));
     let target = usable.find(t=>t.targetId === pinned?.targetId) || usable.find(t => t.targetId === record.target);
-    if(viewer){
-      if(viewerInput.type==='tab'){if(!usable.some(t=>t.targetId===viewerInput.target))throw Error('Viewer target is outside this session');record.viewerTargetId=viewerInput.target;}
-      target=usable.find(t=>t.targetId===record.viewerTargetId)||target;
+    if(viewer || inspecting){
+      // The user's selection expires with the pause. Leave the agent's target unchanged.
+      const selected=(await read(holdFile))?.targetId;
+      target=usable.find(t=>t.targetId===selected)||target;
+      if(!target || viewer && viewerInput.type!=='frame' && viewerInput.current!==target.targetId)throw Error('Selected browser page unavailable');
+      if(viewerInput?.type==='tab'){
+        target=usable.find(t=>t.targetId===viewerInput.target);
+        if(!target)throw Error('Viewer target is outside this session');
+        await privateWrite(holdFile,{targetId:target.targetId});
+      }
+      if(dialog?.targetId!==target.targetId)dialog=null;
     }
-    if(!target)target={targetId:(await call('Target.createTarget',{url:'about:blank',background:true})).targetId,url:'about:blank'};
     if (!target) target = { targetId: (await call('Target.createTarget', { url: 'about:blank', background: true })).targetId };
-    record.target = target.targetId;
-    if(!pinned)await privateWrite(pinFile,{targetId:target.targetId,url:target.url||'about:blank',pinned:true});
+    if(!viewer && !inspecting){
+      record.target = target.targetId;
+      if(!pinned)await privateWrite(pinFile,{targetId:target.targetId,url:target.url||'about:blank',pinned:true});
+    }
     const sessionId = (await call('Target.attachToTarget', { targetId: target.targetId, flatten: true })).sessionId;
     const page = (method, params) => call(method, params, sessionId);
     if(command !== 'dialog' && !dialog)await page('Page.enable');
@@ -218,16 +238,10 @@ try {
     if(existsSync(join(directory,'seed-error'))&&!control&&!seeding&&command!=='doctor'&&!verifying)throw Error('Login import needs attention. Pause for manual login, then run identity verify.');
     if (!control && !seeding && !verifying && command!=='doctor' && !existsSync(join(directory,'seed-applied'))) { if(identity.state)await applySeed(JSON.parse(await readFile(identity.state,'utf8'))); else await privateWrite(join(directory,'seed-applied'),{at:Date.now()}); }
     let result;
-    if (viewer) {
-      if (!existsSync(holdFile)) throw Error('Viewer expired; session is not paused');
-      const action = viewerInput;
-      if (action.type === 'frame') result = {...(dialog?{data:''}:await pageOperation(page, ['screenshot'])),tabs:usable.map(t=>({id:t.targetId,title:t.title,url:t.url})),current:target.targetId,dialog};
-      else if(action.type==='tab')result={selected:target.targetId};
-      else if(action.type==='scroll')result=await pageOperation(page,['scroll',action.deltaY<0?'up':'down',String(Math.abs(action.deltaY))]);
-      else if (action.type === 'pointer') { if (!Number.isFinite(action.x) || !Number.isFinite(action.y) || action.x < 0 || action.x > 16384 || action.y < 0 || action.y > 16384) throw Error('Invalid viewer coordinates'); result = await page('Input.dispatchMouseEvent', { type: action.event === 'move' ? 'mouseMoved' : action.event === 'up' ? 'mouseReleased' : 'mousePressed', x: action.x, y: action.y, button: 'left', clickCount: 1 }); }
-      else if (action.type === 'text') result = await page('Input.insertText', { text: String(action.text || '').slice(0, 4096) });
-      else if (action.type === 'key') result = await pageOperation(page, ['press', String(action.key || '').slice(0, 40)]);
-      else throw Error('Unknown viewer action');
+    if (inspecting) result = {kind:'page'};
+    else if (viewer) {
+      result = viewerInput.type==='tab' ? {selected:target.targetId} : await pageOperation(page,['viewer',JSON.stringify(viewerInput)],{dialog});
+      if(viewerInput.type==='frame')Object.assign(result,{tabs:usable.map(t=>({id:t.targetId,title:t.title,url:t.url})),current:target.targetId,dialog});
     } else if (control && args[0] === 'show') { if (record.headless) throw Error('This scratch session is headless; create a headed session for handoff'); result = { ok: true, session: record.session }; }
     else if (command === 'doctor') result = {connected:true,session:record.session,thread,host:record.host,authentication:'isolated profile',headed:!record.headless,egress:record.egress || identity.mode,dialog,errors:await read(join(directory,'diagnostics.json')) || []};
     else if (command === 'wait' && args.length === 1 && /^\d+$/.test(args[0])) {
@@ -282,19 +296,18 @@ try {
     }
     else if (['observe', 'act', 'dialog', 'screenshot', 'settle'].includes(command)) result = await pageOperation(page, [command,...args], { dialog });
     else {
-      const engineEnv={...Object.fromEntries(Object.entries(process.env).filter(([key])=>!key.startsWith('AGENT_BROWSER_'))),AGENT_BROWSER_SOCKET_DIR:runtime};
-      const connected=spawnSync('agent-browser',['--config',input.agentConfig,'--namespace',namespace,'--session','default','connect',String(record.port)],{encoding:'utf8',timeout:30000,env:engineEnv});
+      const connected = engine(record.session, 'connect', String(record.port));
       if(connected.status!==0)throw Error('Could not connect general engine to the isolated browser: '+(connected.stderr?.trim()||connected.error?.code||`exit ${connected.status}, signal ${connected.signal||'none'}`));
-      const binding=command === 'tab' ? {status:0} : spawnSync('agent-browser',['--config',input.agentConfig,'--namespace',namespace,'--session','default','--cdp',String(record.port),'--pin-tab','tab',target.targetId],{encoding:'utf8',timeout:30000,env:{...Object.fromEntries(Object.entries(process.env).filter(([key])=>!key.startsWith('AGENT_BROWSER_'))),AGENT_BROWSER_SOCKET_DIR:runtime}});
+      const args = ['--cdp', String(record.port), '--pin-tab'];
+      const binding = command === 'tab' ? {status:0,stderr:''} : engine(record.session, ...args, 'tab', target.targetId);
       if(binding.status!==0)throw Error('Could not bind the general engine to this session target: '+binding.stderr.trim());
-      const child = spawnSync('agent-browser', ['--config', input.agentConfig, '--namespace', namespace, '--session', 'default', '--cdp', String(record.port), '--pin-tab', ...argv], { encoding: 'utf8', timeout: 30000, env: {...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('AGENT_BROWSER_'))),AGENT_BROWSER_SOCKET_DIR:runtime} });
+      const child = engine(record.session, ...args, ...argv);
       if (child.stdout) process.stdout.write(child.stdout); if (child.stderr) process.stderr.write(child.stderr); process.exitCode = child.status ?? 1;
       record.target=(await read(pinFile))?.targetId||record.target;
     }
     await call('Target.detachFromTarget', { sessionId }).catch(() => {});
     if (result !== undefined) { if (command === 'screenshot' && args[0] && !args[0].startsWith('--')) { await writeFile(args[0], Buffer.from(result.data, 'base64'), { mode: 0o600 }); console.log(JSON.stringify({ path: args[0] })); } else console.log(JSON.stringify(result)); }
     await privateWrite(recordFile, { ...record, dialog, lastUsed: Date.now() });
-    }
   }
 } catch (error) {
   if (error.code !== 'BB_BROWSER_REACQUIRE') throw error;
