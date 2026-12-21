@@ -3135,6 +3135,7 @@ type ThreadChainData = {
   } | null;
 };
 
+
 function ChainEntryIcon({ option, className = "size-3.5 shrink-0" }: {
   option: Pick<ThreadChainOptionInfo, "entry" | "label" | "kind">;
   className?: string;
@@ -3147,121 +3148,137 @@ function ChainEntryIcon({ option, className = "size-3.5 shrink-0" }: {
   if (option.kind === "chatgpt-oauth" || lower.includes("openai") || lower.includes("chatgpt")) {
     return <GatewayChatGPTIcon className={className} />;
   }
-  return <Icon name="KeyRound" className={cn(className, "text-muted-foreground")} />;
+  return <Icon name="model-gateway/gateway" className={cn(className, "text-muted-foreground")} />;
 }
 
-function billingTag(option: ThreadChainOptionInfo): { text: string; paid: boolean } {
-  if (option.billing === "subscription") return { text: "Sub", paid: false };
-  if (option.creditRemainingUsd !== null) return { text: `${usd(option.creditRemainingUsd)} API`, paid: true };
-  return { text: "Paid API", paid: true };
+function compactMetric(option: ThreadChainOptionInfo): {
+  utilization: number | null;
+  text: string | null;
+  tone: "normal" | "paid" | "danger";
+} {
+  if (option.billing === "api") {
+    return {
+      utilization: null,
+      text: option.creditRemainingUsd !== null ? usd(option.creditRemainingUsd) : "Paid",
+      tone: "paid",
+    };
+  }
+  if (option.accounts.length === 1) {
+    const account = option.accounts[0]!;
+    const bad = account.status === "exhausted" || account.status === "held" || account.status === "error";
+    return {
+      utilization: account.utilization,
+      text: account.status === "held" ? "429" : account.status === "error" ? "err" : account.utilizationLabel,
+      tone: bad ? "danger" : "normal",
+    };
+  }
+  return { utilization: null, text: null, tone: "normal" };
 }
 
 function SortableThreadChainRow({
   option,
+  requestedModel,
   active,
   canRemove,
   saving,
   onRemove,
 }: {
   option: ThreadChainOptionInfo;
+  requestedModel: string | null;
   active: boolean;
   canRemove: boolean;
   saving: boolean;
   onRemove: () => void;
 }) {
-  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id: option.entry });
-  const style = { transform: CSS.Transform.toString(transform), transition };
-  const billing = billingTag(option);
-  const modelLabel = option.mappedModel ? modelDisplayName(option.mappedModel) : null;
+  const sortable = useSortable({ id: option.entry });
+  const style = { transform: CSS.Transform.toString(sortable.transform), transition: sortable.transition };
+  const metric = compactMetric(option);
+  const mappedDiff = option.mappedModel !== null && option.mappedModel !== requestedModel
+    ? modelDisplayName(option.mappedModel)
+    : null;
+  const multiAccount = option.accounts.length > 1;
 
   return (
     <li
-      ref={setNodeRef}
+      ref={sortable.setNodeRef}
       style={style}
       className={cn(
-        "flex items-start gap-2 rounded-lg border px-2 py-2 transition-colors",
-        active ? "border-warning/40 bg-warning/5" : "border-border/70 bg-background/60",
-        isDragging && "z-10 shadow-md ring-1 ring-border",
+        "group px-2 py-1.5 transition-colors",
+        active && "bg-warning/8",
+        sortable.isDragging && "z-10 rounded-md bg-popover shadow-md ring-1 ring-border",
       )}
     >
-      <button
-        type="button"
-        aria-label={`Drag to reorder ${option.label}`}
-        disabled={saving}
-        className="mt-0.5 cursor-grab touch-none rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground active:cursor-grabbing"
-        {...attributes}
-        {...listeners}
-      >
-        <Icon name="GripVertical" className="size-3.5" />
-      </button>
-      <div className="min-w-0 flex-1 space-y-1">
-        <div className="flex items-center gap-1.5">
-          <ChainEntryIcon option={option} className="size-3.5 shrink-0" />
-          <span className="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
-            {option.label}
+      <div className="flex items-center gap-1.5">
+        <button
+          ref={sortable.setActivatorNodeRef}
+          type="button"
+          aria-label={`Drag to reorder ${option.label}`}
+          disabled={saving}
+          className="cursor-grab touch-none rounded p-0.5 text-muted-foreground/70 hover:text-foreground active:cursor-grabbing"
+          {...sortable.attributes}
+          {...sortable.listeners}
+        >
+          <Icon name="DragDropVertical" className="size-3" />
+        </button>
+        <ChainEntryIcon option={option} className="size-3.5 shrink-0" />
+        <span className="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
+          {option.label}
+          {mappedDiff === null ? null : (
+            <span className="ml-1 font-normal text-muted-foreground">· {mappedDiff}</span>
+          )}
+        </span>
+        {active ? <span className="size-1.5 shrink-0 rounded-full bg-warning" title="Active" /> : null}
+        {metric.utilization !== null ? (
+          <span aria-hidden="true" className="h-1 w-9 shrink-0 overflow-hidden rounded-full bg-muted">
+            <UsageFill used={usagePercent(metric.utilization)} />
           </span>
-          {active ? (
-            <span className="shrink-0 rounded-full bg-warning/15 px-1.5 py-0.5 text-2xs font-medium text-warning-text">
-              Active
-            </span>
-          ) : null}
+        ) : null}
+        {metric.text === null ? null : (
           <span
             className={cn(
-              "shrink-0 rounded-full px-1.5 py-0.5 text-2xs tabular-nums",
-              billing.paid
-                ? "bg-warning/10 font-medium text-warning-text"
-                : "bg-muted text-muted-foreground",
+              "shrink-0 text-2xs tabular-nums",
+              metric.tone === "paid"
+                ? "font-medium text-warning-text"
+                : metric.tone === "danger"
+                  ? "text-destructive-text"
+                  : "text-muted-foreground",
             )}
           >
-            {billing.text}
+            {metric.text}
           </span>
-        </div>
-        {modelLabel === null ? null : (
-          <div className="flex items-center gap-1 text-2xs text-muted-foreground">
-            <span aria-hidden="true">→</span>
-            <span className="truncate font-mono">{modelLabel}</span>
-          </div>
         )}
-        {option.accounts.length === 0 ? null : (
-          <div className="space-y-1 pt-0.5">
-            {option.accounts.map((account) => {
-              const pct = usagePercent(account.utilization);
-              const exhausted = account.status === "exhausted" || account.status === "held" || account.status === "error";
-              return (
-                <div key={account.id} className="flex items-center gap-1.5 text-2xs tabular-nums">
-                  <span className={cn("min-w-0 flex-1 truncate", exhausted ? "text-muted-foreground/70 line-through" : "text-muted-foreground")}>
-                    {account.label}
-                  </span>
-                  {account.utilization !== null ? (
-                    <span aria-hidden="true" className="h-1 w-12 shrink-0 overflow-hidden rounded-full bg-muted">
-                      <UsageFill used={pct} />
-                    </span>
-                  ) : null}
-                  <span className={cn("shrink-0 text-right", exhausted ? "text-destructive-text" : "text-muted-foreground")}>
-                    {account.status === "exhausted"
-                      ? `${account.utilizationLabel ?? ""} exhausted`.trim()
-                      : account.status === "held"
-                        ? "rate limited"
-                        : account.status === "error"
-                          ? "error"
-                          : account.utilizationLabel ?? "ready"}
-                  </span>
-                </div>
-              );
-            })}
-          </div>
-        )}
+        <button
+          type="button"
+          disabled={!canRemove || saving}
+          aria-label={`Remove ${option.label}`}
+          onClick={onRemove}
+          className="rounded p-0.5 text-muted-foreground/60 transition-colors hover:text-foreground disabled:opacity-30"
+        >
+          <Icon name="X" className="size-3" />
+        </button>
       </div>
-      <Button
-        size="icon"
-        variant="ghost"
-        className="size-5 shrink-0 text-muted-foreground hover:text-foreground"
-        disabled={!canRemove || saving}
-        aria-label={`Remove ${option.label}`}
-        onClick={onRemove}
-      >
-        <Icon name="X" className="size-3" />
-      </Button>
+      {!multiAccount ? null : (
+        <div className="mt-1 space-y-0.5 pl-6 pr-4">
+          {option.accounts.map((account) => {
+            const bad = account.status === "exhausted" || account.status === "held" || account.status === "error";
+            return (
+              <div key={account.id} className="flex items-center gap-1.5 text-2xs tabular-nums">
+                <span className={cn("min-w-0 flex-1 truncate", bad ? "text-muted-foreground/60 line-through" : "text-muted-foreground")}>
+                  {account.label}
+                </span>
+                {account.utilization !== null ? (
+                  <span aria-hidden="true" className="h-1 w-9 shrink-0 overflow-hidden rounded-full bg-muted">
+                    <UsageFill used={usagePercent(account.utilization)} />
+                  </span>
+                ) : null}
+                <span className={cn("w-7 shrink-0 text-right", bad ? "text-destructive-text" : "text-muted-foreground")}>
+                  {account.status === "held" ? "429" : account.utilizationLabel ?? "—"}
+                </span>
+              </div>
+            );
+          })}
+        </div>
+      )}
     </li>
   );
 }
@@ -3447,17 +3464,12 @@ export function ThreadChainHeaderAction() {
           role="dialog"
           aria-label="Thread fallback order"
           style={anchor === null ? undefined : { position: "fixed", bottom: anchor.bottom, right: anchor.right, zIndex: 60 }}
-          className="w-[340px] max-w-[calc(100vw-2rem)] rounded-xl border border-border bg-surface p-3 shadow-lg"
+          className="w-[290px] max-w-[calc(100vw-2rem)] overflow-hidden rounded-lg border border-border bg-popover text-popover-foreground shadow-lg"
         >
-          <div className="mb-2 flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5">
-              <span className="text-xs font-semibold text-foreground">Thread fallback</span>
-              {data.custom ? (
-                <span className="rounded-full bg-primary/10 px-1.5 py-0.5 text-2xs font-medium text-primary">
-                  Custom
-                </span>
-              ) : null}
-            </div>
+          <div className="flex items-center justify-between border-b border-border/70 px-2.5 py-1.5">
+            <span className="text-2xs font-semibold uppercase tracking-wide text-muted-foreground">
+              Fallback order
+            </span>
             {data.custom ? (
               <button
                 type="button"
@@ -3465,26 +3477,25 @@ export function ThreadChainHeaderAction() {
                 onClick={() => void persist(null)}
                 className="text-2xs text-muted-foreground hover:text-foreground"
               >
-                Reset to default
+                Reset
               </button>
-            ) : (
-              <span className="text-2xs text-muted-foreground">Drag to reorder</span>
-            )}
+            ) : null}
           </div>
 
           {error === null ? null : (
-            <p role="alert" className="mb-2 text-2xs text-destructive-text">
+            <p role="alert" className="border-b border-border/70 px-2.5 py-1.5 text-2xs text-destructive-text">
               {error}
             </p>
           )}
 
           <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={onDragEnd}>
             <SortableContext items={entries} strategy={verticalListSortingStrategy}>
-              <ul className="space-y-1.5">
+              <ul className="divide-y divide-border/50">
                 {entries.map((entry, index) => (
                   <SortableThreadChainRow
                     key={entry}
                     option={optionFor(entry)}
+                    requestedModel={data.requestedModel}
                     active={data.route !== null && data.route.chainIndex === index}
                     canRemove={entries.length > 1}
                     saving={saving}
@@ -3496,26 +3507,29 @@ export function ThreadChainHeaderAction() {
           </DndContext>
 
           {available.length === 0 ? null : (
-            <div className="mt-2.5 border-t border-border/70 pt-2">
-              <p className="mb-1.5 text-2xs font-medium text-muted-foreground">Add to this thread</p>
-              <div className="flex flex-wrap gap-1.5">
-                {available.map((option) => {
-                  const billing = billingTag(option);
-                  return (
-                    <button
-                      key={option.entry}
-                      type="button"
-                      disabled={saving}
-                      onClick={() => void persist([...entries, option.entry])}
-                      className="inline-flex items-center gap-1.5 rounded-md border border-border bg-background/60 px-2 py-1 text-2xs text-foreground transition-colors hover:bg-muted"
-                    >
-                      <ChainEntryIcon option={option} className="size-3 shrink-0" />
-                      <span>{option.label}</span>
-                      <span className="text-muted-foreground">· {billing.text}</span>
-                    </button>
-                  );
-                })}
-              </div>
+            <div className="border-t border-border/70 px-2 py-1.5">
+              <select
+                aria-label="Add upstream to this thread"
+                disabled={saving}
+                value=""
+                onChange={(event) => {
+                  const chosen = event.target.value;
+                  if (chosen) void persist([...entries, chosen]);
+                }}
+                className="w-full rounded-md border border-border/70 bg-background px-2 py-1 text-2xs text-muted-foreground focus:outline-none focus:ring-1 focus:ring-ring"
+              >
+                <option value="">+ Add fallback…</option>
+                {available.map((option) => (
+                  <option key={option.entry} value={option.entry}>
+                    {option.label}
+                    {option.billing === "api"
+                      ? option.creditRemainingUsd !== null
+                        ? ` (${usd(option.creditRemainingUsd)} API)`
+                        : " (Paid API)"
+                      : " (Sub)"}
+                  </option>
+                ))}
+              </select>
             </div>
           )}
         </div>,

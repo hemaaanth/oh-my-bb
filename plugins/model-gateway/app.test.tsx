@@ -475,11 +475,11 @@ describe("Gateway thread fallback popover", () => {
     expect(trigger.textContent).toContain("API");
     fireEvent.click(trigger);
     await slot.findByRole("dialog", { name: "Thread fallback order" });
-    expect(slot.getByText("$244.67 API")).toBeTruthy();
-    expect(slot.getByText("Opus 5.5")).toBeTruthy();
+    expect(slot.getByText("$244.67")).toBeTruthy();
+    expect(slot.getByText(/Opus 5\.5/)).toBeTruthy();
     expect(slot.getByText("hemanth@goldsky.com")).toBeTruthy();
     expect(slot.getByRole("button", { name: "Drag to reorder ChatGPT" })).toBeTruthy();
-    expect(slot.getByText("grok-build-subscription")).toBeTruthy();
+    expect(slot.getByRole("option", { name: /grok-build-subscription/ })).toBeTruthy();
     fireEvent.click(slot.getByRole("button", { name: "Remove openai-api" }));
     await waitFor(() => expect(saved).toEqual([{
       threadId: "thr_fallback",
