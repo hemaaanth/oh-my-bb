@@ -3191,12 +3191,14 @@ function SortableThreadChainRow({
   onRemove: () => void;
 }) {
   const sortable = useSortable({ id: option.entry });
-  const style = { transform: CSS.Transform.toString(sortable.transform), transition: sortable.transition };
+  const style = { transform: CSS.Translate.toString(sortable.transform), transition: sortable.transition };
   const metric = compactMetric(option);
   const mappedDiff = option.mappedModel !== null && option.mappedModel !== requestedModel
     ? modelDisplayName(option.mappedModel)
     : null;
   const multiAccount = option.accounts.length > 1;
+  const allDead = option.accounts.length > 0 && option.accounts.every((a) =>
+    a.status === "exhausted" || a.status === "held" || a.status === "error" || a.status === "disabled");
 
   return (
     <li
@@ -3204,8 +3206,9 @@ function SortableThreadChainRow({
       style={style}
       className={cn(
         "group px-2 py-1.5 transition-colors",
-        active && "bg-warning/8",
-        sortable.isDragging && "z-10 rounded-md bg-popover shadow-md ring-1 ring-border",
+        active && "bg-success/10",
+        !active && allDead && "opacity-55",
+        sortable.isDragging && "z-10 rounded-md bg-popover opacity-100 shadow-md ring-1 ring-border",
       )}
     >
       <div className="flex items-center gap-1.5">
@@ -3227,7 +3230,7 @@ function SortableThreadChainRow({
             <span className="ml-1 font-normal text-muted-foreground">· {mappedDiff}</span>
           )}
         </span>
-        {active ? <span className="size-1.5 shrink-0 rounded-full bg-warning" title="Active" /> : null}
+        {active ? <span className="size-1.5 shrink-0 rounded-full bg-success" title="Active" /> : null}
         {metric.utilization !== null ? (
           <span aria-hidden="true" className="h-1 w-9 shrink-0 overflow-hidden rounded-full bg-muted">
             <UsageFill used={usagePercent(metric.utilization)} />
@@ -3345,8 +3348,10 @@ export function ThreadChainHeaderAction() {
     };
     updateAnchor();
     const onPointerDown = (event: MouseEvent) => {
-      const target = event.target as Node;
+      const target = event.target as HTMLElement | null;
+      if (!target) return;
       if (triggerRef.current?.contains(target) || popoverRef.current?.contains(target)) return;
+      if (target.closest("[data-radix-popper-content-wrapper], [role='listbox']")) return;
       setOpen(false);
     };
     const onKeyDown = (event: KeyboardEvent) => {
@@ -3488,7 +3493,12 @@ export function ThreadChainHeaderAction() {
             </p>
           )}
 
-          <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={onDragEnd}>
+          <DndContext
+            sensors={sensors}
+            collisionDetection={closestCenter}
+            modifiers={[({ transform }) => ({ ...transform, x: 0 })]}
+            onDragEnd={onDragEnd}
+          >
             <SortableContext items={entries} strategy={verticalListSortingStrategy}>
               <ul className="divide-y divide-border/50">
                 {entries.map((entry, index) => (
@@ -3508,28 +3518,37 @@ export function ThreadChainHeaderAction() {
 
           {available.length === 0 ? null : (
             <div className="border-t border-border/70 px-2 py-1.5">
-              <select
-                aria-label="Add upstream to this thread"
-                disabled={saving}
+              <Select
                 value=""
-                onChange={(event) => {
-                  const chosen = event.target.value;
+                disabled={saving}
+                onValueChange={(chosen) => {
                   if (chosen) void persist([...entries, chosen]);
                 }}
-                className="w-full rounded-md border border-border/70 bg-background px-2 py-1 text-2xs text-muted-foreground focus:outline-none focus:ring-1 focus:ring-ring"
               >
-                <option value="">+ Add fallback…</option>
-                {available.map((option) => (
-                  <option key={option.entry} value={option.entry}>
-                    {option.label}
-                    {option.billing === "api"
-                      ? option.creditRemainingUsd !== null
-                        ? ` (${usd(option.creditRemainingUsd)} API)`
-                        : " (Paid API)"
-                      : " (Sub)"}
-                  </option>
-                ))}
-              </select>
+                <SelectTrigger
+                  aria-label="Add upstream to this thread"
+                  className="h-7 w-full text-xs text-muted-foreground"
+                >
+                  <SelectValue placeholder="+ Add fallback…" />
+                </SelectTrigger>
+                <SelectContent>
+                  {available.map((option) => (
+                    <SelectItem key={option.entry} value={option.entry} className="text-xs">
+                      <span className="inline-flex items-center gap-1.5">
+                        <ChainEntryIcon option={option} className="size-3 shrink-0" />
+                        <span>{option.label}</span>
+                        <span className="text-muted-foreground">
+                          {option.billing === "api"
+                            ? option.creditRemainingUsd !== null
+                              ? `· ${usd(option.creditRemainingUsd)}`
+                              : "· API"
+                            : "· Sub"}
+                        </span>
+                      </span>
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
             </div>
           )}
         </div>,
