@@ -1,7 +1,21 @@
+import {randomBytes} from 'node:crypto';
+import {existsSync,readFileSync,statSync,writeFileSync} from 'node:fs';
 import {afterEach,expect,it,vi} from 'vitest';
 // @ts-expect-error Runtime modules ship as plain JavaScript.
-import {prepareDesktop} from '../docker/desktop.mjs';
+import {prepareDesktop,prepareDrops,removeDrops} from '../docker/desktop.mjs';
 afterEach(()=>vi.unstubAllGlobals());
+it("keeps dropped files until the owning private display ends",()=>{
+ const display={vncSocket:'/tmp/bb-vnc-'+randomBytes(16).toString('hex')+'.sock'},root=display.vncSocket+'.drops';
+ try{
+  prepareDrops(display);
+  expect(statSync(root).mode&0o777).toBe(0o700);
+  writeFileSync(root+'/fixture','file');
+  prepareDrops(display);
+  removeDrops({vncSocket:display.vncSocket+'/../different'});
+  expect(readFileSync(root+'/fixture','utf8')).toBe('file');
+ }finally{removeDrops(display);}
+ expect(existsSync(root)).toBe(false);
+});
 it('maximizes the private browser before handoff and releases file chooser interception',async()=>{
  const calls:Array<{method:string;params:any}>=[];
  vi.stubGlobal('fetch',vi.fn(async()=>({json:async()=>({webSocketDebuggerUrl:'ws://127.0.0.1:1234/browser'})})));

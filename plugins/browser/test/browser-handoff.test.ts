@@ -10,7 +10,7 @@ function setup(kind: "page" | "workspace" | "desktop" = "page", sandbox = false)
   let failure = "", running = false;
   const actions: string[] = [];
   const fake = createFakePluginHost({
-    pluginId: "browser", experimental_hostEntry: true, sdk: {
+    pluginId: "browser", loopbackBaseUrl: "http://127.0.0.1:38886", experimental_hostEntry: true, sdk: {
       threads: { get: async () => thread }, environments: { get: async () => ({ hostId: host.id }) }, hosts: { get: async () => host },
     }, experimental_callHostRpc: async ({ method, input }) => {
       expect((input as { threadId: string; }).threadId).toBe(threadId);
@@ -102,6 +102,12 @@ it("keeps a working page grant when the Sandboxes integration is disabled", asyn
   expect(await rpc("connectBrowserView", input)).toMatchObject({ kind: "page", control: true });
   expect(services.openDesktop).toHaveBeenCalledOnce();
   fail(""); answer({ done: true }); await result;
+});
+it.each(["http://127.0.0.1:38886", "https://owner.getbb.app", "http://127.0.0.1:40000", undefined])("asks for a local stream only on this BB loopback origin (%s)", async origin => {
+  const { rpc, live, services, view } = setup("desktop");
+  await live();
+  await rpc("connectBrowserView", { generation: (await view()).generation, connection: crypto.randomUUID(), control: false, origin });
+  expect(services.openDesktop).toHaveBeenCalledWith("thr_browser", expect.anything(), true, origin === "http://127.0.0.1:38886");
 });
 it("ignores delayed close and disconnect from watch after handoff", async () => {
   const { rpc, live, request, services, view } = setup("desktop", true);

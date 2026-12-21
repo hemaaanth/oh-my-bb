@@ -41,6 +41,10 @@ it('still serves the BB app when Connect is unavailable and drains in-flight inp
   expect((await post(remote, input)).status).toBe(403);
   expect((await post(loopback, 'x'.repeat(32769))).status).toBe(413);
   expect((await post(loopback, '{"type":"text","text":"unbound"}')).status).toBe(400);
+  const move = { type: "pointer", event: "move", current: "a", document: "doc", x: 4, y: 6 };
+  for (const change of [{ trail: Array(64).fill({ x: 0, y: 0 }) }, { trail: [{ x: 1, y: -1 }] }, { buttons: 8 },
+    { button: "invalid" }, { modifiers: 16 }, { event: "down", trail: [{ x: 1, y: 2 }] }])
+    expect((await post(loopback, JSON.stringify({ ...move, ...change }))).status).toBe(400);
   const writing = post(loopback, input);
   await vi.waitFor(() => expect(relay).toHaveBeenCalledOnce());
   expect((await post(loopback, input)).status).toBe(409);

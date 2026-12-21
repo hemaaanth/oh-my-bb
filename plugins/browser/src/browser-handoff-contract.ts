@@ -28,7 +28,7 @@ export const browserHandoffRpcContract = defineRpcContract({
   openBrowserView: { input: z.object({ threadId }).strict(), output: browserLiveState },
   getBrowserView: { input: z.object({ threadId }).strict(), output: browserLiveState },
   closeBrowserView: { input: z.object({ threadId, generation: generation.optional() }).strict(), output: z.null() },
-  connectBrowserView: { input: z.object({ ...lease, control: z.boolean(), pageOnly: z.boolean().optional(), previous: connection.optional() }).strict(), output: browserConnection },
+  connectBrowserView: { input: z.object({ ...lease, control: z.boolean(), origin: z.string().max(512).optional(), pageOnly: z.boolean().optional(), previous: connection.optional() }).strict(), output: browserConnection },
   disconnectBrowserView: { input: z.object(lease).strict(), output: z.null() },
   returnBrowserControl: { input: z.object(lease).strict(), output: z.null() },
 });

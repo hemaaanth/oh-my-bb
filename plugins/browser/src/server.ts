@@ -62,15 +62,16 @@ export default async function plugin(bb: BbPluginApi,connect?:ConnectStatus) {
     const thread=await bb.sdk.threads.get({threadId});if(!thread.environmentId)throw Error('This thread has no sandbox network host');
     return network((await bb.sdk.environments.get({environmentId:thread.environmentId})).hostId,threadId,held,generation);
   });
-  registerBrowserHandoff(bb, { relay, openDesktop:async(threadId,target,viewOnly)=>{
+  registerBrowserHandoff(bb, { relay, openDesktop:async(threadId,target,viewOnly,loopback)=>{
     if (!(await settings.get()).sandboxesIntegration) return null;
     // Check availability only on demand. After open is sent a missing response
     // needs a confirmed close before the page can take over.
     const installed = await bb.sdk.plugins.list().catch(() => null);
     if (!installed?.plugins.some(p => p.id === 'sandboxes' && p.status === 'running')) return null;
     desktopSessions.add(threadId);
-    return bb.sdk.plugins.callRpc({pluginId:'sandboxes',method:'desktopOpenV1',input:{threadId,target,viewOnly},
-      outputSchema:z.object({url:z.string().regex(/^https:\/\/[a-zA-Z0-9-]+--\d+\.[a-zA-Z0-9.-]+\/#[-\w]{43}$/),expires:z.number()})});
+    return bb.sdk.plugins.callRpc({pluginId:'sandboxes',method:'desktopOpenV1',input:{threadId,target,viewOnly,...loopback && {loopback}},
+      outputSchema:z.object({url:z.string().refine(url => /^https:\/\/[a-zA-Z0-9-]+--\d+\.[a-zA-Z0-9.-]+\/#[-\w]{43}$/.test(url) ||
+        loopback && /^http:\/\/127\.0\.0\.1:\d+\/#[-\w]{43}$/.test(url)),expires:z.number()})});
   },closeDesktop,hold, release: (hostId, threadId) => hold(hostId, threadId, false) },connect);
   const contract = defineRpcContract({
     prepareSandboxV1: { input: z.object({ hostId: z.string() }), output: z.record(z.string(), z.unknown()) },

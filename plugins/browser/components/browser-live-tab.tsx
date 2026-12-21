@@ -56,7 +56,7 @@ function Session({ threadId, view, refresh }: { threadId: string; view: Exclude<
     connection.current = id;
     setGrant(undefined); setError(""); setReady(false);
     try {
-      const next = await rpc.call("connectBrowserView", { threadId, generation, connection: id, control: take, ...previous ? { previous } : {}, pageOnly });
+      const next = await rpc.call("connectBrowserView", { threadId, generation, connection: id, origin: location.origin, control: take, ...previous ? { previous } : {}, pageOnly });
       if (id === connection.current) setGrant(next);
       else await rpc.call("disconnectBrowserView", { threadId, generation, connection: id });
     } catch {

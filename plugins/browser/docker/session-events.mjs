@@ -1,6 +1,7 @@
 import { readFile, writeFile, rename, rm, stat, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { removeDrops } from './desktop.mjs';
 const [directory, home, thread] = process.argv.slice(2);
 const read = async file => { try { return JSON.parse(await readFile(file, 'utf8')); } catch { return null; } };
 const record = await read(join(directory, 'session.json'));
@@ -27,6 +28,7 @@ ws.onmessage = event => {
   if (data.method === 'Runtime.exceptionThrown' || data.method === 'Network.loadingFailed') { events.push({at:Date.now(),method:data.method,targetId,detail:data.params?.errorText || data.params?.exceptionDetails?.text || 'Page error'}); if(events.length>40)events.shift(); persist(join(directory,'diagnostics.json'),events); }
 };
 ws.onclose = () => { void (async()=>{if(!record.native&&!await alive(record)){
+  removeDrops(record.display);
   for(const child of [record.display?.manager,record.display])if(await alive(child))try{process.kill(child.pid,'SIGTERM');}catch{}
   try{if((await readFile(join(home,'network-service'),'utf8')).trim()==='sandboxes-v1')spawnSync('bb',['plugin','run','browser',Buffer.from(JSON.stringify({argv:['network','release',...(record.networkGeneration?[record.networkGeneration]:[])]})).toString('base64url')],{timeout:30000,stdio:'ignore',env:{...process.env,BB_THREAD_ID:thread}});}catch{}
 }await writes;process.exit(0);})(); };
@@ -58,6 +60,7 @@ async function scan() {
     await new Promise(resolve=>setTimeout(resolve,1000));
     if(await alive(record))process.kill(record.pid,'SIGKILL');
     if(await alive(record.display))process.kill(record.display.pid,'SIGKILL');
+    removeDrops(record.display);
     await rm(join(directory,'session.json'),{force:true}); await rm(hold,{force:true});
     } finally {await rm(lock,{recursive:true,force:true});}
     ws.close(); return;

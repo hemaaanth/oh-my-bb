@@ -5,7 +5,7 @@ import { existsSync, openSync, closeSync, readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { pageOperation } from '../browser-extension/page-operations.js';
-import { prepareDesktop } from './desktop.mjs';
+import { prepareDesktop, prepareDrops, removeDrops } from './desktop.mjs';
 import { nodeRuntime } from './node-runtime.mjs';
 import { importState, verifyAccount, validateState, databaseState } from './auth-state.mjs';
 
@@ -80,6 +80,7 @@ try {
   else if (inspecting && record?.display || control && args[0] === 'desktop') {
     if(record?.display&&record.display.geometry!=='1920x1080')throw Error('This desktop uses an old geometry. Drain it with its original runtime before reopening; it was not resized.');
     if((!inspecting&&!existsSync(holdFile)&&args[1]!=='--watch')||!await alive(record)||!await alive(record.display))throw Error('A running headed isolated session is required; pause it for interactive access');
+    if (inspecting) prepareDrops(record.display);
     const target={display:record.display.name,authority:record.display.authority,vncSocket:record.display.vncSocket,owner:{pid:record.pid,start:record.start},displayOwner:{pid:record.display.pid,start:record.display.start}};
     console.log(JSON.stringify(inspecting?{kind:'desktop',target}:target));
   }
@@ -93,6 +94,7 @@ try {
       }
       const owner=await profileOwner(join(directory,'profile'));
       for (const child of [owner,record?.display?.manager,record?.display]) await stop(child);
+      removeDrops(record?.display);
       await rm(recordFile, { force: true }); await rm(holdFile, { force: true }); console.log('{"ok":true}');
     }
   } else if(command === 'dialog'||viewer&&viewerInput.type==='dialog') {
@@ -121,6 +123,7 @@ try {
       if (control) throw Error('Browser session is no longer running; reopen it explicitly');
       // Runtime and profile are per thread. A restarted process never reuses an old target.
       for(const child of [record?.display?.manager,record?.display])await stop(child);
+      removeDrops(record?.display);
       const parent = dirname(directory);
       const sessions = await readdir(parent);
       let count = 0; for (const name of sessions) if (await alive(await read(join(parent, name, 'session.json')))) count++;

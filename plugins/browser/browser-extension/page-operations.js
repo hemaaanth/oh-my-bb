@@ -130,7 +130,7 @@ export async function pageOperation(call, argv, { owned = true, dialog = null } 
         const {cssVisualViewport: viewport} = await call('Page.getLayoutMetrics');
         const {data} = await capture({format:'jpeg',quality:85,captureBeyondViewport:false});
         if (document !== await documentId()) throw Error('Page changed while capturing');
-        return {data,document,width:viewport.clientWidth,height:viewport.clientHeight};
+        return {data,document,width:viewport.clientWidth,height:viewport.clientHeight,pointerButtons:true};
       }
       if (action.document !== document) throw Error('Page changed before input');
       if(owned)await call('Emulation.setFocusEmulationEnabled',{enabled:true});
@@ -148,13 +148,29 @@ export async function pageOperation(call, argv, { owned = true, dialog = null } 
       await call('Input.dispatchKeyEvent',{...event,type:'keyDown',...(key==='Enter'?{text:'\r'}:{})});
       return call('Input.dispatchKeyEvent',{...event,type:'keyUp'});
     }
-    if (action.type !== 'pointer' || !['up','down','move','tap'].includes(action.event) || !Number.isFinite(action.x) || !Number.isFinite(action.y) || action.x < 0 || action.x > 16384 || action.y < 0 || action.y > 16384) throw Error('Invalid viewer input');
+    const {event, button = 'left', buttons = event === 'up' ? 0 : 1, modifiers = 0, clickCount = 1, trail = []} = action;
+    const point = p => p && [p.x,p.y].every(n => Number.isFinite(n) && n >= 0 && n <= 16384);
+    if (action.type !== 'pointer' || !['up','down','move','tap'].includes(event) || !point(action) ||
+        !['left','middle','right'].includes(button) || !Number.isInteger(buttons) || buttons < 0 || buttons > 7 ||
+        !Number.isInteger(modifiers) || modifiers < 0 || modifiers > 15 || ![1,2,3].includes(clickCount) ||
+        !Array.isArray(trail) || trail.length > 63 || (event !== 'move' && trail.length) || !trail.every(point)) throw Error('Invalid viewer input');
     // A host command opens one debugger session. Touch state cannot cross sessions.
     if (action.event === 'tap') {
       await call('Input.dispatchTouchEvent', {type:'touchStart',touchPoints:[{x:action.x,y:action.y}]});
       return call('Input.dispatchTouchEvent', {type:'touchEnd',touchPoints:[]});
     }
-    return call('Input.dispatchMouseEvent', {type:action.event === 'move' ? 'mouseMoved' : action.event === 'up' ? 'mouseReleased' : 'mousePressed',x:action.x,y:action.y,buttons:action.event==='up'?0:1,button:'left',clickCount:1});
+    if (event === 'move') {
+      const held = buttons & 1 ? 'left' : buttons & 2 ? 'right' : buttons & 4 ? 'middle' : 'none';
+      const points = [...trail,action];
+      // Only pipeline under sustained pressure. Chromium can combine simultaneous moves.
+      const step = points.length > 32 ? 2 : 1;
+      for (let start = 0; start < points.length; start += step) {
+        await Promise.all(points.slice(start, start + step).map(({x,y}) =>
+          call('Input.dispatchMouseEvent', {type:'mouseMoved',x,y,button:held,buttons,modifiers})));
+      }
+      return {};
+    }
+    return call('Input.dispatchMouseEvent', {type:event === 'up' ? 'mouseReleased' : 'mousePressed',x:action.x,y:action.y,buttons,button,clickCount,modifiers});
   }
   if (command === 'settle') {
     const timeout = args.length ? Number(args[0]) : 3000;

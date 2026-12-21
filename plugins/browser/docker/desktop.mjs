@@ -1,3 +1,17 @@
+import { mkdirSync, rmSync } from 'node:fs';
+
+// The isolated display owns dropped files. A viewer can close before a form reads them.
+const privateSocket = /^\/tmp\/bb-vnc-[a-f0-9]{32}\.sock$/;
+export function prepareDrops(display) {
+  if (privateSocket.test(display?.vncSocket)) {
+    try { mkdirSync(display.vncSocket + '.drops', { mode: 0o700, recursive: true }); }
+    catch { /* The desktop still works without file drops. */ }
+  }
+}
+export function removeDrops(display) {
+  if (privateSocket.test(display?.vncSocket)) rmSync(display.vncSocket + '.drops', { recursive: true, force: true });
+}
+
 export async function prepareDesktop(record){
   const version=await(await fetch('http://127.0.0.1:'+record.port+'/json/version',{signal:AbortSignal.timeout(5000)})).json();
   const endpoint=new URL(version.webSocketDebuggerUrl);if(!['127.0.0.1','localhost'].includes(endpoint.hostname))throw Error('Nonlocal desktop debugger refused');

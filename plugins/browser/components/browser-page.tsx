@@ -3,12 +3,14 @@ import { Button } from "./ui/button";
 import type { ViewerAction } from "../src/viewer-contract";
 
 type Frame = {
-  data: string; document: string; width: number; height: number;
+  data: string; document: string; width: number; height: number; pointerButtons?: boolean;
   current: string; tabs: { id: string; title: string; url: string; }[];
   dialog?: { message: string; type: string; defaultPrompt?: string; };
 };
 export type Send = (action: ViewerAction) => void;
 const source = (frame: Frame) => "data:image/jpeg;base64," + frame.data;
+
+const hover = (action: ViewerAction) => action.type === "pointer" && action.event === "move" && action.buttons === 0;
 
 // One request at a time. Input interrupts polling and is never replayed.
 export function usePage(token?: string) {
@@ -19,7 +21,7 @@ export function usePage(token?: string) {
     setFrame(undefined); setError("");
     if (!token) return;
     const key = token, controller = new AbortController(), queue: ViewerAction[] = [];
-    let timer = 0, busy = false, misses = 0, flushing: ReturnType<typeof Promise.withResolvers<void>> | undefined;
+    let timer = 0, lastFrame = 0, moved = false, busy = false, misses = 0, flushing: ReturnType<typeof Promise.withResolvers<void>> | undefined;
     drain.current = () => {
       window.clearTimeout(timer);
       if (!busy && !queue.length) return Promise.resolve();
@@ -29,7 +31,12 @@ export function usePage(token?: string) {
     async function pump() {
       if (busy || controller.signal.aborted) return;
       busy = true;
-      const action = queue.shift() ?? { type: "frame" };
+      const started = performance.now();
+      // Keep drawing during a long drag. Never delay a queued press or release for a frame.
+      const moving = queue.length === 1 && queue[0].type === "pointer" && queue[0].event === "move";
+      const action: ViewerAction = moving && moved && !flushing && started - lastFrame >= 200 ? { type: "frame" } : queue.shift() ?? { type: "frame" };
+      moved = action.type === "pointer" && action.event === "move";
+      if (action.type === "frame") lastFrame = started;
       try {
         const response = await fetch("/api/v1/plugins/browser/http/viewer-control", {
           method: "POST", headers: { "content-type": "application/json", "x-bb-browser-grant": key },
@@ -50,7 +57,11 @@ export function usePage(token?: string) {
         }
       } catch {
         if (controller.signal.aborted) return;
-        if (action.type !== "frame" || queue.length || ++misses > 2) {
+        // Redirects can invalidate a frame or hover. Refresh without replaying the
+        // old path. A queued press, release or keystroke must never cross a redirect.
+        if ((action.type === "frame" || hover(action)) && queue.every(hover) && ++misses <= 2) {
+          queue.length = 0;
+        } else {
           queue.length = 0; setFrame(undefined);
           controller.abort();
           flushing?.reject(Error("Input interrupted"));
@@ -59,7 +70,7 @@ export function usePage(token?: string) {
         }
       } finally { busy = false; }
       if (flushing && !queue.length) { flushing.resolve(); return; }
-      if (!controller.signal.aborted) timer = window.setTimeout(pump, queue.length || action.type !== "frame" ? 0 : 100);
+      if (!controller.signal.aborted) timer = window.setTimeout(pump, queue.length || action.type !== "frame" ? 0 : Math.max(0, 100 - (performance.now() - started)));
     }
     send.current = action => {
       if (flushing || controller.signal.aborted) return;
@@ -69,7 +80,17 @@ export function usePage(token?: string) {
       }
       const last = queue.at(-1);
       if (last?.type === "text" && action.type === "text" && last.document === action.document && last.current === action.current && last.text.length + action.text.length <= 4096) last.text += action.text;
-      else if (last?.type === "pointer" && last.event === "move" && action.type === "pointer" && action.event === "move") queue[queue.length - 1] = action;
+      else if (last?.type === "pointer" && last.event === "move" && action.type === "pointer" && action.event === "move" &&
+        last.document === action.document && last.current === action.current && last.buttons === action.buttons && last.modifiers === action.modifiers) {
+        // One host command for the path sampled while the previous request was in flight.
+        // Bound a slow connection without losing the start or the latest position.
+        if (action.buttons !== undefined) {
+          const trail = last.trail ?? [];
+          trail.push({ x: last.x, y: last.y });
+          action.trail = trail.length > 63 ? trail.filter((_, i) => i % 2 === 0) : trail;
+        }
+        queue[queue.length - 1] = action;
+      }
       else if (last?.type === "scroll" && action.type === "scroll" && last.document === action.document && last.current === action.current) last.deltaY = Math.max(-1000, Math.min(1000, last.deltaY + action.deltaY));
       else queue.push(action);
       window.clearTimeout(timer); void pump();
@@ -83,15 +104,16 @@ export function usePage(token?: string) {
 export function PageSurface({ frame, send, control }: { frame: Frame; send: Send; control: boolean; }) {
   const keyboard = useRef<HTMLTextAreaElement>(null), prompt = useRef<HTMLInputElement>(null);
   const touch = useRef<{ y: number; moved: boolean; } | undefined>(undefined);
+  const click = useRef<{ button: "left" | "middle" | "right"; time: number; x: number; y: number; count: number; document: string; } | undefined>(undefined);
   const page = { current: frame.current, document: frame.document };
   const text = (text: string) => { if (text && control) send({ type: "text", ...page, text }); };
   function point(e: PointerEvent<HTMLImageElement> | WheelEvent<HTMLImageElement>) {
     const rect = e.currentTarget.getBoundingClientRect();
-    const scale = (value: number, limit: number) => Math.min(limit - 1, Math.max(0, value * limit));
-    return { x: scale((e.clientX - rect.left) / rect.width, frame.width), y: scale((e.clientY - rect.top) / rect.height, frame.height) };
+    const scale = (value: number, limit: number, size: number) => Math.min(limit - 1, Math.max(0, value * limit / size));
+    return { x: scale(e.clientX - rect.left, frame.width, rect.width), y: scale(e.clientY - rect.top, frame.height, rect.height) };
   }
   function pointer(e: PointerEvent<HTMLImageElement>, event: "down" | "up" | "move" | "cancel") {
-    if (!control || !e.isPrimary || event === "move" && !e.buttons) return;
+    if (!control || !e.isPrimary || (e.buttons & ~7) !== 0) return;
     if (event === "down") e.currentTarget.setPointerCapture?.(e.pointerId);
     if (e.pointerType === "touch") {
       if (event === "down") { touch.current = { y: e.clientY, moved: false }; return; }
@@ -110,8 +132,26 @@ export function PageSurface({ frame, send, control }: { frame: Frame; send: Send
       }
       return;
     }
-    if (event === "down") keyboard.current?.focus({ preventScroll: true });
-    send({ type: "pointer", event: event === "cancel" ? "up" : event, ...page, ...point(e) });
+    // Old relay extensions and sandbox runtimes treat every move as a left drag.
+    if (!frame.pointerButtons) {
+      if (event === "move" ? e.buttons !== 1 : event !== "cancel" && e.button !== 0) return;
+      if (event === "down") keyboard.current?.focus({ preventScroll: true });
+      return send({ type: "pointer", event: event === "cancel" ? "up" : event, ...page, ...point(e) });
+    }
+    const modifiers = +e.altKey | (+e.ctrlKey << 1) | (+e.metaKey << 2) | (+e.shiftKey << 3);
+    const sample = { type: "pointer" as const, ...page, ...point(e), buttons: e.buttons, modifiers };
+    if (event === "move") return send({ ...sample, event });
+    const last = click.current;
+    const button = event === "cancel" ? last?.button : (["left", "middle", "right"] as const)[e.button];
+    if (!button) return;
+    if (event === "down") {
+      keyboard.current?.focus({ preventScroll: true });
+      const repeat = last && last.document === page.document && last.button === button && e.timeStamp - last.time < 500 &&
+        Math.hypot(e.clientX - last.x, e.clientY - last.y) <= 4;
+      click.current = { button, time: e.timeStamp, x: e.clientX, y: e.clientY, count: repeat ? Math.min(3, last.count + 1) : 1, document: page.document };
+    }
+    send({ ...sample, event: event === "down" ? "down" : "up", button, clickCount: click.current?.count ?? 1 });
+    if (event === "cancel") click.current = undefined;
   }
   if (frame.dialog) return <div className="m-auto max-w-sm space-y-3 p-5 text-sm">
     <p className="break-words">{frame.dialog.message}</p>
@@ -123,6 +163,7 @@ export function PageSurface({ frame, send, control }: { frame: Frame; send: Send
     <img src={source(frame)} alt="Browser page" draggable={false}
       className="block max-h-full max-w-full select-none" style={{ touchAction: control ? "none" : "auto", aspectRatio: frame.width + "/" + frame.height, width: "auto", height: "auto" }}
       onPointerDown={e => pointer(e, "down")} onPointerUp={e => pointer(e, "up")} onPointerCancel={e => pointer(e, "cancel")} onPointerMove={e => pointer(e, "move")}
+      onContextMenu={e => { if (control) e.preventDefault(); }} onAuxClick={e => { if (control) e.preventDefault(); }}
       onWheel={e => { if (control) send({ type: "scroll", ...page, ...point(e), deltaY: Math.max(-1000, Math.min(1000, e.deltaY)) }); }} />
     {control && <textarea ref={keyboard} aria-label="Browser keyboard" aria-description="Press Escape to leave the browser page." className="sr-only" autoCapitalize="off" autoCorrect="off" autoComplete="off" spellCheck={false}
       onInput={e => { if (!(e.nativeEvent as InputEvent).isComposing) { text(e.currentTarget.value); e.currentTarget.value = ""; } }}

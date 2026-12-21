@@ -9,7 +9,7 @@ async function monitor({held = false, ageMinutes = 0, idle = false, native = fal
   const released: string[][] = [], closed = Promise.withResolvers<void>();
   let reads = 0;
   let scan: (() => Promise<void>) | undefined;
-  const record = {pid: 123, start: '42', port: 9000, session: 'fixture', networkGeneration:'a'.repeat(32), native, ownerRecord: '/owner', targetIds: [], lastUsed: Date.now() - (idle ? 31 * 60_000 : 0)};
+  const record = {pid: 123, start: '42', port: 9000, session: 'fixture', display: {vncSocket: '/tmp/fixture.sock'}, networkGeneration:'a'.repeat(32), native, ownerRecord: '/owner', targetIds: [], lastUsed: Date.now() - (idle ? 31 * 60_000 : 0)};
   // /proc stat: 2 GiB RSS and 20 CPU minutes used by an otherwise healthy browser.
   const fields = Array(22).fill('0');
   fields[0] = dead ? 'Z' : 'S'; fields[1] = '1'; fields[11] = '120000'; fields[19] = '42'; fields[21] = String(2 * 1024 ** 3 / 4096);
@@ -39,6 +39,7 @@ async function monitor({held = false, ageMinutes = 0, idle = false, native = fal
     readdir: async () => ['123'],
     writeFile: async (path: string) => {written.push(path);}, rename: async () => {},
     mkdir: async () => {if(busy)throw Object.assign(Error('busy'),{code:'EEXIST'});},
+    removeDrops: (display: typeof record.display) => removed.push(display.vncSocket + '.drops'),
     rm: async (path: string) => {removed.push(path);},
     stat: async () => {if (!held) throw Error('ENOENT'); return {mtimeMs: Date.now() - ageMinutes * 60_000};},
     join: (...parts: string[]) => parts.join('/'),
@@ -51,7 +52,7 @@ async function monitor({held = false, ageMinutes = 0, idle = false, native = fal
   });
   // Exercise subsequent watchdog scans as well as startup.
   if (!killed.length) await scan?.();
-  if (dead) {await closed.promise; return {released};}
+  if (dead) {await closed.promise; return {released, removed};}
   return {killed, removed, written};
 }
 
@@ -66,12 +67,13 @@ it('still reaps an idle isolated browser without an active handoff', async () =>
   const result = await monitor({idle: true});
   expect(result.killed).toContainEqual([123, 'SIGTERM']);
   expect(result.removed).toContain('/session/session.json');
+  expect(result.removed).toContain('/tmp/fixture.sock.drops');
 });
 it('does not reap the native shared browser', async () => {
   expect(await monitor({native: true, idle: true})).toEqual({killed: [], removed: [], written: []});
 });
 it('releases only the dead browser generation after a replacement appears', async () => {
-  expect(await monitor({dead:true,replaced:true})).toEqual({released:[['network','release','a'.repeat(32)]]});
+  expect(await monitor({dead:true,replaced:true})).toEqual({released:[['network','release','a'.repeat(32)]],removed:['/tmp/fixture.sock.drops']});
 });
 it('does not reap a session while a browser command owns its lock', async () => {
   expect(await monitor({idle:true,busy:true})).toEqual({killed:[],removed:[],written:[]});

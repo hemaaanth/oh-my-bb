@@ -5,7 +5,12 @@ const page = { current: id, document: id };
 const point = { x: z.number().min(0).max(16384), y: z.number().min(0).max(16384) };
 export const viewerAction = z.discriminatedUnion("type", [
   z.object({ type: z.literal("frame") }).strict(),
-  z.object({ type: z.literal("pointer"), ...page, ...point, event: z.enum(["down", "up", "move", "tap"]) }).strict(),
+  z.object({
+    type: z.literal("pointer"), ...page, ...point, event: z.enum(["down", "up", "move", "tap"]),
+    button: z.enum(["left", "middle", "right"]).optional(), buttons: z.number().int().min(0).max(7).optional(),
+    clickCount: z.number().int().min(1).max(3).optional(), modifiers: z.number().int().min(0).max(15).optional(),
+    trail: z.array(z.object(point).strict()).max(63).optional(),
+  }).strict().refine(action => !action.trail || action.event === "move"),
   z.object({ type: z.literal("tab"), target: id, current: id }).strict(),
   z.object({ type: z.literal("scroll"), ...page, ...point, deltaY: z.number().min(-1000).max(1000) }).strict(),
   z.object({ type: z.literal("dialog"), current: id, accept: z.boolean(), promptText: z.string().max(4096).optional() }).strict(),

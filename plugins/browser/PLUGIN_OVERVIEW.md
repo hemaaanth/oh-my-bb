@@ -11,8 +11,10 @@ Cancel stops the browser task.
 
 Shared profiles show only this thread’s pages. An isolated private display
 can also show browser menus and system dialogs through the optional Sandboxes
-integration. If the desktop cannot load, the panel can switch to page controls
-after it closes the desktop connection. Your personal desktop stays private.
+integration. On an updated private desktop, take control to drop files onto
+a page that accepts them. Each file can be up to 100 MiB. If the stream
+cannot load, the panel can switch to page controls after it closes the
+desktop connection. Your personal desktop stays private.
 
 An optional extension connects a regular Brave or Chrome profile. You choose
 whether to export cookies. Some sites still require a manual sign-in.

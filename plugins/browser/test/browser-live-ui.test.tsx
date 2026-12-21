@@ -6,7 +6,7 @@ const app = await loadPluginApp(() => import("../app"));
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers(); });
 const threadId = "thr_browser", generation = crypto.randomUUID();
 const frame = {
-  current: "a", document: "first", data: "dGVzdA==", width: 1440, height: 900,
+  current: "a", document: "first", data: "dGVzdA==", width: 1440, height: 900, pointerButtons: true,
   tabs: ["Goldtalk", "Maestro", "PostHog", "Sign in · Executor"].map((title, i) => ({ title, id: "abcd"[i], url: "https://example.org" }))
 };
 function panel({ mode = "handoff", desktop = false, visible = true, match = true } = {}) {
@@ -157,6 +157,66 @@ it("offers Retry instead of showing a blank or undecodable frame", async () => {
     Reflect.deleteProperty(HTMLImageElement.prototype, "decode");
     fireEvent.click(slot.getByText("Retry")); await slot.findByText("Take control");
   } finally { Reflect.deleteProperty(HTMLImageElement.prototype, "decode"); }
+});
+it("keeps hover and button state, batches moves in order and drains the release before handback", async () => {
+  const { slot, fetchPage, release } = panel();
+  const mouse = (type: string, x: number, buttons: number, button = 2) => {
+    const event = new MouseEvent("pointer" + type, { bubbles: true, clientX: x, clientY: 60, buttons, button, shiftKey: true });
+    fireEvent(slot.getByAltText("Browser page"), Object.assign(event, { isPrimary: true, pointerType: "mouse", pointerId: 1 }));
+  };
+  const inputs = () => fetchPage.mock.calls.map(([, init]) => JSON.parse(String(init.body))).filter(a => a.type !== "frame");
+  await slot.findByAltText("Browser page");
+  mouse("move", 80, 0); mouse("down", 80, 2);
+  expect(inputs()).toEqual([]);
+  fireEvent.click(await slot.findByText("Take control"));
+  const done = await slot.findByText("Hand back control"), img = slot.getByAltText("Browser page");
+  vi.spyOn(img, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 10, 360, 225));
+  const waiting = Promise.withResolvers<Response>();
+  fetchPage.mockImplementationOnce(() => waiting.promise);
+  mouse("move", 90, 0, -1); mouse("down", 90, 2);
+  for (let i = 1; i <= 40; i++) mouse("move", 90 + i, 2, -1);
+  mouse("up", 130, 0);
+  expect(fireEvent.contextMenu(img)).toBe(false);
+  fireEvent.click(done);
+  expect(release).not.toHaveBeenCalled();
+  await act(async () => waiting.resolve(Response.json({ ok: true })));
+  await waitFor(() => expect(release).toHaveBeenCalledOnce());
+  expect(inputs()).toMatchObject([
+    { event: "move", x: 360, y: 200, buttons: 0, modifiers: 8 },
+    { event: "down", x: 360, button: "right", buttons: 2, clickCount: 1 },
+    { event: "move", x: 520, buttons: 2, trail: Array.from({ length: 39 }, (_, i) => ({ x: (91 + i) * 4, y: 200 })) },
+    { event: "up", x: 520, button: "right", buttons: 0, clickCount: 1 }
+  ]);
+});
+it("never turns hover or right click into a left drag on an older sandbox or relay", async () => {
+  const { slot, fetchPage } = panel();
+  fetchPage.mockImplementation(async () => Response.json({ ...frame, pointerButtons: undefined }));
+  fireEvent.click(await slot.findByText("Take control"));
+  await slot.findByText("Hand back control");
+  const img = slot.getByAltText("Browser page");
+  vi.spyOn(img, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 10, 360, 225));
+  const mouse = (type: string, button: number, buttons: number) => {
+    const event = new MouseEvent("pointer" + type, { bubbles: true, button, buttons, clientX: 90, clientY: 60 });
+    fireEvent(img, Object.assign(event, { isPrimary: true, pointerType: "mouse", pointerId: 1 }));
+  };
+  mouse("move", -1, 0); mouse("down", 2, 2); mouse("move", -1, 2); mouse("up", 2, 0);
+  mouse("down", 0, 1); mouse("up", 0, 0);
+  const commands = () => fetchPage.mock.calls.map(([, init]) => JSON.parse(String(init.body))).filter(a => a.type !== "frame");
+  await waitFor(() => expect(commands()).toEqual(["down", "up"].map(event => ({ event, type: "pointer", current: "a", document: "first", x: 360, y: 200 }))));
+});
+it("drops a hover over an old document and requests a fresh frame without replaying input", async () => {
+  const { slot, fetchPage } = panel();
+  fireEvent.click(await slot.findByText("Take control"));
+  await slot.findByText("Hand back control");
+  const img = slot.getByAltText("Browser page");
+  vi.spyOn(img, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 10, 360, 225));
+  fetchPage.mockImplementation(async (_url, init) => JSON.parse(String(init.body)).type === "frame"
+    ? Response.json({ ...frame, document: "new" }) : new Response("", { status: 503 }));
+  const event = new MouseEvent("pointermove", { bubbles: true, buttons: 0, clientX: 40, clientY: 40 });
+  fireEvent(img, Object.assign(event, { isPrimary: true, pointerType: "mouse", pointerId: 1 }));
+  await waitFor(() => expect(slot.getByAltText("Browser page")).not.toBe(img));
+  expect(fetchPage.mock.calls.filter(([, init]) => JSON.parse(String(init.body)).type !== "frame")).toHaveLength(1);
+  expect(slot.queryByRole("alert")).toBeNull();
 });
 it("dispatches a tap as one command and turns a swipe into a scaled scroll without tapping", async () => {
   const { slot, fetchPage } = panel(); fireEvent.click(await slot.findByText("Take control"));

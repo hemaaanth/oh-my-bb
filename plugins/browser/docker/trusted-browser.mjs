@@ -65,6 +65,7 @@ import { homedir, hostname } from "node:os";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { nodeRuntime } from './node-runtime.mjs';
+import { prepareDrops, removeDrops } from './desktop.mjs';
 
 const runtimeDirectory = dirname(fileURLToPath(import.meta.url));
 
@@ -1464,6 +1465,7 @@ function stopPrivateDisplay(display) {
     try { process.kill(owner.pid, "SIGTERM"); } catch {}
     if (!waitFor(() => !alive(owner.pid), 3_000)) terminate(owner.pid);
   }
+  removeDrops(display);
   if (/^\/tmp\/bb-vnc-[a-f0-9]{32}\.sock$/.test(display?.vncSocket || "")) rmSync(display.vncSocket, { force: true });
 }
 
@@ -3006,6 +3008,7 @@ function threadCommand(args) {
       if (browser.placement !== "private" || identity.shared || identity.binding?.kind !== "temporary") return page(browser);
       const display = privateDisplayLive(browser);
       if (!display) fail("Private display unavailable");
+      prepareDrops(display);
       console.log(JSON.stringify({kind:'desktop',target:desktopTarget(browser,display)}));
       return 0;
     });

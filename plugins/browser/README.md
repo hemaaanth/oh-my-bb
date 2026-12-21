@@ -50,17 +50,24 @@ in view-only mode. **Take control** pauses automation. The footer keeps
 direction to the agent. Cancel stops the task and closes its owned session.
 Hiding the panel disconnects the viewer and preserves a pending request.
 
-The panel uses BB's signed-in connection for page frames and input. It checks
-the thread's tab list, selected target and current document before input.
-Shared profiles and local workspace windows always use the page path. It also
-works with a paired relay and headless sessions. The page can show web dialogs
-and owned popups. It cannot show browser menus, OS dialogs or file pickers.
+For an isolated private display, the panel tries the optional Sandboxes
+integration first. [voxl](https://github.com/tembo/voxl) streams the fixed
+1920×1080 desktop, including menus and file pickers. A local panel on the BB
+server can connect over loopback. Remote panels use BB Connect. If the stream
+cannot load, Browser must confirm the desktop grant is closed before switching
+to page controls.
 
-A full desktop requires an isolated private display and the optional Sandboxes
-integration. On that path voxl streams the fixed 1920×1080 desktop. The controls
-sit below the page. The panel waits for a frame from the expected embed.
-If Connect blocks the embed or it stalls, Browser first closes the desktop
-grant. Only a confirmed close permits the switch to page controls.
+While in control of an isolated TigerVNC desktop with the updated viewer,
+drag files onto a page that accepts them. The limit is 100 MiB per file.
+Folders, downloads through the viewer and drops while watching are disabled.
+Files stay available to the page after handback. Closing the private browser
+removes them. Older hosts can still stream without file drops.
+
+Shared profiles and workspace windows show only the thread’s page. This also
+works with a paired relay or a headless browser. BB checks the selected tab
+and document before forwarding input. The page handles hovering, dragging,
+left, middle and right clicks, modifiers and repeated clicks. It can show
+web dialogs and owned popups. System dialogs and file pickers need a desktop.
 
 Only the current connection can return control. The host must confirm that
 input has stopped before automation resumes. An unconfirmed desktop close
@@ -77,6 +84,7 @@ Update the plugin and the host's `bb-browser` together after handoffs finish.
 The plugin checks for `thread view-info` before it pauses the browser. Older
 hosts must update before they can serve the panel. Update the extension for
 paired relay sessions and the embedded runtime for new sandbox images.
+Older page viewers keep basic left-button input until updated.
 
 ### Native profiles and migration
 

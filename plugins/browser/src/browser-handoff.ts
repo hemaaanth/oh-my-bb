@@ -42,7 +42,7 @@ type View = Exclude<BrowserLiveState, { kind: "closed"; }> & {
 type Services = {
   hold(host: string, thread: string): void | Promise<void>;
   release(host: string, thread: string): void | Promise<void>;
-  openDesktop?(thread: string, target: z.infer<typeof browserDesktopTarget>, readOnly: boolean): Promise<{ url: string; expires: number; } | null>;
+  openDesktop?(thread: string, target: z.infer<typeof browserDesktopTarget>, readOnly: boolean, loopback: boolean): Promise<{ url: string; expires: number; } | null>;
   closeDesktop?(thread: string): Promise<void>;
   relay?: RelayViewer;
 };
@@ -151,7 +151,7 @@ export function registerBrowserHandoff(bb: BbPluginApi, services?: Services, con
     getBrowserView: async ({ threadId }) => state(threadId),
     openBrowserView: ({ threadId: id }) => serial(id, async () => watch(id, await hostForThread(id))),
     closeBrowserView: ({ threadId: id, generation }) => serial(id, () => stopWatch(id, generation)),
-    connectBrowserView: ({ threadId: id, generation, connection, previous, control: take, pageOnly }, context) => serial(id, async (): Promise<BrowserConnection> => {
+    connectBrowserView: ({ threadId: id, generation, connection, previous, origin, control: take, pageOnly }, context) => serial(id, async (): Promise<BrowserConnection> => {
       if (context.experimental_caller.kind !== "client") throw Error("Open the Browser panel in BB");
       let view = current(id, generation);
       if (previous && previous !== view.lease?.connection) throw Error("This connection ended");
@@ -165,7 +165,8 @@ export function registerBrowserHandoff(bb: BbPluginApi, services?: Services, con
       } else await disconnect(id);
       let desktop = null;
       if (!pageOnly && !view.pageOnly && target.kind === "desktop") {
-        try { desktop = await services?.openDesktop?.(id, target.target, !take); }
+        const loopback = origin === new URL(bb.server.loopbackBaseUrl).origin;
+        try { desktop = await services?.openDesktop?.(id, target.target, !take, loopback); }
         catch { await services?.closeDesktop?.(id); }
       }
       const grant: BrowserConnection = desktop ? { kind: "desktop", control: take, ...desktop }
