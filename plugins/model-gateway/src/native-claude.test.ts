@@ -218,4 +218,15 @@ describe("native Claude Code request construction", () => {
     const sent = JSON.parse(new TextDecoder().decode(native.body));
     expect(sent.messages.length).toBeGreaterThanOrEqual(5);
   });
+
+  it("allows per-frame verbose init output above 32 MB for many replayed frames", async () => {
+    const messages = [];
+    for (let i = 0; i < 40; i++) {
+      messages.push({ role: "user", content: [{ type: "text", text: `large-verbose-init ${i}` }] });
+      messages.push({ role: "assistant", content: [{ type: "text", text: `ack ${i}` }] });
+    }
+    messages.push({ role: "user", content: [{ type: "text", text: "continue" }] });
+    const native = await prepareNativeClaude({ body: encode({ ...body, messages }), model, streaming: true, command, signal: new AbortController().signal });
+    expect(JSON.parse(new TextDecoder().decode(native.body)).messages.length).toBeGreaterThanOrEqual(81);
+  }, 30_000);
 });

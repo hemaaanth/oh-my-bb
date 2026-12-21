@@ -20,6 +20,10 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
     if (JSON.stringify(frame.message).includes("echo-verbose-replay")) {
       process.stdout.write(JSON.stringify({ type: "user", message: frame.message }) + "\n");
     }
+    // Real CLI prints a system/init event (with the full tool inventory) for every replayed frame.
+    if (JSON.stringify(frame.message).includes("large-verbose-init")) {
+      process.stdout.write(JSON.stringify({ type: "system", subtype: "init", tools: "t".repeat(1_000_000) }) + "\n");
+    }
     process.stdout.write(JSON.stringify({ type: "result", num_turns: 0, is_error: JSON.stringify(frame.message).includes("reject-native-replay") }) + "\n");
     continue;
   }

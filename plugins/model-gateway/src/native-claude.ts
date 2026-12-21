@@ -11,8 +11,7 @@ import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 
 const MAX_REQUEST = 8 * 1024 * 1024;
-// `--verbose` echoes replayed history frames on stdout; size the cap to match MAX_REQUEST.
-const MAX_OUTPUT = MAX_REQUEST * 4;
+// `--verbose` can echo one replayed history frame per stdout line.
 const MAX_REPLAY_FRAME = MAX_REQUEST;
 const MAX_FRAME = 1024 * 1024;
 const TIMEOUT_MS = 60_000;
@@ -277,15 +276,18 @@ export async function prepareNativeClaude(input: NativeClaudeInput): Promise<Nat
     void exited.catch(() => {});
     if (!child.pid) await exited;
     child.stdin?.on("error", () => rejectCapture(new NativeClaudeError("Claude Code closed stdin during history replay.")));
-    let output = 0;
-    for (const pipe of [child.stdout, child.stderr]) pipe?.on("data", (chunk: Buffer) => {
-      output += chunk.length;
-      if (output > MAX_OUTPUT) { rejectCapture(new NativeClaudeError("Claude Code output exceeded the transport limit.")); stop(); }
+    // Verbose output grows with the number of replayed frames (one init + result each),
+    // not with history size, so cap only the unterminated line readline must buffer.
+    child.stderr?.resume();
+    let partial = 0;
+    child.stdout?.on("data", (chunk: Buffer) => {
+      const newline = chunk.lastIndexOf(10);
+      partial = newline < 0 ? partial + chunk.length : chunk.length - newline - 1;
+      if (partial > MAX_REPLAY_FRAME) { rejectCapture(new NativeClaudeError("Claude Code frame exceeded the transport limit.")); stop(); }
     });
     const reader = createInterface({ input: child.stdout!, crlfDelay: Infinity });
     const acknowledgements: Array<{ resolve: () => void; reject: (error: NativeClaudeError) => void }> = [];
     reader.on("line", line => {
-      if (line.length > MAX_REPLAY_FRAME) { rejectCapture(new NativeClaudeError("Claude Code frame exceeded the transport limit.")); stop(); return; }
       try {
         const event = JSON.parse(line);
         if (event.type === "result" && acknowledgements.length > 0) {
