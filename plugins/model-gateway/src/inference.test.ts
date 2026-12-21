@@ -443,22 +443,23 @@ describe("parseResponsesStream", () => {
     gw.setReply((_signal, url) => {
       if (url.includes("anthropic.test")) {
         return Response.json({
-          content: [{ type: "text", text: '```json\n{"summary":"All good"}\n```' }],
+          content: [{ type: "text", text: '```json\n{"summary":"This summary string is intentionally longer than twenty characters"}\n```' }],
           usage: { input_tokens: 20, output_tokens: 8 },
         });
       }
       return new Response(null, { status: 429, headers: { "retry-after": "60" } });
     });
     const result = await gw.complete({
-      schema: { name: "summary", schema: { type: "object", properties: { summary: { type: "string" } } } },
+      schema: { name: "summary", schema: { type: "object", properties: { summary: { type: "string", maxLength: 20 } } } },
     });
-    expect(result).toEqual({
+    expect(result).toMatchObject({
       ok: true,
-      text: '{"summary":"All good"}',
       model: "gpt-6-luna",
       billing: "subscription",
       usage: { inputTokens: 20, outputTokens: 8 },
     });
+    const parsed = JSON.parse(result.text as string) as { summary: string };
+    expect(parsed.summary.length).toBeLessThanOrEqual(20);
     expect(gw.sent.some((req) => req.who === "max-token" && req.url.includes("anthropic.test"))).toBe(true);
   });
 });

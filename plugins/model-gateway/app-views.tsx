@@ -6,6 +6,8 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { createPortal } from "react-dom";
+import { usePortalScopeProps } from "./lib/portal-scope.js";
 import { modelDisplayName } from "./src/model-catalog.js";
 import {
   closestCenter,
@@ -3268,13 +3270,16 @@ export function ThreadChainHeaderAction() {
   const composer = useComposer();
   const threadId = composer.scope.kind === "thread" ? composer.scope.threadId : null;
   const rpc = useRpc<typeof accountPoolRpcContract>();
+  const portalScope = usePortalScopeProps();
   const [open, setOpen] = useState(false);
   const [data, setData] = useState<ThreadChainData | null>(null);
   const [entries, setEntries] = useState<string[]>([]);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [revision, setRevision] = useState(0);
-  const containerRef = useRef<HTMLDivElement>(null);
+  const [anchor, setAnchor] = useState<{ bottom: number; right: number } | null>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const popoverRef = useRef<HTMLDivElement>(null);
 
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 4 } }),
@@ -3310,18 +3315,33 @@ export function ThreadChainHeaderAction() {
   }, [rpc, threadId, revision, open]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setAnchor(null);
+      return;
+    }
+    const updateAnchor = () => {
+      const rect = triggerRef.current?.getBoundingClientRect();
+      if (!rect) return;
+      const bottom = Math.max(12, window.innerHeight - rect.top + 8);
+      const right = Math.max(12, window.innerWidth - rect.right);
+      setAnchor({ bottom, right });
+    };
+    updateAnchor();
     const onPointerDown = (event: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
-        setOpen(false);
-      }
+      const target = event.target as Node;
+      if (triggerRef.current?.contains(target) || popoverRef.current?.contains(target)) return;
+      setOpen(false);
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") setOpen(false);
     };
+    window.addEventListener("resize", updateAnchor);
+    window.addEventListener("scroll", updateAnchor, true);
     document.addEventListener("mousedown", onPointerDown);
     document.addEventListener("keydown", onKeyDown);
     return () => {
+      window.removeEventListener("resize", updateAnchor);
+      window.removeEventListener("scroll", updateAnchor, true);
       document.removeEventListener("mousedown", onPointerDown);
       document.removeEventListener("keydown", onKeyDown);
     };
@@ -3380,8 +3400,9 @@ export function ThreadChainHeaderAction() {
   );
 
   return (
-    <div ref={containerRef} className="relative">
+    <div className="relative">
       <button
+        ref={triggerRef}
         type="button"
         aria-expanded={open}
         aria-haspopup="dialog"
@@ -3419,11 +3440,14 @@ export function ThreadChainHeaderAction() {
         )}
       </button>
 
-      {!open ? null : (
+      {!open ? null : createPortal(
         <div
+          {...portalScope}
+          ref={popoverRef}
           role="dialog"
           aria-label="Thread fallback order"
-          className="absolute bottom-full right-0 z-50 mb-1.5 w-[340px] max-w-[calc(100vw-2rem)] rounded-xl border border-border bg-surface p-3 shadow-lg"
+          style={anchor === null ? undefined : { position: "fixed", bottom: anchor.bottom, right: anchor.right, zIndex: 60 }}
+          className="w-[340px] max-w-[calc(100vw-2rem)] rounded-xl border border-border bg-surface p-3 shadow-lg"
         >
           <div className="mb-2 flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5">
@@ -3494,7 +3518,8 @@ export function ThreadChainHeaderAction() {
               </div>
             </div>
           )}
-        </div>
+        </div>,
+        document.body,
       )}
     </div>
   );

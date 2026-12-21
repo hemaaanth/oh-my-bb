@@ -122,7 +122,7 @@ function allowed(context: ExperimentalPluginRpcHandlerContext | undefined): bool
 export function backgroundClaudeRequestBody(input: InferenceCompleteInput, model: string): Record<string, unknown> {
   const system = input.schema === undefined
     ? input.system
-    : `${input.system}\n\nReturn only valid JSON matching this JSON Schema (no markdown fences or commentary):\n${JSON.stringify(input.schema.schema)}`;
+    : `${input.system}\n\nReturn only valid JSON matching this JSON Schema (no markdown fences or commentary). Strictly obey every maxLength, minLength, and maxItems limit:\n${JSON.stringify(input.schema.schema)}`;
   return {
     model,
     max_tokens: 4_096,
@@ -132,7 +132,36 @@ export function backgroundClaudeRequestBody(input: InferenceCompleteInput, model
   };
 }
 
-function parseClaudeMessagesJson(payload: unknown, hasSchema: boolean): Parsed {
+function clampString(value: string, maxLength: number): string {
+  if (value.length <= maxLength) return value;
+  if (maxLength <= 1) return value.slice(0, maxLength);
+  const cut = value.slice(0, maxLength - 1);
+  const space = cut.lastIndexOf(" ");
+  return (space > Math.floor(maxLength * 0.5) ? cut.slice(0, space) : cut).trimEnd() + "…";
+}
+
+function fitJsonToSchema(value: unknown, schema: unknown): unknown {
+  if (!isRecord(schema)) return value;
+  if (typeof value === "string" && typeof schema.maxLength === "number" && schema.maxLength >= 0) {
+    return clampString(value, schema.maxLength);
+  }
+  if (Array.isArray(value)) {
+    const sliced = typeof schema.maxItems === "number" && schema.maxItems >= 0
+      ? value.slice(0, schema.maxItems)
+      : value;
+    return isRecord(schema.items) ? sliced.map((item) => fitJsonToSchema(item, schema.items)) : sliced;
+  }
+  if (isRecord(value) && isRecord(schema.properties)) {
+    const out: Record<string, unknown> = { ...value };
+    for (const [key, propSchema] of Object.entries(schema.properties)) {
+      if (key in out) out[key] = fitJsonToSchema(out[key], propSchema);
+    }
+    return out;
+  }
+  return value;
+}
+
+function parseClaudeMessagesJson(payload: unknown, schema?: Record<string, unknown>): Parsed {
   if (!isRecord(payload) || !Array.isArray(payload.content)) {
     return { kind: "error", code: "invalid_output", message: "Claude returned an invalid response." };
   }
@@ -141,9 +170,15 @@ function parseClaudeMessagesJson(payload: unknown, hasSchema: boolean): Parsed {
     if (isRecord(block) && block.type === "text" && typeof block.text === "string") parts.push(block.text);
   }
   let text = parts.join("");
-  if (hasSchema) {
+  if (schema !== undefined) {
     const fenced = /^\s*```(?:json)?\s*([\s\S]*?)\s*```\s*$/u.exec(text);
     if (fenced?.[1] !== undefined) text = fenced[1];
+    try {
+      const parsed: unknown = JSON.parse(text);
+      text = JSON.stringify(fitJsonToSchema(parsed, schema));
+    } catch {
+      // Leave raw text for the caller to report invalid JSON.
+    }
   }
   if (text.trim() === "") return { kind: "error", code: "invalid_output", message: "Claude returned no output text." };
   if (text.length > MAX_TEXT_CHARS) {
@@ -373,7 +408,7 @@ export function createInferenceService(hub: AccountPoolHub, now: () => number) {
         }
         const payload = await response.json().catch(() => null);
         if (signal.aborted) return failure("timeout", abortMessage());
-        const parsed = parseClaudeMessagesJson(payload, input.schema !== undefined);
+        const parsed = parseClaudeMessagesJson(payload, input.schema?.schema);
         if (parsed.kind === "error") return failure(parsed.code, parsed.message);
         return { ok: true, text: parsed.text, model, billing: "subscription", usage: parsed.usage };
       };
