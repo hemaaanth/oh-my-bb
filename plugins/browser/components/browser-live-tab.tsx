@@ -140,7 +140,10 @@ function Session({ threadId, view, refresh }: { threadId: string; view: Exclude<
     <header className="flex min-h-12 shrink-0 flex-wrap items-center gap-1 border-b border-border px-2 py-1.5">
       <div title={site || label} className="relative flex h-8 min-w-0 flex-1 items-center gap-1.5 overflow-hidden rounded-md px-1.5 text-xs focus-within:ring-1 focus-within:ring-ring">
         <Icon name="Globe" className="size-4 shrink-0 text-muted-foreground" aria-hidden />
-        <span className="truncate"><bdi>{label}</bdi>{site && site !== label && <span className="ml-2 text-muted-foreground">{site}</span>}</span>
+        <span className="flex min-w-0 items-center gap-2">
+          <bdi className="max-w-full shrink-0 truncate">{site || label}</bdi>
+          {site && site !== label && <bdi className="truncate text-muted-foreground">{label}</bdi>}
+        </span>
         {image && tabs.length > 1 && <><span className="shrink-0 text-muted-foreground">{tabs.length} tabs</span>{control && <Icon name="ChevronDown" className="size-3 shrink-0" aria-hidden />}
           <select aria-label="Browser tabs" className="absolute inset-0 w-full cursor-pointer opacity-0" disabled={!control || returning}
             value={image.current} onChange={e => page.send({ type: "tab", current: image.current, target: e.target.value })}>

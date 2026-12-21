@@ -36,7 +36,7 @@ export const BROWSER_AGENT_INSTRUCTIONS = "Use bb-browser exclusively. Keep BB_T
 
 const TTL = 15 * 60_000;
 type View = Exclude<BrowserLiveState, { kind: "closed"; }> & {
-  hostId: string; deadline: number; watching: boolean;
+  hostId: string; deadline: number; watching: boolean; pageOnly?: boolean;
   lease?: { connection: string; expires: number; control: boolean; };
 };
 type Services = {
@@ -112,7 +112,7 @@ export function registerBrowserHandoff(bb: BbPluginApi, services?: Services, con
       const workspace = !sandbox && paused.placement === "desktop" ? (paused.workspace ?? "8") + " on " + host.name : undefined;
       const timeoutMs = sandbox ? 60 * 60_000 : 24 * 60 * 60_000;
       const generation = instructions ? randomUUID() : previous!.generation;
-      views.set(id, { kind: instructions ? "handoff" : "manual", generation, hostId, instructions, watching: !!previous, deadline: Date.now() + timeoutMs });
+      views.set(id, { kind: instructions ? "handoff" : "manual", generation, hostId, instructions, watching: !!previous, pageOnly: previous?.pageOnly, deadline: Date.now() + timeoutMs });
       if (instructions) changed(id);
       return { generation, workspace, timeoutMs, host: host.name };
     } catch (error) {
@@ -130,7 +130,7 @@ export function registerBrowserHandoff(bb: BbPluginApi, services?: Services, con
     const result = await control(id, view.hostId, resume && closed ? "resume" : "discard").catch(() => ({ ok: false }));
     views.delete(id);
     if (closed && result.ok && resume && view.watching)
-      views.set(id, { kind: "watch", generation: randomUUID(), watching: true, hostId: view.hostId, deadline: Date.now() + TTL });
+      views.set(id, { kind: "watch", generation: randomUUID(), watching: true, pageOnly: view.pageOnly, hostId: view.hostId, deadline: Date.now() + TTL });
     changed(id);
     await services?.release(view.hostId, id);
     if (!closed || !result.ok) throw Error("Browser handoff cleanup could not be confirmed. Stop automation and check the viewer before reopening.");
@@ -165,7 +165,7 @@ export function registerBrowserHandoff(bb: BbPluginApi, services?: Services, con
         view = current(id, generation);
       } else await disconnect(id);
       let desktop = null;
-      if (!pageOnly && target.kind === "desktop") {
+      if (!pageOnly && !view.pageOnly && target.kind === "desktop") {
         try { desktop = await services?.openDesktop?.(id, target.target, !take); }
         catch { await services?.closeDesktop?.(id); }
       }
@@ -174,6 +174,8 @@ export function registerBrowserHandoff(bb: BbPluginApi, services?: Services, con
       view.lease = { connection, expires: grant.expires, control: take };
       if (view.kind === "watch") view.deadline = grant.expires;
       if (context.experimental_signal.aborted) { await disconnect(id); throw Error("Viewer closed"); }
+      // Keep the working page through handback and reconnects after a blocked embed.
+      if (target.kind === "desktop" && grant.kind === "page") view.pageOnly = true;
       return grant;
     }),
     disconnectBrowserView: ({ threadId: id, generation, connection }) => serial(id, async () => {

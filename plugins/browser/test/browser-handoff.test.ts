@@ -129,13 +129,20 @@ it("manual takeover drains automation. Only the current owner can hand back", as
   await rpc("returnBrowserControl", b);
   expect(actions).toEqual(["pause", "resume"]); expect((await view()).generation).not.toBe(generation);
 });
-it("renews in the same panel after a failed embed and keeps the original pause", async () => {
-  const { request, rpc, actions, services } = setup("desktop");
+it("stays on the working page after a blocked desktop, including across handback", async () => {
+  const { request, rpc, actions, services, live, view } = setup("desktop");
+  await live();
   const { generation, answer, result } = await request(), previous = crypto.randomUUID();
   await rpc("connectBrowserView", { generation, control: true, connection: previous });
   const next = await rpc("connectBrowserView", { generation, connection: crypto.randomUUID(), control: true, previous, pageOnly: true });
   expect(next).toMatchObject({ kind: "page" }); expect(actions).toEqual(["pause"]);
   expect(services.openDesktop).toHaveBeenCalledOnce(); answer({ done: true }); await result;
+  const watch = await view();
+  expect(await rpc("connectBrowserView", { generation: watch.generation, connection: crypto.randomUUID(), control: false })).toMatchObject({ kind: "page" });
+  expect(services.openDesktop).toHaveBeenCalledOnce();
+  await rpc("closeBrowserView", { generation: watch.generation });
+  await live();
+  expect(await rpc("connectBrowserView", { generation: (await view()).generation, connection: crypto.randomUUID(), control: false })).toMatchObject({ kind: "desktop" });
 });
 it.each([false, true])("bounds the pause without confusing it with viewer expiry (sandbox %s)", async sandbox => {
   vi.useFakeTimers(); const { request, harness, actions } = setup("page", sandbox), { result, item } = await request();
