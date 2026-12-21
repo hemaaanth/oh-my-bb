@@ -61,6 +61,7 @@ check agent-browser agent-browser --version
 check tailscale tailscale version
 check tailscaled command -v tailscaled
 check bb-browser bb-browser state list
+check filename-encoding sh -c 'locale charmap | grep -Fx UTF-8'
 if bb_image_has freeze; then check freeze freeze --version; fi
 if bb_image_has vhs; then check vhs vhs --version; fi
 if bb_image_has vhs; then check ttyd ttyd --version; fi

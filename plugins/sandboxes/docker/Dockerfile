@@ -152,6 +152,11 @@ RUN . /usr/local/lib/bb-sandbox/image-tools.sh \
   && if ! bb_image_has build-tools; then apt-get purge --yes build-essential gcc g++ make libssl-dev pkg-config; fi \
   && apt-get clean && rm -rf /var/lib/apt/lists/*
 
+# Brave must decode dropped filenames as UTF-8. With the POSIX locale a
+# non-ASCII filename can terminate the browser during an X11 drop.
+ENV LANG=C.UTF-8
+RUN test "$(locale charmap)" = UTF-8
+
 # `bb sandbox upgrade` reads these without pulling the image. CI always passes
 # the resolved versions, so an empty label means a build outside that path.
 LABEL bb.harness.omp="${OMP_VERSION}" \
