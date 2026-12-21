@@ -47,6 +47,7 @@ import {
   setAuto,
   setChain,
   setModelMapEntry,
+  setThreadChain,
   type PoolOperations,
 } from "./operations.js";
 import { setupGuides, hostSetupFiles } from "./setup.js";
@@ -303,6 +304,53 @@ export const accountPoolRpcContract = defineRpcContract({
       .strict()
       .nullable(),
   },
+  "thread.chain.get": {
+    input: z
+      .object({
+        threadId: z.string().min(1),
+        providerId: z.string().min(1).optional(),
+      })
+      .strict(),
+    output: z
+      .object({
+        harness: harnessSchema,
+        entries: z.array(chainEntrySchema),
+        defaultEntries: z.array(chainEntrySchema),
+        custom: z.boolean(),
+        options: z.array(
+          z
+            .object({
+              entry: chainEntrySchema,
+              label: z.string(),
+              blocked: z.string().nullable(),
+            })
+            .strict(),
+        ),
+        route: z
+          .object({
+            upstreamKind: upstreamKindSchema.nullable(),
+            accountLabel: z.string().nullable(),
+            model: z.string().nullable(),
+            chainIndex: z.number().int(),
+            fallbackCause: fallbackCauseRpcSchema.nullable(),
+          })
+          .strict()
+          .nullable(),
+      })
+      .strict()
+      .nullable(),
+  },
+  "thread.chain.set": {
+    input: z
+      .object({
+        threadId: z.string().min(1),
+        harness: harnessSchema,
+        /** Null removes the per-thread override and restores the harness chain. */
+        entries: z.array(chainEntrySchema).min(1).nullable(),
+      })
+      .strict(),
+    output: accountPoolConfigSchema,
+  },
   /** Subscription-only completion for the Journal plugin (inference.ts). */
   "inference.complete": {
     input: inferenceCompleteInputSchema,
@@ -484,5 +532,56 @@ export function createRpcHandlers(
         fallbackCause: route.fallbackCause,
       };
     },
+    "thread.chain.get": async ({
+      threadId,
+      providerId,
+    }: {
+      threadId: string;
+      providerId?: string;
+    }) => {
+      const current = config.get();
+      const route = await operations.threadStatus(threadId);
+      const parsedProvider = providerId === undefined ? null : harnessSchema.safeParse(providerId);
+      const harness =
+        route?.harness ??
+        current.threadChains[threadId]?.harness ??
+        (parsedProvider?.success ? parsedProvider.data : null);
+      if (harness === null) return null;
+      const accounts = await operations.list();
+      const allOptions = chainEntryOptions(
+        current.chains,
+        accounts,
+        current.allowClaudeOAuthAcrossHarnesses,
+      );
+      const own = current.threadChains[threadId];
+      const defaultEntries = [...current.chains[harness]];
+      const entries = own !== undefined && own.harness === harness ? [...own.entries] : defaultEntries;
+      return {
+        harness,
+        entries,
+        defaultEntries,
+        custom: own !== undefined && own.harness === harness,
+        options: allOptions[harness],
+        route:
+          route === null
+            ? null
+            : {
+                upstreamKind: route.upstreamKind,
+                accountLabel: route.upstreamLabel,
+                model: route.model,
+                chainIndex: route.entryIndex,
+                fallbackCause: route.fallbackCause,
+              },
+      };
+    },
+    "thread.chain.set": ({
+      threadId,
+      harness,
+      entries,
+    }: {
+      threadId: string;
+      harness: Harness;
+      entries: string[] | null;
+    }) => setThreadChain(config, threadId, entries === null ? null : { harness, entries }),
   };
 }

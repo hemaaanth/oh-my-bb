@@ -390,37 +390,53 @@ describe("Model Gateway thread header", () => {
   });
 });
 
-describe("Gateway composer fallback", () => {
-  it("shows only during fallback and updates without changing the selected model", async () => {
-    let route: { model: string; chainIndex: number; chain: string[]; accountLabel: string } | null = null;
-    const action = app.composerCustomizations.find((item) => item.id === "gateway-fallback")!.actions![0]!;
-    const slot = renderSlot(action, {}, {
-      composer: { scope: { kind: "thread", threadId: "thr_fallback" } },
-      rpc: { "thread.route": () => route },
-    });
-    await waitFor(() => expect(slot.inspection.rpcCalls.length).toBeGreaterThan(0));
-    expect(slot.queryByRole("status")).toBeNull();
-    route = { model: "gpt-6-sol", chainIndex: 1, chain: ["Claude Max", "ChatGPT"], accountLabel: "fallback account" };
-    await slot.emitRealtime("model-gateway.route-changed", { threadId: "thr_fallback" });
-    expect((await slot.findByRole("status")).textContent).toBe("6-Sol");
-    expect(slot.getByRole("status").title).toContain("fallback account");
-    expect(slot.getByRole("status").getAttribute("aria-label")).toBe("Fallback: 6-Sol");
-    expect(slot.getByRole("status").querySelector("svg")).not.toBeNull();
-    expect(slot.getByRole("status").className).toContain("bg-warning/5");
-    expect(slot.composer.selections).toHaveLength(0);
-    await slot.setComposerScope({ kind: "thread", threadId: "thr_other" });
-    route = null;
-    await slot.emitRealtime("model-gateway.route-changed", { threadId: "thr_other" });
-    await waitFor(() => expect(slot.queryByRole("status")).toBeNull());
-    await slot.setComposerScope({ kind: "thread", threadId: "thr_fallback" });
-    route = { model: "gpt-6-sol", chainIndex: 1, chain: ["Claude Max", "ChatGPT"], accountLabel: "fallback account" };
-    await slot.emitRealtime("model-gateway.route-changed", { threadId: "thr_fallback" });
-    await slot.findByRole("status");
-    route = { ...route, chainIndex: 0 };
-    await slot.emitRealtime("model-gateway.route-changed", { threadId: "thr_fallback" });
-    await waitFor(() => expect(slot.queryByRole("status")).toBeNull());
-  });
+describe("Gateway thread fallback action and overlay", () => {
+  it("moves fallback controls out of the composer into a thread header action and overlay", async () => {
+    expect(app.composerCustomizations.find((item) => item.id === "gateway-fallback")).toBeUndefined();
+    const action = app.threadActions.find((item) => item.id === "gateway-chain");
+    const overlay = app.appOverlays.find((item) => item.id === "gateway-thread-chain");
+    expect(action).toBeDefined();
+    expect(overlay).toBeDefined();
 
+    const saved: Array<{ threadId: string; harness: string; entries: string[] | null }> = [];
+    const chainPayload = {
+      harness: "codex" as const,
+      entries: ["chatgpt-oauth:*", "responses-compatible-key:openai-api", "claude-oauth:*"],
+      defaultEntries: ["chatgpt-oauth:*", "responses-compatible-key:openai-api", "claude-oauth:*"],
+      custom: false,
+      options: [
+        { entry: "chatgpt-oauth:*", label: "ChatGPT", blocked: null },
+        { entry: "responses-compatible-key:openai-api", label: "openai-api", blocked: null },
+        { entry: "claude-oauth:*", label: "Claude Max", blocked: null },
+      ],
+      route: {
+        upstreamKind: "responses-compatible-key",
+        accountLabel: "openai-api",
+        model: "gpt-6.3-astra",
+        chainIndex: 1,
+        fallbackCause: null,
+      },
+    };
+    const slot = renderSlot(overlay!, {}, {
+      rpc: {
+        "thread.chain.get": () => chainPayload,
+        "thread.chain.set": (input: { threadId: string; harness: string; entries: string[] | null }) => {
+          saved.push(input);
+          return {};
+        },
+      } as never,
+    });
+    window.dispatchEvent(new CustomEvent("model-gateway:open-thread-chain", { detail: { threadId: "thr_fallback", providerId: "codex" } }));
+    await slot.findByText("Thread fallback chain");
+    expect(slot.getByText(/Fallback active:/)).toBeTruthy();
+    fireEvent.click(slot.getByRole("button", { name: "Remove openai-api" }));
+    fireEvent.click(slot.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(saved).toEqual([{
+      threadId: "thr_fallback",
+      harness: "codex",
+      entries: ["chatgpt-oauth:*", "claude-oauth:*"],
+    }]));
+  });
 });
 
 describe("Model usage footer", () => {

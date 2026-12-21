@@ -2,6 +2,7 @@ import fs from "node:fs/promises";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { statusSchema } from "./contracts.js";
@@ -66,6 +67,7 @@ async function gateway(options: { codex?: boolean; keys?: boolean; twoCodex?: bo
     now: () => T,
     usageUrl: "data:application/json,{}",
     codexUsageUrl: "data:application/json,{}",
+    nativeClaudeCommand: fileURLToPath(new URL("./fixtures/native-claude-cli.mjs", import.meta.url)),
     fetch: async (input, init) => {
       if (String(input).startsWith("data:")) return Response.json({});
       const headers = new Headers(init?.headers);
@@ -431,5 +433,32 @@ describe("parseResponsesStream", () => {
     });
     expect(await parseResponsesStream(endless)).toMatchObject({ kind: "error", code: "invalid_output" });
     expect(pulls).toBeLessThan(10);
+  });
+
+  it("falls back to Claude OAuth when ChatGPT is rate limited and cross-harness Claude OAuth is enabled", async () => {
+    const gw = await gateway();
+    expect((await gw.cli("config", "set", "allowClaudeOAuthAcrossHarnesses", "true")).exitCode).toBe(0);
+    expect((await gw.cli("account", "hold", gw.codexIds[0]!, "--until", new Date(T + 3_600_000).toISOString())).exitCode).toBe(0);
+    expect(await gw.status()).toMatchObject({ available: true, usableAccounts: 1, reason: null });
+    gw.setReply((_signal, url) => {
+      if (url.includes("anthropic.test")) {
+        return Response.json({
+          content: [{ type: "text", text: '```json\n{"summary":"All good"}\n```' }],
+          usage: { input_tokens: 20, output_tokens: 8 },
+        });
+      }
+      return new Response(null, { status: 429, headers: { "retry-after": "60" } });
+    });
+    const result = await gw.complete({
+      schema: { name: "summary", schema: { type: "object", properties: { summary: { type: "string" } } } },
+    });
+    expect(result).toEqual({
+      ok: true,
+      text: '{"summary":"All good"}',
+      model: "gpt-6-luna",
+      billing: "subscription",
+      usage: { inputTokens: 20, outputTokens: 8 },
+    });
+    expect(gw.sent.some((req) => req.who === "max-token" && req.url.includes("anthropic.test"))).toBe(true);
   });
 });

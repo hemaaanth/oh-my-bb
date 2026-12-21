@@ -455,10 +455,12 @@ export type BackgroundResult =
 
 export interface BackgroundReadiness {
   accepting: boolean;
-  /** Enabled ChatGPT OAuth accounts. */
+  /** Enabled ChatGPT OAuth accounts (plus Claude OAuth when cross-harness opt-in is enabled). */
   configured: number;
-  /** Of those, the ones that may serve now: no error, hold or exhausted window. */
+  /** Ready ChatGPT OAuth accounts. */
   ready: Account[];
+  /** Ready Claude OAuth accounts when allowClaudeOAuthAcrossHarnesses is enabled. */
+  claudeReady: Account[];
   /** Earliest time a configured account frees up, when none is ready. */
   retryAt: number | null;
 }
@@ -863,12 +865,15 @@ export class AccountPoolHub {
 
   /**
    * Subscription-only accounts for background inference: enabled ChatGPT
-   * OAuth only. Never API keys, compatible keys, Claude OAuth or the chains.
+   * OAuth first, and Claude OAuth fallback when allowClaudeOAuthAcrossHarnesses
+   * is enabled. Never API keys, compatible keys, or thread chains.
    */
   async backgroundReadiness(): Promise<BackgroundReadiness> {
     const now = this.options.now();
-    const threshold = this.options.getSettings().switchThreshold;
-    const configured = (await this.options.accounts.list())
+    const settings = this.options.getSettings();
+    const threshold = settings.switchThreshold;
+    const all = await this.options.accounts.list();
+    const configuredChatGpt = all
       .filter(
         (account) =>
           account.enabled &&
@@ -876,28 +881,107 @@ export class AccountPoolHub {
           account.codexAccountId !== undefined,
       )
       .sort((left, right) => left.priority - right.priority);
+    const configuredClaude = settings.allowClaudeOAuthAcrossHarnesses
+      ? all
+          .filter(
+            (account) =>
+              account.enabled && upstreamKind(account) === "claude-oauth",
+          )
+          .sort((left, right) => left.priority - right.priority)
+      : [];
     const ready: Account[] = [];
+    const claudeReady: Account[] = [];
     let retryAt: number | null = null;
-    for (const account of configured) {
-      const quota = this.options.quotas.get(account.id);
-      if (quota.error !== null) continue;
-      const until = Math.max(
-        this.options.routes.holdUntil(account.id) ?? 0,
-        quota.heldUntil ?? 0,
-        isSharedQuotaExhausted(quota, threshold, now) ||
-          isQuotaExhausted(quota, "other", threshold, now)
-          ? (exhaustedUntil(quota, "other", threshold, now)?.resetAt ?? Infinity)
-          : 0,
-      );
-      if (until <= now) ready.push(account);
-      else if (Number.isFinite(until)) retryAt = Math.min(retryAt ?? until, until);
-    }
+    const evaluate = (accounts: Account[], target: Account[], family: ModelFamily) => {
+      for (const account of accounts) {
+        const quota = this.options.quotas.get(account.id);
+        if (quota.error !== null) continue;
+        const until = Math.max(
+          this.options.routes.holdUntil(account.id) ?? 0,
+          quota.heldUntil ?? 0,
+          isSharedQuotaExhausted(quota, threshold, now) ||
+            isQuotaExhausted(quota, family, threshold, now)
+            ? (exhaustedUntil(quota, family, threshold, now)?.resetAt ?? Infinity)
+            : 0,
+        );
+        if (until <= now) target.push(account);
+        else if (Number.isFinite(until)) retryAt = Math.min(retryAt ?? until, until);
+      }
+    };
+    evaluate(configuredChatGpt, ready, "other");
+    evaluate(configuredClaude, claudeReady, "sonnet");
     return {
       accepting: this.accepting,
-      configured: configured.length,
+      configured: configuredChatGpt.length + configuredClaude.length,
       ready,
-      retryAt: ready.length > 0 ? null : retryAt,
+      claudeReady,
+      retryAt: ready.length > 0 || claudeReady.length > 0 ? null : retryAt,
     };
+  }
+
+  /**
+   * One thread-free Anthropic Messages call on ready Claude OAuth accounts
+   * when ChatGPT OAuth is unavailable and cross-harness Claude OAuth is enabled.
+   */
+  async backgroundClaudeMessages(
+    model: string,
+    makeBody: (upstreamModel: string) => Uint8Array,
+    signal: AbortSignal,
+  ): Promise<BackgroundResult> {
+    if (!this.accepting) return { kind: "stopped" };
+    const { claudeReady } = await this.backgroundReadiness();
+    const first = claudeReady[0];
+    if (first === undefined) return { kind: "none" };
+    const upstreamModel =
+      mapModel(this.options.getSettings().modelMap, "claude-oauth", model) ??
+      "claude-sonnet-5-5";
+    const body = makeBody(upstreamModel);
+    const run = AbortSignal.any([signal, this.stopped.signal]);
+    const request = new Request(`http://model-gateway.invalid${ROUTE}/v1/messages`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json",
+      },
+      signal: run,
+    });
+    const claudeAdapter = this.adapter("claude");
+    const codexAdapter = this.adapter("codex");
+    try {
+      const result = await this.forwardEntry(
+        request,
+        claudeAdapter.parseRequest(body, request.headers),
+        {
+          kind: "claude-oauth",
+          replay: replayIdentity(first),
+          accounts: claudeReady,
+          client: codexAdapter,
+          upstream: claudeAdapter,
+          model: upstreamModel,
+        },
+        {
+          request,
+          body,
+          toClient: async (response) => response,
+          estimate: () => 0,
+        },
+        null,
+        new Map(),
+        run,
+        true,
+      );
+      if (result.kind === "response") return { kind: "response", response: result.response };
+      return result.failure === null
+        ? { kind: "none" }
+        : {
+            kind: "failed",
+            status: result.failure.status,
+            retryAfter: result.failure.headers["retry-after"] ?? null,
+          };
+    } catch (error) {
+      if (!run.aborted) throw error;
+      return this.accepting ? { kind: "aborted" } : { kind: "stopped" };
+    }
   }
 
   /**

@@ -3096,3 +3096,270 @@ function LoginDrawer({
   );
 }
 
+type ThreadChainState = {
+  harness: Harness;
+  entries: string[];
+  defaultEntries: string[];
+  custom: boolean;
+  options: ChainOption[];
+  route: {
+    upstreamKind: string | null;
+    accountLabel: string | null;
+    model: string | null;
+    chainIndex: number;
+  } | null;
+};
+
+export function ThreadChainOverlay() {
+  const rpc = useRpc<typeof accountPoolRpcContract>();
+  const [target, setTarget] = useState<{
+    threadId: string;
+    providerId?: string;
+    returnFocusTo?: HTMLElement | null;
+  } | null>(null);
+  const [data, setData] = useState<ThreadChainState | null>(null);
+  const [entries, setEntries] = useState<string[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const onOpen = (event: Event) => {
+      const detail = (event as CustomEvent<{
+        threadId?: string;
+        providerId?: string;
+        returnFocusTo?: HTMLElement | null;
+      }>).detail;
+      if (detail?.threadId) {
+        setTarget({
+          threadId: detail.threadId,
+          ...(detail.providerId === undefined ? {} : { providerId: detail.providerId }),
+          returnFocusTo: detail.returnFocusTo ?? null,
+        });
+      }
+    };
+    window.addEventListener("model-gateway:open-thread-chain", onOpen);
+    return () => window.removeEventListener("model-gateway:open-thread-chain", onOpen);
+  }, []);
+
+  useEffect(() => {
+    if (target === null) {
+      setData(null);
+      setEntries([]);
+      setError(null);
+      return;
+    }
+    let active = true;
+    setLoading(true);
+    setError(null);
+    void rpc
+      .call("thread.chain.get", {
+        threadId: target.threadId,
+        ...(target.providerId === undefined ? {} : { providerId: target.providerId }),
+      })
+      .then(
+        (result) => {
+          if (!active) return;
+          setData(result);
+          setEntries(result?.entries ?? []);
+          setLoading(false);
+        },
+        (cause) => {
+          if (!active) return;
+          setError(errorText(cause));
+          setLoading(false);
+        },
+      );
+    return () => { active = false; };
+  }, [rpc, target]);
+
+  if (target === null) return null;
+
+  const close = () => {
+    const focusTarget = target.returnFocusTo;
+    setTarget(null);
+    if (focusTarget) setTimeout(() => focusTarget.focus(), 0);
+  };
+
+  const labelFor = (entry: string) =>
+    data?.options.find((option) => option.entry === entry)?.label ?? entry;
+
+  const available = (data?.options ?? []).filter(
+    (option) => !entries.includes(option.entry) && option.blocked === null,
+  );
+
+  const move = (index: number, delta: -1 | 1) => {
+    const nextIndex = index + delta;
+    if (nextIndex < 0 || nextIndex >= entries.length) return;
+    setEntries((current) => arrayMove(current, index, nextIndex));
+  };
+
+  const remove = (entry: string) => {
+    if (entries.length <= 1) return;
+    setEntries((current) => current.filter((item) => item !== entry));
+  };
+
+  const add = (entry: string) => {
+    setEntries((current) => (current.includes(entry) ? current : [...current, entry]));
+  };
+
+  const save = async (nextEntries: string[] | null) => {
+    if (data === null || saving) return;
+    setSaving(true);
+    setError(null);
+    try {
+      await rpc.call("thread.chain.set", {
+        threadId: target.threadId,
+        harness: data.harness,
+        entries: nextEntries,
+      });
+      close();
+    } catch (cause) {
+      setError(errorText(cause));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const dirty =
+    data !== null &&
+    (entries.length !== data.entries.length ||
+      entries.some((entry, index) => entry !== data.entries[index]));
+
+  return (
+    <GatewayDialog open onOpenChange={(open) => { if (!open) close(); }}>
+      <DrawerFrame title="Thread fallback chain" onClose={close}>
+        {loading ? (
+          <p className="text-sm text-muted-foreground">Loading thread chain…</p>
+        ) : data === null ? (
+          <p className="text-sm text-muted-foreground">
+            This thread does not use a Model Gateway failover chain.
+          </p>
+        ) : (
+          <div className="space-y-4">
+            <div className="rounded-md border border-border bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
+              {data.route !== null && data.route.chainIndex > 0 ? (
+                <span>
+                  Fallback active:{" "}
+                  <strong className="font-medium text-foreground">
+                    {data.route.model ? modelDisplayName(data.route.model) : labelFor(entries[data.route.chainIndex] ?? "")}
+                  </strong>
+                  {data.route.accountLabel ? ` via ${data.route.accountLabel}` : ""}.
+                </span>
+              ) : (
+                <span>
+                  {data.custom
+                    ? "This thread uses a custom fallback order."
+                    : `Using the default ${data.harness} fallback order.`}
+                </span>
+              )}
+            </div>
+
+            {error === null ? null : (
+              <p role="alert" className="text-xs text-destructive-text">
+                {error}
+              </p>
+            )}
+
+            <div className="space-y-1.5">
+              <p className="text-xs font-medium text-muted-foreground">
+                Order for this thread
+              </p>
+              <ul className="divide-y divide-border rounded-md border border-border">
+                {entries.map((entry, index) => (
+                  <li key={entry} className="flex items-center gap-2 px-3 py-2 text-sm">
+                    <span className="w-5 text-xs tabular-nums text-muted-foreground">
+                      {index + 1}.
+                    </span>
+                    <span className="min-w-0 flex-1 truncate text-foreground">
+                      {labelFor(entry)}
+                    </span>
+                    <div className="flex shrink-0 items-center gap-1">
+                      <Button
+                        size="icon"
+                        variant="ghost"
+                        disabled={index === 0 || saving}
+                        aria-label={`Move ${labelFor(entry)} up`}
+                        onClick={() => move(index, -1)}
+                      >
+                        <Icon name="ChevronUp" className="size-3.5" />
+                      </Button>
+                      <Button
+                        size="icon"
+                        variant="ghost"
+                        disabled={index === entries.length - 1 || saving}
+                        aria-label={`Move ${labelFor(entry)} down`}
+                        onClick={() => move(index, 1)}
+                      >
+                        <Icon name="ChevronDown" className="size-3.5" />
+                      </Button>
+                      <Button
+                        size="icon"
+                        variant="ghost"
+                        disabled={entries.length <= 1 || saving}
+                        aria-label={`Remove ${labelFor(entry)}`}
+                        onClick={() => remove(entry)}
+                      >
+                        <Icon name="X" className="size-3.5" />
+                      </Button>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            </div>
+
+            {available.length === 0 ? null : (
+              <div className="space-y-1.5">
+                <p className="text-xs font-medium text-muted-foreground">
+                  Add upstream
+                </p>
+                <div className="flex flex-wrap gap-1.5">
+                  {available.map((option) => (
+                    <Button
+                      key={option.entry}
+                      size="sm"
+                      variant="outline"
+                      disabled={saving}
+                      onClick={() => add(option.entry)}
+                    >
+                      + {option.label}
+                    </Button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="flex items-center justify-between gap-2 pt-2">
+              {data.custom ? (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={saving}
+                  onClick={() => void save(null)}
+                >
+                  Reset to default
+                </Button>
+              ) : (
+                <span />
+              )}
+              <div className="flex items-center gap-2">
+                <Button size="sm" variant="outline" disabled={saving} onClick={close}>
+                  Cancel
+                </Button>
+                <Button
+                  size="sm"
+                  disabled={!dirty || entries.length === 0 || saving}
+                  onClick={() => void save(entries)}
+                >
+                  {saving ? "Saving…" : "Save"}
+                </Button>
+              </div>
+            </div>
+          </div>
+        )}
+      </DrawerFrame>
+    </GatewayDialog>
+  );
+}
+
+

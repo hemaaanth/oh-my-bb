@@ -118,6 +118,40 @@ function allowed(context: ExperimentalPluginRpcHandlerContext | undefined): bool
   return caller?.kind === "plugin" && INFERENCE_CALLERS.has(caller.pluginId);
 }
 
+/** The Messages body for Claude OAuth background fallback. */
+export function backgroundClaudeRequestBody(input: InferenceCompleteInput, model: string): Record<string, unknown> {
+  const system = input.schema === undefined
+    ? input.system
+    : `${input.system}\n\nReturn only valid JSON matching this JSON Schema (no markdown fences or commentary):\n${JSON.stringify(input.schema.schema)}`;
+  return {
+    model,
+    max_tokens: 4_096,
+    stream: false,
+    system,
+    messages: [{ role: "user", content: input.input }],
+  };
+}
+
+function parseClaudeMessagesJson(payload: unknown, hasSchema: boolean): Parsed {
+  if (!isRecord(payload) || !Array.isArray(payload.content)) {
+    return { kind: "error", code: "invalid_output", message: "Claude returned an invalid response." };
+  }
+  const parts: string[] = [];
+  for (const block of payload.content) {
+    if (isRecord(block) && block.type === "text" && typeof block.text === "string") parts.push(block.text);
+  }
+  let text = parts.join("");
+  if (hasSchema) {
+    const fenced = /^\s*```(?:json)?\s*([\s\S]*?)\s*```\s*$/u.exec(text);
+    if (fenced?.[1] !== undefined) text = fenced[1];
+  }
+  if (text.trim() === "") return { kind: "error", code: "invalid_output", message: "Claude returned no output text." };
+  if (text.length > MAX_TEXT_CHARS) {
+    return { kind: "error", code: "invalid_output", message: `Claude output exceeded ${MAX_TEXT_CHARS} characters.` };
+  }
+  return { kind: "text", text, usage: usageOf(payload) };
+}
+
 /** The Responses body the ChatGPT Codex backend takes: no output limit or sampling fields. */
 export function backgroundRequestBody(input: InferenceCompleteInput, model: string): Record<string, unknown> {
   return {
@@ -308,13 +342,53 @@ export function createInferenceService(hub: AccountPoolHub, now: () => number) {
     try {
       const readiness = await hub.backgroundReadiness();
       if (readiness.configured === 0) return failure("unavailable", NO_ACCOUNT_MESSAGE);
-      if (readiness.ready.length === 0)
+      if (readiness.ready.length === 0 && readiness.claudeReady.length === 0)
         return readiness.retryAt === null
           ? failure("unavailable", "No ChatGPT subscription account can serve now.")
           : failure("rate_limited", "Every ChatGPT subscription account is rate limited.", readiness.retryAt);
+      const tryClaudeFallback = async (): Promise<InferenceCompleteOutput | null> => {
+        if (readiness.claudeReady.length === 0) return null;
+        const claudeResult = await hub.backgroundClaudeMessages(
+          model,
+          (upstreamModel) => new TextEncoder().encode(JSON.stringify(backgroundClaudeRequestBody(input, upstreamModel))),
+          signal,
+        );
+        if (claudeResult.kind === "aborted") return failure("timeout", abortMessage());
+        if (claudeResult.kind === "stopped") return failure("stopped", "Model Gateway stopped.", now() + STOPPED_RETRY_MS);
+        if (claudeResult.kind === "none") return null;
+        if (claudeResult.kind === "failed") {
+          const retryAt = retryAtFrom(claudeResult.retryAfter, now());
+          if (claudeResult.status === 429) return failure("rate_limited", "Claude subscription is rate limited.", retryAt);
+          if (claudeResult.status === 401 || claudeResult.status === 403)
+            return failure("unavailable", "Claude subscription sign-in was rejected.");
+          return failure("upstream_error", `Claude request failed (HTTP ${claudeResult.status}).`, retryAt);
+        }
+        const { response } = claudeResult;
+        const reading = AbortSignal.any([signal, hub.stoppedSignal]);
+        if (!response.ok) {
+          const detail = await errorDetail(response, reading);
+          if (signal.aborted) return failure("timeout", abortMessage());
+          if (!hub.acceptingRequests) return failure("stopped", "Model Gateway stopped.", now() + STOPPED_RETRY_MS);
+          return failure("upstream_error", `Claude returned HTTP ${response.status}.${detail}`);
+        }
+        const payload = await response.json().catch(() => null);
+        if (signal.aborted) return failure("timeout", abortMessage());
+        const parsed = parseClaudeMessagesJson(payload, input.schema !== undefined);
+        if (parsed.kind === "error") return failure(parsed.code, parsed.message);
+        return { ok: true, text: parsed.text, model, billing: "subscription", usage: parsed.usage };
+      };
+      if (readiness.ready.length === 0) {
+        const fallback = await tryClaudeFallback();
+        if (fallback !== null) return fallback;
+        return failure("unavailable", "No subscription account can serve now.");
+      }
       const result = await hub.backgroundResponses(model, body, signal);
       if (result.kind === "aborted") return failure("timeout", abortMessage());
       if (result.kind === "stopped") return failure("stopped", "Model Gateway stopped.", now() + STOPPED_RETRY_MS);
+      if (result.kind === "none" || (result.kind === "failed" && (result.status === 429 || result.status === 503))) {
+        const fallback = await tryClaudeFallback();
+        if (fallback !== null) return fallback;
+      }
       if (result.kind === "none") return failure("unavailable", "No ChatGPT subscription account can serve now.");
       if (result.kind === "failed") {
         const retryAt = retryAtFrom(result.retryAfter, now());
@@ -350,14 +424,15 @@ export function createInferenceService(hub: AccountPoolHub, now: () => number) {
 
   async function readinessStatus() {
     const readiness = await hub.backgroundReadiness();
+    const usable = readiness.ready.length + readiness.claudeReady.length;
     const reason = !readiness.accepting
       ? "Model Gateway is not accepting requests."
       : readiness.configured === 0
         ? NO_ACCOUNT_MESSAGE
-        : readiness.ready.length === 0
+        : usable === 0
           ? "Every ChatGPT subscription account is rate limited or unavailable."
           : null;
-    return { readiness, reason };
+    return { readiness, usable, reason };
   }
 
   const handlers = {
@@ -367,11 +442,11 @@ export function createInferenceService(hub: AccountPoolHub, now: () => number) {
       const base = { models: [...INFERENCE_MODELS], inFlight, maxConcurrent: INFERENCE_MAX_CONCURRENT };
       if (!allowed(context))
         return { ...base, available: false, usableAccounts: 0, retryAt: null, reason: FORBIDDEN_MESSAGE };
-      const { readiness, reason } = await readinessStatus();
+      const { readiness, usable, reason } = await readinessStatus();
       return {
         ...base,
         available: reason === null,
-        usableAccounts: readiness.ready.length,
+        usableAccounts: usable,
         retryAt: readiness.retryAt,
         reason,
       };
