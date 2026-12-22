@@ -25,10 +25,11 @@ import {
 import {
   guestCaptureInputSchema, guestCaptureReceiptSchema, guestReviewScopeSchema,
   guestRowInputSchema, guestRowSchema, preparedGuestResourceSchema, publicGuestAnnotationSchema,
-  guestFeedbackSchema, type GuestFeedback,
+  guestFeedbackSchema, guestActorSchema, type GuestFeedback,
   type GuestActor, type GuestReviewScope, type GuestRow,
 } from "./lib/guest-review";
 import { GuestScreenshotGrants } from "./lib/guest-screenshots";
+import { guestPasses, requireGuestCaller, requireLegacyGuestCaller } from "./lib/guest-pass";
 
 import {
   AFS_VERSION,
@@ -342,6 +343,18 @@ const integrationSchema = z.object({
 });
 
 export const rpcContract = defineRpcContract({
+  // Session Share only. `reviewRef` renews an existing review instead of starting a new one.
+  issueGuestPass: {
+    input: z.object({
+      threadId: z.string().min(1), previewOrigin: z.string().url(),
+      reviewRef: guestActorSchema.shape.reviewRef.optional(),
+    }).strict(),
+    output: z.object({ reviewRef: z.string(), pass: z.string(), expiresAt: z.number() }),
+  },
+  revokeGuestPass: {
+    input: guestActorSchema.pick({ reviewRef: true }).strict(),
+    output: z.object({ ok: z.literal(true) }),
+  },
   captureGuest: { input: guestCaptureInputSchema, output: guestCaptureReceiptSchema },
   listGuest: { input: guestReviewScopeSchema, output: z.object({ rows: z.array(guestRowSchema) }) },
   approveGuestFeedback: {
@@ -1279,6 +1292,7 @@ export default async function plugin(bb: BbPluginApi) {
   const db = bb.storage.database();
   const previews = new PreviewSessions();
   const guestScreenshots = new GuestScreenshotGrants();
+  const passes = guestPasses(bb.storage.kv);
   // The statement list lives in lib/store.ts (same statements, same order —
   // APPEND-ONLY) so the store's transition rules are unit-testable against
   // the real schema.
@@ -1381,10 +1395,15 @@ export default async function plugin(bb: BbPluginApi) {
     const target = new URL(scope.url);
     assertPreviewUrl(target, target.origin);
     const row = getRow(id);
-    if (!row || row.thread_id !== scope.threadId || !sameCapturePage(row.url, scope.url)) {
+    if (!row || row.thread_id !== scope.threadId || !sameCapturePage(row.url, scope.url) || !inGuestReview(row, scope)) {
       throw new Error("Feedback is outside this review page.");
     }
     return row;
+  }
+  // Owner rows are shared with every review; guest rows stay inside the review that made them.
+  function inGuestReview(row: DbRow, actor: GuestActor): boolean {
+    const source = annotationFor(row).pinpoint.guestReview;
+    return !source || source.reviewRef === actor.reviewRef;
   }
   function canGuestDelete(row: DbRow, actor: GuestActor): boolean {
     const source = annotationFor(row).pinpoint.guestReview;
@@ -2372,6 +2391,17 @@ export default async function plugin(bb: BbPluginApi) {
   // RPC (frontend data plane)
   // -------------------------------------------------------------------------
   bb.rpc.register(rpcContract, {
+    async issueGuestPass(input, context) {
+      requireGuestCaller(context);
+      assertPreviewUrl(new URL(input.previewOrigin), input.previewOrigin);
+      return passes.issue(input);
+    },
+    async revokeGuestPass({ reviewRef }, context) {
+      requireGuestCaller(context);
+      await passes.revoke(reviewRef);
+      guestScreenshots.revokeReview(reviewRef);
+      return { ok: true as const };
+    },
     async approveGuestFeedback(input) {
       const approved = db.transaction(() => {
         const row = getRow(input.id);
@@ -2423,7 +2453,8 @@ export default async function plugin(bb: BbPluginApi) {
         outcome === "busy" ? "Feedback approved. A delivery is already in progress." : undefined;
       return { row: toOut(latest), ...(warning ? { warning } : {}) };
     },
-    async captureGuest(input) {
+    async captureGuest(input, context) {
+      await passes.check(context, input);
       const target = new URL(input.url);
       assertPreviewUrl(target, target.origin);
       const actor = { reviewRef: input.reviewRef, participantRef: input.participantRef };
@@ -2437,15 +2468,17 @@ export default async function plugin(bb: BbPluginApi) {
         screenshotUpload: screenshotUpload ? { token: screenshotUpload.token, expiresAt: screenshotUpload.expiresAt } : null,
       };
     },
-    listGuest(input) {
+    async listGuest(input, context) {
+      await passes.check(context, input);
       const target = new URL(input.url);
       assertPreviewUrl(target, target.origin);
       const rows = (db.prepare(`SELECT * FROM annotations WHERE thread_id=? ORDER BY created_at DESC`)
-        .all(input.threadId) as DbRow[]).filter((row) => sameCapturePage(row.url, input.url));
+        .all(input.threadId) as DbRow[]).filter((row) => sameCapturePage(row.url, input.url) && inGuestReview(row, input));
       const kinds = screenshotKindsForMany(db, rows.map((row) => row.id));
       return { rows: rows.map((row) => toGuestOut(row, input, kinds.get(row.id) ?? [])) };
     },
-    replyGuest(input) {
+    async replyGuest(input, context) {
+      await passes.check(context, input);
       const updated = db.transaction(() => {
         const row = guestScopedRow(input, input.id);
         const annotation = appendThreadMessage(annotationFor(row), "human", input.text, Date.now(), true);
@@ -2454,7 +2487,8 @@ export default async function plugin(bb: BbPluginApi) {
       publishChange(updated);
       return { ok: true as const };
     },
-    deleteGuest(input) {
+    async deleteGuest(input, context) {
+      await passes.check(context, input);
       const result = db.transaction(() => {
         const row = guestScopedRow(input, input.id);
         if (!canGuestDelete(row, input)) throw new Error("Only your own feedback awaiting owner review can be deleted.");
@@ -2465,11 +2499,13 @@ export default async function plugin(bb: BbPluginApi) {
       publishChange(result.row);
       return { ok: true as const };
     },
-    screenshotGuest(input) {
+    async screenshotGuest(input, context) {
+      await passes.check(context, input);
       const row = guestScopedRow(input, input.id);
       return { shot: annotationFor(row).kind === "text-edit" ? null : getScreenshot(db, row.id, input.kind) };
     },
-    uploadGuestScreenshot(input) {
+    uploadGuestScreenshot(input, context) {
+      requireGuestCaller(context);
       const grant = guestScreenshots.get(input.token);
       if (!grant) throw new Error("Screenshot capture expired.");
       const row = getRow(grant.annotationId);
@@ -2574,7 +2610,8 @@ export default async function plugin(bb: BbPluginApi) {
         return { ok: true as const };
       });
     },
-    navigateLiveTarget({ threadId, url, shareId, revision }) {
+    navigateLiveTarget({ threadId, url, shareId, revision }, context) {
+      requireLegacyGuestCaller(context);
       return serializeLiveTarget(async () => {
         const key = `live-target:${threadId}`;
         const value = await readLiveTarget(threadId);

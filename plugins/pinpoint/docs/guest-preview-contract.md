@@ -72,7 +72,18 @@ The consumer's state and mutation endpoints must authenticate the guest, enforce
 
 ### Guest RPCs
 
-All calls require `isolationVersion: 1`. `scope` below means `{ isolationVersion: 1, threadId, url, reviewRef, participantRef }`.
+Only Session Share may call guest RPCs. Pinpoint reads the server-verified `experimental_caller` and refuses every other caller with `forbidden`, including the BB app, CLI, agents and other plugins. Owner RPCs are unchanged.
+
+All calls require `isolationVersion: 1`. `scope` below means `{ isolationVersion: 1, threadId, url, reviewRef, participantRef, pass? }`.
+
+| Pass RPC | Input and result |
+| --- | --- |
+| `issueGuestPass` | `{ threadId, previewOrigin, reviewRef? }`; returns `{ reviewRef, pass, expiresAt }`. Without `reviewRef` it starts a new review. With one it renews that review and replaces its old pass. A review stays bound to its first thread. `previewOrigin` must be a bare `http(s)` origin. |
+| `revokeGuestPass` | `{ reviewRef }`; returns `{ ok: true }`. Deletes the pass and any open screenshot receipts for that review. |
+
+A pass is 32 random bytes. Pinpoint stores only its SHA-256 hash. It lasts one hour and is bound to its thread, preview origin and `reviewRef`. Keep it on the Session Share server; never send it to the guest browser. A wrong, expired, replaced or revoked pass, or one used for another thread, origin or review, is refused with `forbidden`. While legacy mode is on (the default in this release), Session Share may still omit `pass`. When legacy mode is off, every guest call needs a pass.
+
+A review sees owner rows and its own guest rows. It cannot list, reply to, delete or read screenshots of another review's guest rows. `navigateLiveTarget` moves the owner's own Pinpoint panel, so it accepts only Session Share and only in legacy mode.
 
 | RPC | Input and result |
 | --- | --- |

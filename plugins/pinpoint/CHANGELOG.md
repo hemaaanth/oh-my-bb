@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Accept guest RPCs only from Session Share. The app, CLI, agents and other plugins get `forbidden`; owner RPCs are unchanged.
+- Add `issueGuestPass` and `revokeGuestPass`. A pass is random, stored hashed, lasts one hour and is bound to its thread, preview origin and review. Guest RPCs accept an optional `pass` and refuse a wrong, expired or revoked one. Passless Session Share calls still work in legacy mode.
+- Keep each review's guest rows away from other reviews. Limit `navigateLiveTarget`, which moves the owner's panel, to legacy Session Share calls.
+
 - Remove the sidebar rail page. Open the setup guide in a dialog from settings or the thread panel.
 
 - Prepare an independent `plugins/pinpoint` package with its own lockfile, SDK pin, build, tests, skill, icon, and setup guide.

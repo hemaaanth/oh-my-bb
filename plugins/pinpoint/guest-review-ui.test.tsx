@@ -22,7 +22,7 @@ it("separates guest requests from finished work and approves only the owner's ed
   const threadId = "thread-test", url = "https://preview.example.test/";
   const guest = rpcContract.captureGuest.output.parse(await harness.behavior.callRpc("captureGuest", {
     isolationVersion: 1, threadId, url, reviewRef: "synthetic-review", participantRef: "synthetic-participant", comment: "Raw visitor suggestion",
-  }));
+  }, { experimental_caller: { kind: "plugin", pluginId: "session-share" } }));
   const ready = rpcContract.capture.output.parse(await harness.behavior.callRpc("capture", { threadId, url, comment: "Finished agent change" }));
   await harness.behavior.callAgentTool("pinpoint_resolve", { id: ready.captureId, outcome: "ready", summary: "Ready to check" });
   const question = rpcContract.capture.output.parse(await harness.behavior.callRpc("capture", { threadId, url, comment: "Needs clarification" }));

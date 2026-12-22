@@ -27,5 +27,8 @@ export class GuestScreenshotGrants {
   revoke(annotationId: string): void {
     for (const [token, grant] of this.grants) if (grant.annotationId === annotationId) this.grants.delete(token);
   }
+  revokeReview(reviewRef: string): void {
+    for (const [token, grant] of this.grants) if (grant.reviewRef === reviewRef) this.grants.delete(token);
+  }
   clear(): void { this.grants.clear(); }
 }

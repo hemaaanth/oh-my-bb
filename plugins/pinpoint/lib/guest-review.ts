@@ -13,16 +13,18 @@ export interface GuestPermissions {
 
 export const guestActorSchema = guestReviewSchema.omit({ pendingOwnerDispatch: true });
 export type GuestActor = z.infer<typeof guestActorSchema>;
+// Secret from `issueGuestPass`. Optional only while legacy passless calls are allowed.
+const guestPassSchema = z.string().min(1).max(256).optional();
 export const guestReviewScopeSchema = guestActorSchema.extend({
   isolationVersion: z.literal(GUEST_PREVIEW_ISOLATION_VERSION),
-  threadId: z.string().min(1), url: z.string().url(),
+  threadId: z.string().min(1), url: z.string().url(), pass: guestPassSchema,
 }).strict();
 export type GuestReviewScope = z.infer<typeof guestReviewScopeSchema>;
 export const guestRowInputSchema = guestReviewScopeSchema.extend({ id: z.string().min(1) }).strict();
 export const guestCaptureInputSchema = captureSchema.omit({ sourceFile: true }).extend({
   ...guestActorSchema.shape,
   isolationVersion: z.literal(GUEST_PREVIEW_ISOLATION_VERSION),
-  threadId: z.string().min(1), url: z.string().url(), comment: z.string().max(4_000),
+  threadId: z.string().min(1), url: z.string().url(), comment: z.string().max(4_000), pass: guestPassSchema,
 }).strict().refine((input) => input.kind === "text-edit" || input.comment.trim().length > 0);
 export const guestCaptureReceiptSchema = z.object({
   captureId: z.string(),
