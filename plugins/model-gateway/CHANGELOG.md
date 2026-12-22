@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Send Cursor Composer and Grok Build through one local-upstream table (`src/upstreams/local-upstreams.ts`). The hub no longer compares their base URLs and keys itself. A failed local send now reaches the upstream error log like any other connection failure.
+
 - Decide every upstream failure from one failure table (`src/failure-table.ts`). Each row sets the status, the account or model hold, whether the next account or chain entry is tried, and the message. Subscription, API-key and compatible-key upstreams now classify credit, quota, rate-limit, edge-page, auth, capacity and transport failures the same way.
 
 - Keep every Gateway hold in one place (`src/holds.ts`): the operator hold, the account hold (credit bench, retry-after, edge page) and the model capacity hold. Model capacity holds are now saved in a `model_hold` table, so a plugin reload no longer forgets a model that is at capacity. When every account is held, the Gateway still answers 429 with `retry-after`, so BB provider retry waits for the reset instead of spending its retries.
