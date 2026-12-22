@@ -1,5 +1,14 @@
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
-import { afterEach, expect, it, vi } from "vitest";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PassThrough } from "node:stream";
+import { afterEach, describe, expect, it, vi } from "vitest";
+// @ts-expect-error Runtime modules ship as plain JavaScript.
+import { viewerStream } from "../docker/viewer-stream.mjs";
 import { registerViewer } from "../src/viewer.js";
 
 const dispose: Array<() => Promise<void>> = [];
@@ -103,4 +112,73 @@ it("stops the host stream when the panel closes", async () => {
   const session = await open((await viewer.issue("thr_a", "host_a", false)).token);
   await session.close();
   expect(streamCall()!.signal!.aborted).toBe(true);
+});
+
+const { WebSocketServer } = createRequire(import.meta.url)("ws");
+
+// The host process against a fake browser. Each mouse event takes one "frame",
+// as Chromium acknowledges it, so moves pile up unless they merge.
+describe("viewer stream process", () => {
+  type Sent = { method: string; params: Record<string, unknown> };
+  async function host() {
+    const dir = await mkdtemp(join(tmpdir(), "viewer-stream-"));
+    const browserKey = "/devtools/browser/test";
+    const sent: Sent[] = [];
+    let release: (() => void) | undefined;
+    const server = createServer((_req, res) => res.end(JSON.stringify({ webSocketDebuggerUrl: `ws://127.0.0.1:${port}${browserKey}` })));
+    const wss = new WebSocketServer({ server });
+    wss.on("connection", (socket: { on(event: "message", listener: (data: Buffer) => void): void; send(data: string): void }) => socket.on("message", data => {
+      const { id, method, params } = JSON.parse(String(data));
+      sent.push({ method, params });
+      const result = method === "Target.getTargets" ? { targetInfos: [{ targetId: "T1", type: "page", title: "", url: "https://a.example" }] }
+        : method === "Browser.getWindowForTarget" ? { windowId: 1 }
+        : method === "Target.attachToTarget" ? { sessionId: "S1" }
+        : method === "Page.getFrameTree" ? { frameTree: { frame: { loaderId: "D1" } } } : {};
+      const reply = () => socket.send(JSON.stringify({ id, result }));
+      // Hold mouse events until the test lets the "frame" finish.
+      if (method === "Input.dispatchMouseEvent") release = reply; else reply();
+    }));
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as AddressInfo).port;
+    await writeFile(join(dir, "record.json"), JSON.stringify({ browserKey, windowId: 1, tabOrder: ["T1"], sessions: { a: "T1" }, lastSession: "a" }));
+    await writeFile(join(dir, "hold.json"), JSON.stringify({ targetId: "T1" }));
+    const input = new PassThrough(), out: Array<Record<string, unknown>> = [];
+    const done = viewerStream(
+      { port, browserKey, recordPath: join(dir, "record.json"), holdPath: join(dir, "hold.json"), dialogPath: join(dir, "dialog.json"), dropsDir: join(dir, "drops") },
+      { input, write: (line: string) => out.push(JSON.parse(line)), busy: () => false, drained: () => { } },
+    );
+    dispose.push(async () => { input.end(); await done; wss.close(); server.close(); await rm(dir, { recursive: true, force: true }); });
+    await vi.waitFor(() => expect(out.some(m => m.type === "meta")).toBe(true));
+    let seq = 0;
+    const pointer = (event: string, x: number, buttons: number) =>
+      input.write(JSON.stringify({ type: "input", seq: ++seq, action: { type: "pointer", event, x, y: 5, buttons, current: "T1", document: "D1" } }) + "\n");
+    const mouse = () => sent.filter(m => m.method === "Input.dispatchMouseEvent").map(m => m.params);
+    const frame = async () => { await vi.waitFor(() => expect(release).toBeDefined()); const next = release!; release = undefined; next(); };
+    const results = () => out.filter(m => m.type === "result");
+    return { pointer, mouse, frame, results, count: () => seq };
+  }
+
+  it("merges hovers that arrive while the page is busy, so a click runs next", async () => {
+    const h = await host();
+    h.pointer("move", 1, 0);
+    await vi.waitFor(() => expect(h.mouse()).toHaveLength(1));
+    for (let x = 2; x <= 120; x++) h.pointer("move", x, 0);
+    h.pointer("down", 120, 1); h.pointer("up", 120, 0);
+    for (let i = 0; i < 4; i++) await h.frame();
+    await vi.waitFor(() => expect(h.results()).toHaveLength(h.count()));
+    expect(h.mouse().map(m => [m.type, m.x])).toEqual([["mouseMoved", 1], ["mouseMoved", 120], ["mousePressed", 120], ["mouseReleased", 120]]);
+    expect(h.results()).toEqual(Array.from({ length: h.count() }, (_, i) => ({ type: "result", seq: i + 1, ok: true })));
+  });
+
+  it("keeps every point of a drag that merged", async () => {
+    const h = await host();
+    h.pointer("down", 1, 1);
+    await vi.waitFor(() => expect(h.mouse()).toHaveLength(1));
+    for (let x = 2; x <= 6; x++) h.pointer("move", x, 1);
+    for (let i = 0; i < 6; i++) await h.frame();
+    await vi.waitFor(() => expect(h.results()).toHaveLength(h.count()));
+    expect(h.mouse().map(m => [m.type, m.x, m.buttons])).toEqual([
+      ["mousePressed", 1, 1], ...[2, 3, 4, 5, 6].map(x => ["mouseMoved", x, 1]),
+    ]);
+  });
 });

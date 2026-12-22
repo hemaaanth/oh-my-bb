@@ -18,10 +18,28 @@ export function dropName(name) {
   return clean || 'file';
 }
 
+// Put a newer pointer move into an older one that has not run yet. Both must be
+// moves on the same page with the same buttons and modifiers. A drag keeps the
+// older point in its trail, so the page still sees the path. A hover needs only
+// the newest point. Returns false when the two cannot merge.
+export function mergeMove(older, newer) {
+  const move = action => action?.type === 'pointer' && action.event === 'move';
+  if (!move(older) || !move(newer) || older.current !== newer.current || older.document !== newer.document ||
+    older.buttons !== newer.buttons || older.modifiers !== newer.modifiers) return false;
+  let trail = [];
+  if (newer.buttons) {
+    trail = [...(older.trail ?? []), { x: older.x, y: older.y }, ...(newer.trail ?? [])];
+    while (trail.length > 63) trail = trail.filter((_, i) => i % 2 === 0);
+  }
+  Object.assign(older, newer);
+  if (trail.length) older.trail = trail; else delete older.trail;
+  return true;
+}
+
 export function viewerStream(config, { input = process.stdin, write = line => process.stdout.write(line + '\n'), busy = () => process.stdout.writableNeedDrain, drained = fn => process.stdout.once('drain', fn) } = {}) {
   const { promise: finished, resolve: finish } = Promise.withResolvers();
   let ws, next = 0, session, current, document, navigated = 0, closed = false, size = { width: 1920, height: 1080 };
-  let pendingFrame = null, tabs = [], dialog = null, work = Promise.resolve(), meta = '', timer;
+  let pendingFrame = null, tabs = [], dialog = null, work = Promise.resolve(), meta = '', timer, waitingMove = null;
   const pending = new Map(), drops = new Map();
   const end = code => {
     if (closed) return; closed = true; clearInterval(timer);
@@ -93,7 +111,7 @@ export function viewerStream(config, { input = process.stdin, write = line => pr
     if (value !== meta) { meta = value; write(value); }
   }
   async function act(message) {
-    const { seq, action } = message;
+    const { action } = message;
     if (!held()) throw Error('Viewer expired; this thread is not paused');
     if (action.type === 'tab') {
       if (action.current !== current) throw Error('The selected page changed');
@@ -101,12 +119,10 @@ export function viewerStream(config, { input = process.stdin, write = line => pr
       if (!state?.list.some(t => t.targetId === action.target)) throw Error('Viewer target does not belong to this thread');
       const path = config.holdPath, temporary = `${path}.${process.pid}.tmp`;
       writeFileSync(temporary, JSON.stringify({ targetId: action.target }), { mode: 0o600 }); chmodSync(temporary, 0o600); renameSync(temporary, path);
-      meta = ''; await refresh();
-      return send({ type: 'result', seq, ok: true });
+      meta = ''; return refresh();
     }
     if (action.current !== current || !session) throw Error('The selected page changed');
     await pageOperation((method, params) => call(method, params, session), ['viewer', JSON.stringify(action)], { dialog });
-    send({ type: 'result', seq, ok: true });
   }
   // Files go to a private folder that closes with the browser, as voxl drops do.
   async function drop(message) {
@@ -125,7 +141,7 @@ export function viewerStream(config, { input = process.stdin, write = line => pr
       });
       const fds = paths.map(path => openSync(path, 'wx', 0o600));
       drops.set(message.id, { dir, files, paths, fds, written: files.map(() => 0), x: message.x, y: message.y, current: message.current, document: message.document });
-      return send({ type: 'result', seq: message.seq, ok: true });
+      return;
     }
     const state = drops.get(message.id);
     if (!state) throw Error('Unknown drop');
@@ -137,7 +153,7 @@ export function viewerStream(config, { input = process.stdin, write = line => pr
         if (data.length > DROP_CHUNK || state.written[file] + data.length > state.files[file].size) throw Error('Drop size mismatch');
         writeSync(state.fds[file], data); state.written[file] += data.length;
         // The panel waits for each chunk result, so uploads never outrun the disk.
-        return send({ type: 'result', seq: message.seq, ok: true });
+        return;
       }
       if (message.type !== 'drop-end') throw Error('Drop cancelled');
       for (const fd of state.fds.splice(0)) closeSync(fd);
@@ -148,13 +164,15 @@ export function viewerStream(config, { input = process.stdin, write = line => pr
       if ((await call('Page.getFrameTree', {}, session)).frameTree.frame.loaderId !== state.document) throw Error('Page changed before input');
       const data = { items: [], files: state.paths, dragOperationsMask: 1 | 2 | 16 };
       for (const type of ['dragEnter', 'dragOver', 'drop']) await call('Input.dispatchDragEvent', { type, x: state.x, y: state.y, data }, session);
-      send({ type: 'result', seq: message.seq, ok: true });
     } catch (error) {
       for (const fd of state.fds.splice(0)) try { closeSync(fd); } catch { }
       drops.delete(message.id); rmSync(state.dir, { recursive: true, force: true });
       throw error;
     }
   }
+  // The panel can send pointer moves faster than the page takes them. A move
+  // that has not started yet takes the newer move in its place, so a click
+  // never waits behind a long line of old moves.
   function handle(line) {
     let message;
     try { message = JSON.parse(line); } catch { return; }
@@ -165,14 +183,25 @@ export function viewerStream(config, { input = process.stdin, write = line => pr
       work = work.then(screencast).catch(() => { });
       return;
     }
+    if (waitingMove && mergeMove(waitingMove.message.action, message?.type === 'input' && message.action)) {
+      waitingMove.seqs.push(message.seq);
+      return;
+    }
+    const entry = { message, seqs: [message?.seq] };
+    waitingMove = message?.type === 'input' && message.action?.type === 'pointer' && message.action.event === 'move' ? entry : null;
     work = work.then(async () => {
+      if (waitingMove === entry) waitingMove = null;
       if (closed) return;
+      let result = { ok: true };
       try {
         if (message?.type === 'input') await act(message);
         else if (String(message?.type).startsWith('drop-')) await drop(message);
+        else return;
       } catch (error) {
-        send({ type: 'result', seq: message?.seq, ok: false, error: String(error?.message || 'Input failed').slice(0, 200) });
+        result = { ok: false, error: String(error?.message || 'Input failed').slice(0, 200) };
       }
+      // Every merged move gets the result of the one command that carried it.
+      for (const seq of entry.seqs) send({ type: 'result', seq, ...result });
     });
   }
   (async () => {
