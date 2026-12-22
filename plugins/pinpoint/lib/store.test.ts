@@ -288,7 +288,8 @@ describe("Pinpoint screenshot store", () => {
   });
   it("removes previously stored text-edit screenshots during migration", () => {
     const db = new Database(":memory:");
-    for (const statement of migrations.slice(0, -1)) db.exec(statement);
+    const cleanup = migrations.findIndex((statement) => statement.trimStart().startsWith("DELETE FROM screenshots"));
+    for (const statement of migrations.slice(0, cleanup)) db.exec(statement);
     const id = seed(db, { anchored: true, kind: "text-edit" });
     db.prepare(
       `INSERT INTO screenshots (id,annotation_id,kind,mime,data,created_at)
@@ -296,7 +297,7 @@ describe("Pinpoint screenshot store", () => {
     ).run("shot_legacy", id, "element", "image/webp", "dGVzdA==", Date.now());
     expect(screenshotsFor(db, id)).toHaveLength(1);
 
-    db.exec(migrations.at(-1)!);
+    db.exec(migrations[cleanup]!);
 
     expect(screenshotsFor(db, id)).toEqual([]);
   });

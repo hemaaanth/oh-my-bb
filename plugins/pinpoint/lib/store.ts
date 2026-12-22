@@ -18,6 +18,7 @@ import {
   type WorkflowState,
 } from "./afs";
 import type { ProposedLearning } from "./clasi-rules";
+import { guestPassMigrations } from "./guest-pass";
 import {
   deleteRouting,
   getRouting,
@@ -110,6 +111,7 @@ export const migrations = [
        WHERE json_valid(payload)
          AND json_extract(payload, '$.kind') = 'text-edit'
      )`,
+  ...guestPassMigrations,
 ] as const;
 
 // ---------------------------------------------------------------------------

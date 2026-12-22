@@ -4,28 +4,34 @@ import plugin, { rpcContract } from "./server";
 import { GuestScreenshotGrants } from "./lib/guest-screenshots";
 import { SCREENSHOT_UPLOAD_WINDOW_MS } from "./lib/store";
 import type { GuestFeedback } from "./lib/guest-review";
+import { GUEST_PASS_TTL_MS, MAX_ACTIVE_GUEST_PASSES, guestPassPolicy } from "./lib/guest-pass";
 
 const scope = { isolationVersion: 1, threadId: "thread-test", url: "https://preview.example.test/pricing", reviewRef: "synthetic-review", participantRef: "synthetic-participant" } as const;
 const capture = { ...scope, comment: "Synthetic guest-only feedback", clientId: "pp_guestcapture" };
 const disposals: Array<() => Promise<void>> = [];
-afterEach(async () => { vi.restoreAllMocks(); for (const dispose of disposals.splice(0)) await dispose(); });
+afterEach(async () => { vi.restoreAllMocks(); guestPassPolicy.allowMissingPass = true; for (const dispose of disposals.splice(0)) await dispose(); });
+const sessionShare = { experimental_caller: { kind: "plugin", pluginId: "session-share" } } as const;
+const guestMethods = new Set(["captureGuest", "listGuest", "replyGuest", "deleteGuest", "screenshotGuest", "uploadGuestScreenshot", "issueGuestPass", "revokeGuestPass", "navigateLiveTarget"]);
 async function host(get = async () => ({ projectId: "project-test", environmentId: null })) {
   const send = vi.fn(async () => ({}));
   const integration = vi.fn(async () => { throw new Error("No optional integration is installed in this fixture"); });
   const { bb, harness } = createFakePluginHost({
-    pluginId: "pinpoint", settings: { autoDispatch: true, relayMode: "thread" },
+    pluginId: "pinpoint", appUrl: "https://bb.example.test", settings: { autoDispatch: true, relayMode: "thread" },
     sdk: { threads: { get, send }, plugins: { callRpc: integration } },
   });
   await plugin(bb);
   disposals.push(() => harness.lifecycle.dispose());
+  // Guest methods arrive from Session Share; owner methods arrive from the app or CLI.
+  const raw = harness.behavior.callRpc;
+  const behavior = { ...harness.behavior, callRpc: (method: string, input: unknown) => raw(method, input, guestMethods.has(method) ? sessionShare : {}) };
   const rows = async () => rpcContract.list.output.parse(await harness.behavior.callRpc("list", { threadId: scope.threadId })).rows;
-  const guestRows = async (extra = {}) => rpcContract.listGuest.output.parse(await harness.behavior.callRpc("listGuest", { ...scope, ...extra })).rows;
+  const guestRows = async (extra = {}) => rpcContract.listGuest.output.parse(await behavior.callRpc("listGuest", { ...scope, ...extra })).rows;
   const approve = async (id: string, changes: Partial<GuestFeedback> = {}) => {
     const pending = (await rows()).find((row) => row.annotation.id === id)?.guestFeedback;
     if (!pending) throw new Error("Fixture has no pending guest feedback.");
     return harness.behavior.callRpc("approveGuestFeedback", { id, ...pending, ...changes });
   };
-  return { ...harness, send, integration, rows, guestRows, approve };
+  return { ...harness, behavior, raw, send, integration, rows, guestRows, approve, db: bb.storage.database() };
 }
 
 describe("guest feedback execution boundary", () => {
@@ -228,9 +234,270 @@ describe("guest feedback execution boundary", () => {
   });
 });
 
+describe("guest caller and pass boundary", () => {
+  const origin = "https://preview.example.test";
+  const guestCalls = (id: string) => [
+    ["captureGuest", capture], ["listGuest", scope], ["replyGuest", { ...scope, id, text: "Guest reply" }],
+    ["deleteGuest", { ...scope, id }], ["screenshotGuest", { ...scope, id, kind: "element" }],
+    ["issueGuestPass", { threadId: scope.threadId, previewOrigin: origin }], ["revokeGuestPass", { reviewRef: scope.reviewRef }],
+    ["uploadGuestScreenshot", { isolationVersion: 1, token: "unknown", kind: "element", mime: "image/png", screenshot: "dGVzdA==" }],
+  ] as const;
+  const issue = async (h: Awaited<ReturnType<typeof host>>, extra = {}) =>
+    rpcContract.issueGuestPass.output.parse(await h.behavior.callRpc("issueGuestPass", { threadId: scope.threadId, previewOrigin: origin, ...extra }));
+
+  it("refuses every guest call from the app, CLI or another plugin", async () => {
+    const h = await host();
+    const owner = rpcContract.capture.output.parse(await h.behavior.callRpc("capture", { threadId: scope.threadId, url: scope.url, comment: "Owner feedback" }));
+    for (const caller of [{ kind: "client" }, { kind: "plugin", pluginId: "other-plugin" }] as const) {
+      for (const [method, input] of guestCalls(owner.captureId)) {
+        await expect(h.raw(method, input, { experimental_caller: caller }), `${caller.kind} ${method}`).rejects.toMatchObject({ code: "forbidden" });
+      }
+    }
+    expect((await h.rows()).map((row) => row.annotation.comment)).toEqual(["Owner feedback"]);
+    expect(h.send).toHaveBeenCalledTimes(1);
+  });
+
+  it("accepts a pass only for its own review, thread and preview origin", async () => {
+    const h = await host();
+    const { reviewRef, pass, expiresAt } = await issue(h);
+    expect(reviewRef).toMatch(/^review_[0-9a-f]{64}$/);
+    expect(Buffer.from(pass, "base64url")).toHaveLength(32);
+    expect(expiresAt).toBeGreaterThan(Date.now());
+    const mine = { ...scope, reviewRef, pass };
+    await h.behavior.callRpc("captureGuest", { ...capture, ...mine });
+    expect(await h.behavior.callRpc("listGuest", mine)).toMatchObject({ rows: [{ authoredByGuest: true }] });
+    expect(JSON.stringify(await h.raw("list", { threadId: scope.threadId }))).not.toContain(pass);
+    const other = await issue(h);
+    for (const wrong of [
+      { pass: "wrong-pass" }, { pass: other.pass }, { reviewRef: other.reviewRef },
+      { threadId: "another-thread" }, { url: "https://elsewhere.example.test/pricing" },
+    ]) {
+      await expect(h.behavior.callRpc("listGuest", { ...mine, ...wrong })).rejects.toMatchObject({ code: "forbidden" });
+    }
+    await expect(issue(h, { reviewRef, threadId: "another-thread" })).rejects.toMatchObject({ code: "forbidden" });
+    await expect(issue(h, { previewOrigin: `${origin}/path` })).rejects.toThrow();
+  });
+
+  it("refuses expired, replaced and revoked passes", async () => {
+    const h = await host();
+    const first = await issue(h);
+    const mine = { ...scope, reviewRef: first.reviewRef, pass: first.pass };
+    const receipt = rpcContract.captureGuest.output.parse(await h.behavior.callRpc("captureGuest", { ...capture, ...mine }));
+    const now = Date.now();
+    vi.spyOn(Date, "now").mockReturnValue(now + GUEST_PASS_TTL_MS + 1);
+    await expect(h.behavior.callRpc("listGuest", mine)).rejects.toMatchObject({ code: "forbidden" });
+    vi.restoreAllMocks();
+    const renewed = await issue(h, { reviewRef: first.reviewRef });
+    expect(renewed.reviewRef).toBe(first.reviewRef);
+    await expect(h.behavior.callRpc("listGuest", mine)).rejects.toMatchObject({ code: "forbidden" });
+    const current = { ...mine, pass: renewed.pass };
+    expect((await h.behavior.callRpc("listGuest", current) as { rows: unknown[] }).rows).toHaveLength(1);
+    await h.behavior.callRpc("revokeGuestPass", { reviewRef: first.reviewRef });
+    for (const [method, input] of guestCalls(receipt.captureId).slice(0, 5)) {
+      if (!("reviewRef" in input)) continue;
+      await expect(h.behavior.callRpc(method, { ...input, ...current }), method).rejects.toMatchObject({ code: "forbidden" });
+    }
+    await expect(h.behavior.callRpc("uploadGuestScreenshot", { isolationVersion: 1, token: receipt.screenshotUpload!.token, kind: "element", mime: "image/png", screenshot: "dGVzdA==" })).rejects.toThrow();
+    expect((await h.rows())[0]!.annotation.id).toBe(receipt.captureId);
+  });
+
+  it("keeps each review's guest rows away from every other review", async () => {
+    const h = await host();
+    const owner = rpcContract.capture.output.parse(await h.behavior.callRpc("capture", { threadId: scope.threadId, url: scope.url, comment: "Owner feedback" }));
+    const a = await issue(h);
+    const b = await issue(h);
+    const inA = { ...scope, reviewRef: a.reviewRef, pass: a.pass };
+    const inB = { ...scope, reviewRef: b.reviewRef, pass: b.pass };
+    const rowA = rpcContract.captureGuest.output.parse(await h.behavior.callRpc("captureGuest", { ...capture, ...inA, comment: "Review A secret" }));
+    const comments = async (review: typeof inA) => rpcContract.listGuest.output.parse(await h.behavior.callRpc("listGuest", review)).rows.map((row) => row.annotation.comment).sort();
+    expect(await comments(inA)).toEqual(["Owner feedback", "Review A secret"]);
+    expect(await comments(inB)).toEqual(["Owner feedback"]);
+    for (const [method, input] of [
+      ["replyGuest", { ...inB, id: rowA.captureId, text: "Cross-review reply" }],
+      ["deleteGuest", { ...inB, id: rowA.captureId }],
+      ["screenshotGuest", { ...inB, id: rowA.captureId, kind: "element" }],
+    ] as const) {
+      await expect(h.behavior.callRpc(method, input), method).rejects.toThrow("outside this review");
+    }
+    await h.behavior.callRpc("replyGuest", { ...inB, id: owner.captureId, text: "Shared owner row reply" });
+    expect((await h.rows()).find((row) => row.annotation.id === rowA.captureId)!.annotation.comment).toBe("Review A secret");
+  });
+
+  it("hides one review's guest replies on an owner row from other reviews, but not from the owner", async () => {
+    const h = await host();
+    const owner = rpcContract.capture.output.parse(await h.behavior.callRpc("capture", { threadId: scope.threadId, url: scope.url, comment: "Owner feedback" }));
+    const a = await issue(h);
+    const b = await issue(h);
+    const inA = { ...scope, reviewRef: a.reviewRef, pass: a.pass };
+    const inB = { ...scope, reviewRef: b.reviewRef, pass: b.pass };
+    await h.behavior.callRpc("replyGuest", { ...inA, id: owner.captureId, text: "Review A reply" });
+    const view = async (review: typeof inA) => rpcContract.listGuest.output.parse(await h.behavior.callRpc("listGuest", review)).rows;
+    const [rowA] = await view(inA);
+    expect(rowA!.annotation.thread.map((message) => message.content)).toEqual(["Review A reply"]);
+    expect(rowA!.guestPending).toBe(true);
+    const [rowB] = await view(inB);
+    expect(rowB!.annotation.comment).toBe("Owner feedback");
+    expect(rowB!.annotation.thread).toEqual([]);
+    expect(rowB!.guestPending).toBe(false);
+    expect(JSON.stringify(await view(inB))).not.toContain("Review A reply");
+    expect(await h.behavior.callRpc("screenshotGuest", { ...inB, id: owner.captureId, kind: "element" })).toEqual({ shot: null });
+    await expect(h.behavior.callRpc("deleteGuest", { ...inB, id: owner.captureId })).rejects.toThrow();
+    const ownerRow = (await h.rows())[0]!;
+    expect(ownerRow.annotation.thread.map((message) => message.content)).toEqual(["Review A reply"]);
+    expect(ownerRow.annotation.thread[0]).toMatchObject({ guest: true, guestReviewRef: a.reviewRef });
+  });
+
+  const shot = (token: string) => ({ isolationVersion: 1, token, kind: "element", mime: "image/png", screenshot: "dGVzdA==" });
+  const later = (ms: number) => { const now = Date.now(); vi.spyOn(Date, "now").mockReturnValue(now + ms); };
+
+  it("keeps a review bound to its first thread and preview origin after its pass expires", async () => {
+    const h = await host();
+    const a = await issue(h);
+    await expect(issue(h, { reviewRef: a.reviewRef, previewOrigin: "https://elsewhere.example.test" }), "active cross-origin").rejects.toMatchObject({ code: "forbidden" });
+    later(GUEST_PASS_TTL_MS + 1);
+    await expect(issue(h, { reviewRef: a.reviewRef, threadId: "another-thread" }), "expired cross-thread").rejects.toMatchObject({ code: "forbidden" });
+    await expect(issue(h, { reviewRef: a.reviewRef, previewOrigin: "https://elsewhere.example.test" }), "expired cross-origin").rejects.toMatchObject({ code: "forbidden" });
+    const renewed = await issue(h, { reviewRef: a.reviewRef });
+    await expect(h.behavior.callRpc("listGuest", { ...scope, reviewRef: a.reviewRef, pass: renewed.pass })).resolves.toEqual({ rows: [] });
+  });
+
+  it("never renews a revoked review, even one that never had a pass", async () => {
+    const h = await host();
+    const a = await issue(h);
+    await h.behavior.callRpc("revokeGuestPass", { reviewRef: a.reviewRef });
+    await expect(issue(h, { reviewRef: a.reviewRef }), "revoked renewal").rejects.toMatchObject({ code: "forbidden" });
+    later(GUEST_PASS_TTL_MS + 1);
+    await expect(issue(h, { reviewRef: a.reviewRef }), "revoked renewal after expiry").rejects.toMatchObject({ code: "forbidden" });
+    vi.restoreAllMocks();
+    await h.behavior.callRpc("revokeGuestPass", { reviewRef: "never-issued" });
+    await expect(issue(h, { reviewRef: "never-issued" })).rejects.toMatchObject({ code: "forbidden" });
+  });
+
+  it("allows a passless legacy call only for a review that was never issued a pass", async () => {
+    const h = await host();
+    await expect(h.behavior.callRpc("listGuest", scope), "never issued").resolves.toEqual({ rows: [] });
+    const a = await issue(h);
+    const passless = { ...scope, reviewRef: a.reviewRef };
+    await expect(h.behavior.callRpc("listGuest", passless), "issued").rejects.toMatchObject({ code: "forbidden" });
+    await expect(h.behavior.callRpc("captureGuest", { ...capture, ...passless }), "issued capture").rejects.toMatchObject({ code: "forbidden" });
+    later(GUEST_PASS_TTL_MS + 1);
+    await expect(h.behavior.callRpc("listGuest", passless), "issued, now expired").rejects.toMatchObject({ code: "forbidden" });
+    vi.restoreAllMocks();
+    await h.behavior.callRpc("revokeGuestPass", { reviewRef: scope.reviewRef });
+    await expect(h.behavior.callRpc("listGuest", scope), "revoked").rejects.toMatchObject({ code: "forbidden" });
+    expect(await h.rows()).toEqual([]);
+  });
+
+  it("ends a screenshot receipt when its pass is revoked or renewed", async () => {
+    const h = await host();
+    for (const end of ["revoke", "renew"] as const) {
+      const a = await issue(h);
+      const mine = { ...scope, reviewRef: a.reviewRef, pass: a.pass };
+      const receipt = rpcContract.captureGuest.output.parse(await h.behavior.callRpc("captureGuest", { ...capture, ...mine, clientId: `pp_${end}shot` }));
+      if (end === "revoke") await h.behavior.callRpc("revokeGuestPass", { reviewRef: a.reviewRef });
+      else await issue(h, { reviewRef: a.reviewRef });
+      await expect(h.behavior.callRpc("uploadGuestScreenshot", shot(receipt.screenshotUpload!.token)), end).rejects.toMatchObject({ code: "forbidden" });
+      expect((await h.rows()).find((row) => row.annotation.id === receipt.captureId)!.screenshots).toEqual([]);
+    }
+    const current = await issue(h);
+    const receipt = rpcContract.captureGuest.output.parse(await h.behavior.callRpc("captureGuest", { ...capture, reviewRef: current.reviewRef, pass: current.pass, clientId: "pp_currentshot" }));
+    await expect(h.behavior.callRpc("uploadGuestScreenshot", shot(receipt.screenshotUpload!.token))).resolves.toEqual({ ok: true });
+  });
+
+  it("writes no row and no receipt when the pass is revoked while capture waits", async () => {
+    let block = false;
+    const entered = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    const h = await host(async () => {
+      if (block) { entered.resolve(); await gate.promise; }
+      return { projectId: "project-test", environmentId: null };
+    });
+    const a = await issue(h);
+    block = true;
+    const pending = h.behavior.callRpc("captureGuest", { ...capture, reviewRef: a.reviewRef, pass: a.pass });
+    await entered.promise;
+    await h.behavior.callRpc("revokeGuestPass", { reviewRef: a.reviewRef });
+    gate.resolve();
+    await expect(pending).rejects.toMatchObject({ code: "forbidden" });
+    expect(await h.rows()).toEqual([]);
+  });
+
+  it("refuses a pass for BB's own origins", async () => {
+    const h = await host();
+    for (const previewOrigin of ["http://127.0.0.1:38886", "https://bb.example.test"]) {
+      await expect(issue(h, { previewOrigin }), previewOrigin).rejects.toMatchObject({ code: "forbidden" });
+    }
+    await expect(issue(h, { previewOrigin: "http://127.0.0.1:5173" })).resolves.toMatchObject({ reviewRef: expect.any(String) });
+  });
+
+  it("caps active passes, but still renews a review that holds one", async () => {
+    const h = await host();
+    const first = await issue(h);
+    for (let index = 1; index < MAX_ACTIVE_GUEST_PASSES; index += 1) await issue(h);
+    await expect(issue(h)).rejects.toMatchObject({ code: "forbidden" });
+    await expect(issue(h, { reviewRef: first.reviewRef })).resolves.toMatchObject({ reviewRef: first.reviewRef });
+    later(GUEST_PASS_TTL_MS + 1);
+    await expect(issue(h)).resolves.toMatchObject({ reviewRef: expect.any(String) });
+  });
+
+  it("keeps review A's owner-row reply from review B after the owner approves it", async () => {
+    const h = await host();
+    const owner = rpcContract.capture.output.parse(await h.behavior.callRpc("capture", { threadId: scope.threadId, url: scope.url, comment: "Owner feedback" }));
+    const a = await issue(h);
+    const b = await issue(h);
+    await h.behavior.callRpc("replyGuest", { ...scope, reviewRef: a.reviewRef, pass: a.pass, id: owner.captureId, text: "Review A reply" });
+    await h.approve(owner.captureId);
+    expect((await h.rows())[0]!.guestPending).toBe(false);
+    const replies = async (review: typeof a) => rpcContract.listGuest.output.parse(await h.behavior.callRpc("listGuest", { ...scope, reviewRef: review.reviewRef, pass: review.pass }))
+      .rows[0]!.annotation.thread.filter((message) => message.content === "Review A reply");
+    expect(await replies(a)).toHaveLength(1);
+    expect(await replies(b)).toEqual([]);
+  });
+
+  it("hides an older untagged guest reply on an owner row from every review, but shows one on a review's own row to that review", async () => {
+    const h = await host();
+    const owner = rpcContract.capture.output.parse(await h.behavior.callRpc("capture", { threadId: scope.threadId, url: scope.url, comment: "Owner feedback" }));
+    const a = await issue(h);
+    const b = await issue(h);
+    const inA = { ...scope, reviewRef: a.reviewRef, pass: a.pass };
+    const inB = { ...scope, reviewRef: b.reviewRef, pass: b.pass };
+    const own = rpcContract.captureGuest.output.parse(await h.behavior.callRpc("captureGuest", { ...capture, ...inA, comment: "Review A row" }));
+    await h.behavior.callRpc("replyGuest", { ...inA, id: owner.captureId, text: "Old owner-row reply" });
+    await h.behavior.callRpc("replyGuest", { ...inA, id: own.captureId, text: "Old own-row reply" });
+    // Replies saved before guestReviewRef existed have no review recorded.
+    h.db.prepare(`UPDATE annotations SET payload=json_remove(payload, '$.thread[0].guestReviewRef')`).run();
+    expect(JSON.stringify(await h.rows())).not.toContain("guestReviewRef");
+    const replies = async (review: typeof inA) => rpcContract.listGuest.output.parse(await h.behavior.callRpc("listGuest", review)).rows
+      .flatMap((row) => row.annotation.thread.map((message) => message.content)).sort();
+    expect(await replies(inA)).toEqual(["Old own-row reply"]);
+    expect(await replies(inB)).toEqual([]);
+  });
+
+  it("requires a pass from Session Share once legacy passless calls are off", async () => {
+    const h = await host();
+    guestPassPolicy.allowMissingPass = false;
+    for (const [method, input] of guestCalls("pp_missing").slice(0, 5)) {
+      await expect(h.behavior.callRpc(method, input), method).rejects.toMatchObject({ code: "forbidden" });
+    }
+    const { reviewRef, pass } = await issue(h);
+    await h.behavior.callRpc("captureGuest", { ...capture, reviewRef, pass });
+    expect((await h.rows())).toHaveLength(1);
+  });
+
+  it("keeps owner flows working from the app and CLI without Session Share", async () => {
+    const h = await host();
+    const own = rpcContract.capture.output.parse(await h.raw("capture", { threadId: scope.threadId, url: scope.url, comment: "Owner only" }));
+    expect((await h.rows()).map((row) => row.annotation.id)).toEqual([own.captureId]);
+    const cli = await h.behavior.runCli(["list"], { threadId: scope.threadId });
+    expect(cli.exitCode).toBe(0);
+    await h.raw("update", { id: own.captureId, action: "dismiss" });
+    expect((await h.rows())[0]!.workflowState).toBe("dismissed");
+  });
+});
+
 it("never revives expired guest screenshot capabilities", () => {
   const grants = new GuestScreenshotGrants();
-  const grant = grants.create({ annotationId: "pp_synthetic", threadId: scope.threadId, url: scope.url, reviewRef: scope.reviewRef, participantRef: scope.participantRef }, 0);
+  const grant = grants.create({ annotationId: "pp_synthetic", threadId: scope.threadId, url: scope.url, reviewRef: scope.reviewRef, participantRef: scope.participantRef, ticket: { reviewRef: scope.reviewRef, passId: null } }, 0);
   expect(grants.get(grant.token, SCREENSHOT_UPLOAD_WINDOW_MS)).toBeNull();
   expect(grants.get(grant.token, 1)).toBeNull();
 });

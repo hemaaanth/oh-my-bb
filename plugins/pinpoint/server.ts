@@ -25,10 +25,11 @@ import {
 import {
   guestCaptureInputSchema, guestCaptureReceiptSchema, guestReviewScopeSchema,
   guestRowInputSchema, guestRowSchema, preparedGuestResourceSchema, publicGuestAnnotationSchema,
-  guestFeedbackSchema, type GuestFeedback,
+  guestFeedbackSchema, guestActorSchema, type GuestFeedback,
   type GuestActor, type GuestReviewScope, type GuestRow,
 } from "./lib/guest-review";
 import { GuestScreenshotGrants } from "./lib/guest-screenshots";
+import { forbidden, guestPasses, requireGuestCaller, requireLegacyGuestCaller } from "./lib/guest-pass";
 
 import {
   AFS_VERSION,
@@ -342,6 +343,18 @@ const integrationSchema = z.object({
 });
 
 export const rpcContract = defineRpcContract({
+  // Session Share only. `reviewRef` renews an existing review instead of starting a new one.
+  issueGuestPass: {
+    input: z.object({
+      threadId: z.string().min(1), previewOrigin: z.string().url(),
+      reviewRef: guestActorSchema.shape.reviewRef.optional(),
+    }).strict(),
+    output: z.object({ reviewRef: z.string(), pass: z.string(), expiresAt: z.number() }),
+  },
+  revokeGuestPass: {
+    input: guestActorSchema.pick({ reviewRef: true }).strict(),
+    output: z.object({ ok: z.literal(true) }),
+  },
   captureGuest: { input: guestCaptureInputSchema, output: guestCaptureReceiptSchema },
   listGuest: { input: guestReviewScopeSchema, output: z.object({ rows: z.array(guestRowSchema) }) },
   approveGuestFeedback: {
@@ -1283,6 +1296,7 @@ export default async function plugin(bb: BbPluginApi) {
   // APPEND-ONLY) so the store's transition rules are unit-testable against
   // the real schema.
   bb.storage.migrate(db, [...migrations]);
+  const passes = guestPasses(db);
 
   type DbRow = AnnotationRow;
 
@@ -1381,18 +1395,30 @@ export default async function plugin(bb: BbPluginApi) {
     const target = new URL(scope.url);
     assertPreviewUrl(target, target.origin);
     const row = getRow(id);
-    if (!row || row.thread_id !== scope.threadId || !sameCapturePage(row.url, scope.url)) {
+    if (!row || row.thread_id !== scope.threadId || !sameCapturePage(row.url, scope.url) || !inGuestReview(row, scope)) {
       throw new Error("Feedback is outside this review page.");
     }
     return row;
+  }
+  // Owner rows are shared with every review; guest rows stay inside the review that made them.
+  function inGuestReview(row: DbRow, actor: GuestActor): boolean {
+    const source = annotationFor(row).pinpoint.guestReview;
+    return !source || source.reviewRef === actor.reviewRef;
   }
   function canGuestDelete(row: DbRow, actor: GuestActor): boolean {
     const source = annotationFor(row).pinpoint.guestReview;
     return row.review_state === "open" && source?.pendingOwnerDispatch === true &&
       source.reviewRef === actor.reviewRef && source.participantRef === actor.participantRef;
   }
+  // A guest sees only guest replies from its own review. Older replies without a
+  // review fall back to the row's review, so replies on owner rows stay hidden.
+  function guestThreadFor(annotation: AfsAnnotation, actor: GuestActor): AfsAnnotation {
+    const rowReview = annotation.pinpoint.guestReview?.reviewRef;
+    const thread = annotation.thread.filter((message) => !message.guest || (message.guestReviewRef ?? rowReview) === actor.reviewRef);
+    return thread.length === annotation.thread.length ? annotation : { ...annotation, thread };
+  }
   function toGuestOut(row: DbRow, actor: GuestActor, kinds: ScreenshotKind[]): GuestRow {
-    const annotation = annotationFor(row);
+    const annotation = guestThreadFor(annotationFor(row), actor);
     return {
       annotation: publicGuestAnnotationSchema.parse({
         ...annotation,
@@ -2292,7 +2318,8 @@ export default async function plugin(bb: BbPluginApi) {
     };
   }
 
-  async function createCapture(input: CaptureInput, guestActor?: GuestActor) {
+  /** `stillAllowed` runs inside the write, after every await, so a revoke during the wait leaves no row. */
+  async function createCapture(input: CaptureInput, guestActor?: GuestActor, stillAllowed?: () => void) {
     const now = Date.now();
     // The stamp is adopted only when unused; collisions never overwrite a row.
     const clientId = typeof input.clientId === "string" &&
@@ -2306,6 +2333,7 @@ export default async function plugin(bb: BbPluginApi) {
     const annotation = createAfsAnnotation(id, normalizedInput, now);
     if (guestActor) annotation.pinpoint.guestReview = { ...guestActor, pendingOwnerDispatch: true };
     db.transaction(() => {
+      stillAllowed?.();
       db.prepare(
         `INSERT INTO annotations
          (id,project_id,thread_id,status,review_state,comment,url,pathname,title,
@@ -2341,11 +2369,16 @@ export default async function plugin(bb: BbPluginApi) {
     const latest = getRow(id);
     return { row: latest ? toOut(latest) : createdOut, dispatched, captureId: id };
   }
+  /** BB's own origins. A guest preview must never point at them. */
+  function bbOrigins() {
+    const origins = new Set([new URL(bb.server.loopbackBaseUrl).origin]);
+    if (bb.server.experimental_appUrl) origins.add(new URL(bb.server.experimental_appUrl).origin);
+    return origins;
+  }
   async function prepareGuestResource(input: z.infer<typeof rpcContract.prepareGuestProxy.input>) {
     const target = new URL(input.targetUrl);
     const base = new URL(input.proxyBase);
-    const protectedOrigins = new Set([base.origin, new URL(bb.server.loopbackBaseUrl).origin]);
-    if (bb.server.experimental_appUrl) protectedOrigins.add(new URL(bb.server.experimental_appUrl).origin);
+    const protectedOrigins = new Set([base.origin, ...bbOrigins()]);
     assertPreviewUrl(target, target.origin);
     assertPreviewUrl(base, base.origin);
     if (protectedOrigins.has(target.origin) || base.search || base.hash || /[;'"\s]/.test(base.href) ||
@@ -2372,6 +2405,20 @@ export default async function plugin(bb: BbPluginApi) {
   // RPC (frontend data plane)
   // -------------------------------------------------------------------------
   bb.rpc.register(rpcContract, {
+    issueGuestPass(input, context) {
+      requireGuestCaller(context);
+      assertPreviewUrl(new URL(input.previewOrigin), input.previewOrigin);
+      if (bbOrigins().has(input.previewOrigin)) {
+        throw forbidden("A guest preview cannot use a BB origin.");
+      }
+      return passes.issue(input);
+    },
+    revokeGuestPass({ reviewRef }, context) {
+      requireGuestCaller(context);
+      // Pending upload receipts carry this review's pass, so uploads now fail too.
+      passes.revoke(reviewRef);
+      return { ok: true as const };
+    },
     async approveGuestFeedback(input) {
       const approved = db.transaction(() => {
         const row = getRow(input.id);
@@ -2423,38 +2470,42 @@ export default async function plugin(bb: BbPluginApi) {
         outcome === "busy" ? "Feedback approved. A delivery is already in progress." : undefined;
       return { row: toOut(latest), ...(warning ? { warning } : {}) };
     },
-    async captureGuest(input) {
+    async captureGuest(input, context) {
+      const ticket = passes.check(context, input);
       const target = new URL(input.url);
       assertPreviewUrl(target, target.origin);
       const actor = { reviewRef: input.reviewRef, participantRef: input.participantRef };
-      const captured = await createCapture(input, actor);
+      const captured = await createCapture(input, actor, () => passes.assertHolds(ticket));
       const screenshotUpload = input.kind !== "text-edit" && input.screenshotExpected !== false
         ? guestScreenshots.create({
-          ...actor, annotationId: captured.captureId, threadId: input.threadId, url: input.url,
+          ...actor, annotationId: captured.captureId, threadId: input.threadId, url: input.url, ticket,
         }) : null;
       return {
         captureId: captured.captureId,
         screenshotUpload: screenshotUpload ? { token: screenshotUpload.token, expiresAt: screenshotUpload.expiresAt } : null,
       };
     },
-    listGuest(input) {
+    async listGuest(input, context) {
+      passes.check(context, input);
       const target = new URL(input.url);
       assertPreviewUrl(target, target.origin);
       const rows = (db.prepare(`SELECT * FROM annotations WHERE thread_id=? ORDER BY created_at DESC`)
-        .all(input.threadId) as DbRow[]).filter((row) => sameCapturePage(row.url, input.url));
+        .all(input.threadId) as DbRow[]).filter((row) => sameCapturePage(row.url, input.url) && inGuestReview(row, input));
       const kinds = screenshotKindsForMany(db, rows.map((row) => row.id));
       return { rows: rows.map((row) => toGuestOut(row, input, kinds.get(row.id) ?? [])) };
     },
-    replyGuest(input) {
+    async replyGuest(input, context) {
+      passes.check(context, input);
       const updated = db.transaction(() => {
         const row = guestScopedRow(input, input.id);
-        const annotation = appendThreadMessage(annotationFor(row), "human", input.text, Date.now(), true);
+        const annotation = appendThreadMessage(annotationFor(row), "human", input.text, Date.now(), input.reviewRef);
         return storeWriteAnnotation(db, row, annotation, reviewStateSchema.parse(row.review_state), row.summary);
       })();
       publishChange(updated);
       return { ok: true as const };
     },
-    deleteGuest(input) {
+    async deleteGuest(input, context) {
+      passes.check(context, input);
       const result = db.transaction(() => {
         const row = guestScopedRow(input, input.id);
         if (!canGuestDelete(row, input)) throw new Error("Only your own feedback awaiting owner review can be deleted.");
@@ -2465,13 +2516,20 @@ export default async function plugin(bb: BbPluginApi) {
       publishChange(result.row);
       return { ok: true as const };
     },
-    screenshotGuest(input) {
+    async screenshotGuest(input, context) {
+      passes.check(context, input);
       const row = guestScopedRow(input, input.id);
       return { shot: annotationFor(row).kind === "text-edit" ? null : getScreenshot(db, row.id, input.kind) };
     },
-    uploadGuestScreenshot(input) {
+    uploadGuestScreenshot(input, context) {
+      requireGuestCaller(context);
       const grant = guestScreenshots.get(input.token);
       if (!grant) throw new Error("Screenshot capture expired.");
+      // The receipt dies with the pass that issued it: expiry, renewal and revocation all end it.
+      if (!passes.holds(grant.ticket)) {
+        guestScreenshots.revoke(grant.annotationId);
+        throw forbidden("Screenshot capture is no longer available.");
+      }
       const row = getRow(grant.annotationId);
       const source = row ? annotationFor(row).pinpoint.guestReview : null;
       if (!row || row.thread_id !== grant.threadId || !sameCapturePage(row.url, grant.url) ||
@@ -2485,7 +2543,8 @@ export default async function plugin(bb: BbPluginApi) {
       publishChange(row);
       return { ok: true as const };
     },
-    prepareGuestPickerLibrary(input) {
+    prepareGuestPickerLibrary(input, context) {
+      requireGuestCaller(context);
       if (!SNAPDOM_SOURCE) throw new Error("The installed screenshot library is unavailable.");
       return prepareGuestResource({
         ...input, contentType: "text/javascript; charset=utf-8",
@@ -2574,7 +2633,8 @@ export default async function plugin(bb: BbPluginApi) {
         return { ok: true as const };
       });
     },
-    navigateLiveTarget({ threadId, url, shareId, revision }) {
+    navigateLiveTarget({ threadId, url, shareId, revision }, context) {
+      requireLegacyGuestCaller(context);
       return serializeLiveTarget(async () => {
         const key = `live-target:${threadId}`;
         const value = await readLiveTarget(threadId);
@@ -2605,11 +2665,16 @@ export default async function plugin(bb: BbPluginApi) {
         return { ok: true };
       });
     },
-    prepareGuestProxy: prepareGuestResource,
-    publicReviewController() {
+    prepareGuestProxy(input, context) {
+      requireGuestCaller(context);
+      return prepareGuestResource(input);
+    },
+    publicReviewController(_input, context) {
+      requireGuestCaller(context);
       return { script: PUBLIC_REVIEW_CLIENT_JS };
     },
-    publicReviewStyles() {
+    publicReviewStyles(_input, context) {
+      requireGuestCaller(context);
       return { css: loadPublicReviewStyles() };
     },
     capture(input) { return createCapture(input); },

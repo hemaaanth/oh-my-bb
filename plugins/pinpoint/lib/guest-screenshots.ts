@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import type { GuestPassTicket } from "./guest-pass";
 import type { GuestActor } from "./guest-review";
 import { SCREENSHOT_UPLOAD_WINDOW_MS } from "./store";
 
@@ -6,6 +7,8 @@ export interface GuestScreenshotGrant extends GuestActor {
   annotationId: string;
   threadId: string;
   url: string;
+  /** The pass that issued this receipt. Uploads re-check it. */
+  ticket: GuestPassTicket;
   token: string;
   expiresAt: number;
 }

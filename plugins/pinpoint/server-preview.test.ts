@@ -155,14 +155,32 @@ describe("guest preview isolation contract", () => {
     proxyBase: "https://review.example.test/preview/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
     contentType: "text/html", bodyBase64: Buffer.from('<html><head></head><body><button>synthetic</button></body></html>').toString("base64"),
   };
+  const sessionShare = { experimental_caller: { kind: "plugin", pluginId: "session-share" } } as const;
   it("refuses legacy consumers before returning executable content", async () => {
     const harness = await host();
-    await expect(harness.behavior.callRpc("prepareGuestProxy", input)).rejects.toThrow();
-    await expect(harness.behavior.callRpc("prepareGuestProxy", { ...input, isolationVersion: 1, proxyBase: "https://review.example.test/proxy" })).rejects.toThrow("scoped capability");
+    await expect(harness.behavior.callRpc("prepareGuestProxy", input, sessionShare)).rejects.toThrow();
+    await expect(harness.behavior.callRpc("prepareGuestProxy", { ...input, isolationVersion: 1, proxyBase: "https://review.example.test/proxy" }, sessionShare)).rejects.toThrow("scoped capability");
+  });
+  it("serves guest preview resources only to Session Share", async () => {
+    const harness = await host();
+    const calls = [
+      ["prepareGuestProxy", { ...input, isolationVersion: 1 }],
+      ["prepareGuestPickerLibrary", { isolationVersion: 1, targetUrl: input.targetUrl, proxyBase: input.proxyBase }],
+      ["publicReviewController", null],
+      ["publicReviewStyles", null],
+    ] as const;
+    for (const caller of [{ kind: "client" }, { kind: "plugin", pluginId: "other-plugin" }] as const) {
+      for (const [method, args] of calls) {
+        await expect(harness.behavior.callRpc(method, args, { experimental_caller: caller }), `${caller.kind} ${method}`).rejects.toMatchObject({ code: "forbidden" });
+      }
+    }
+    for (const method of ["publicReviewController", "publicReviewStyles"] as const) {
+      await expect(harness.behavior.callRpc(method, null, sessionShare)).resolves.toBeTruthy();
+    }
   });
   it("returns required sandbox headers and scoped resources to versioned consumers", async () => {
     const harness = await host();
-    const result = rpcContract.prepareGuestProxy.output.parse(await harness.behavior.callRpc("prepareGuestProxy", { ...input, isolationVersion: 1 }));
+    const result = rpcContract.prepareGuestProxy.output.parse(await harness.behavior.callRpc("prepareGuestProxy", { ...input, isolationVersion: 1 }, sessionShare));
     expect(result.isolationVersion).toBe(1);
     expect(result.headers["content-security-policy"]).toContain("sandbox allow-scripts allow-forms allow-popups;");
     expect(result.headers["content-security-policy"]).not.toContain("allow-same-origin");
