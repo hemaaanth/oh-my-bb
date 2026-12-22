@@ -87,6 +87,19 @@ export const pinpointPickPayloadSchema = z.looseObject({
   }
 });
 
+/**
+ * Run operations one at a time, in call order. A failed operation does not
+ * stop the ones after it.
+ */
+function createQueue(): <T>(operation: () => Promise<T>) => Promise<T> {
+  let tail: Promise<unknown> = Promise.resolve();
+  return <T>(operation: () => Promise<T>): Promise<T> => {
+    const result = tail.then(operation);
+    tail = result.catch(() => undefined);
+    return result;
+  };
+}
+
 function parsePort(value: string): number {
   const port = Number(value);
   if (!Number.isInteger(port) || port < 1 || port > 65_535) {
@@ -261,8 +274,9 @@ export default async function plugin(bb: BbPluginApi) {
     quick: { handle: null, ready: false, retryCount: 0 },
     custom: { handle: null, ready: false, retryCount: 0 },
   };
-  let customInfrastructurePersistent = false;
-  let transition: Promise<void> = Promise.resolve();
+  // Owner actions (start, revoke, rotate, restore) share one queue. Guest
+  // requests use a queue per share, so a busy guest never delays a revoke.
+  const serialize = createQueue();
 
   async function conversation(
     threadId: string,
@@ -378,25 +392,27 @@ export default async function plugin(bb: BbPluginApi) {
     return { status, isolationVersion: prepared.isolationVersion, headers: prepared.headers, contentType: prepared.contentType, body: Buffer.from(prepared.bodyBase64, "base64") };
   }
 
-  function serialize<T>(operation: () => Promise<T>): Promise<T> {
-    const { promise, resolve, reject } = Promise.withResolvers<T>();
-    transition = transition
-      .catch(() => undefined)
-      .then(async () => {
-        try {
-          resolve(await operation());
-        } catch (error) {
-          reject(error);
-        }
-      });
-    return promise;
-  }
-
   async function ensureGuestServer(port: number): Promise<GuestServerHandle> {
     if (guestServer) return guestServer;
     guestServer = await createGuestServer({
       port,
       log: (message) => bb.log.warn(message),
+      // Only running tunnels may claim cf-connecting-ip. Any other Host is refused.
+      tunnelHosts: () =>
+        Object.values(tunnelState).flatMap((state) =>
+          state.handle ? [new URL(state.handle.publicUrl).host] : [],
+        ),
+      onLockout: (shareId, lockedUntil) => {
+        const share = shares.get(shareId);
+        if (!share) return;
+        share.status.lockedUntil = lockedUntil;
+        bb.log.warn(`shared session ${shareId} locked after repeated wrong access codes`);
+        bb.realtime.publish("session-share", {
+          shareId,
+          threadId: share.status.threadId,
+          state: "locked",
+        });
+      },
     });
     return guestServer;
   }
@@ -512,18 +528,12 @@ export default async function plugin(bb: BbPluginApi) {
         state: "preparing",
       });
     }
-    if (
-      (!customInfrastructurePersistent && customShares.length === 0) ||
-      !guestServer
-    ) {
-      return;
-    }
+    if (customShares.length === 0 || !guestServer) return;
     const tunnelConfiguration = normalizeTunnelConfiguration(
       await settings.get(),
     );
     const { customHostname, tunnelToken } = tunnelConfiguration;
     if (!customHostname || !tunnelToken) {
-      customInfrastructurePersistent = false;
       await stopUnusedInfrastructure("custom");
       return;
     }
@@ -549,9 +559,8 @@ export default async function plugin(bb: BbPluginApi) {
     const modeStillUsed = Array.from(shares.values()).some(
       (share) => share.status.tunnelMode === mode,
     );
-    const keepTunnelRunning =
-      mode === "custom" && customInfrastructurePersistent;
-    if (!modeStillUsed && !keepTunnelRunning) {
+    // No live share means no tunnel and no guest server.
+    if (!modeStillUsed) {
       const state = tunnelState[mode];
       const tunnel = state.handle;
       state.handle = null;
@@ -561,11 +570,7 @@ export default async function plugin(bb: BbPluginApi) {
         bb.log.warn(`could not stop ${mode} tunnel: ${String(error)}`),
       );
     }
-    if (
-      shares.size === 0 &&
-      guestServer &&
-      !customInfrastructurePersistent
-    ) {
+    if (shares.size === 0 && guestServer) {
       const server = guestServer;
       guestServer = null;
       await server.close().catch((error) =>
@@ -623,11 +628,11 @@ export default async function plugin(bb: BbPluginApi) {
       tunnelMode: share.tunnelMode,
       publicUrl: share.publicUrl,
       localUrl: "",
-      accessCode: share.accessCode,
       previewUrl: share.previewUrl,
       ready: false,
       startedAt: share.startedAt,
       expiresAt: share.expiresAt,
+      lockedUntil: null,
     };
   }
 
@@ -695,12 +700,9 @@ export default async function plugin(bb: BbPluginApi) {
     }
     if (previewUrl) assertGuestPreviewTarget(approvedNavigationUrl(previewUrl, previewUrl));
     const thread = await bb.sdk.threads.get({ threadId: input.threadId });
-    const [environment, project] = await Promise.all([
-      thread.environmentId
-        ? bb.sdk.environments.get({ environmentId: thread.environmentId })
-        : Promise.resolve(null),
-      bb.sdk.projects.get({ projectId: thread.projectId }),
-    ]);
+    const environment = thread.environmentId
+      ? await bb.sdk.environments.get({ environmentId: thread.environmentId })
+      : null;
     const hostId = environment?.hostId ?? null;
     if (previewUrl && !hostId) {
       throw new Error("The Pinpoint target thread has no connected environment host.");
@@ -711,9 +713,6 @@ export default async function plugin(bb: BbPluginApi) {
       tunnelConfiguration,
       server.localUrl,
     );
-    if (input.tunnelMode === "custom") {
-      customInfrastructurePersistent = true;
-    }
 
     const startedAt = restored?.startedAt ?? Date.now();
     const expiresAt = restored
@@ -724,7 +723,8 @@ export default async function plugin(bb: BbPluginApi) {
     const reviewRef = restored?.reviewRef ?? (previewUrl ? `review_${randomBytes(32).toString("hex")}` : "");
     const shareId =
       restored?.id ?? `share_${randomBytes(18).toString("base64url")}`;
-    const accessCode = restored?.accessCode ?? generateAccessCode();
+    // A restored share keeps its stored hash. Its code is never shown again.
+    const accessCode = restored ? null : generateAccessCode();
     const path = sharePath(shareId);
     const status: ShareStatus = {
       id: shareId,
@@ -734,12 +734,13 @@ export default async function plugin(bb: BbPluginApi) {
       tunnelMode: input.tunnelMode,
       publicUrl: `${tunnel.publicUrl}${path}`,
       localUrl: `${server.localUrl}${path}`,
-      accessCode,
       previewUrl,
       ready: tunnelState[input.tunnelMode].ready,
       startedAt,
       expiresAt,
+      lockedUntil: null,
     };
+    const serializeGuest = createQueue();
     let navigation: GuestNavigation | null = previewUrl
       ? { url: previewUrl, revision: 0 }
       : null;
@@ -836,15 +837,14 @@ export default async function plugin(bb: BbPluginApi) {
 
     const accessCredentials = await server.addShare({
       id: shareId,
-      projectName: project.name,
       ...(restored
         ? { accessCredentials: restored.accessCredentials }
-        : { accessCode }),
+        : { accessCode: accessCode! }),
       expiresAt,
       reviewEnabled: input.mode === "review",
       previewUrl,
       getState(participantRef) {
-        return serialize(async () => {
+        return serializeGuest(async () => {
           await syncOwnerNavigation();
           const [latestThread, pinpointRows, conversationState] = await Promise.all([
             bb.sdk.threads.get({ threadId: input.threadId }),
@@ -856,6 +856,7 @@ export default async function plugin(bb: BbPluginApi) {
           const {
             accessCode: _accessCode,
             localUrl: _localUrl,
+            lockedUntil: _lockedUntil,
             ...publicShare
           } = status;
           if (proxyErrorExpiresAt > 0 && Date.now() >= proxyErrorExpiresAt) {
@@ -873,7 +874,7 @@ export default async function plugin(bb: BbPluginApi) {
         });
       },
       navigate(url) {
-        return serialize(async () => {
+        return serializeGuest(async () => {
           if (!shares.has(shareId)) {
             throw new Error("This shared review is no longer active.");
           }
@@ -897,7 +898,7 @@ export default async function plugin(bb: BbPluginApi) {
         });
       },
       loadScreenshot({ id, kind }, participantRef) {
-        return serialize(async () => {
+        return serializeGuest(async () => {
           if (!(await loadGuestRows(participantRef)).some((row) => row.annotation.id === id)) {
             throw new Error("This Pinpoint screenshot does not belong to the shared review page.");
           }
@@ -912,7 +913,7 @@ export default async function plugin(bb: BbPluginApi) {
         });
       },
       submitFeedback(feedback, participantRef) {
-        return serialize(async () => {
+        return serializeGuest(async () => {
           const scope = guestScope(participantRef);
           if (feedback.pinpointIntent) {
             const intent = feedback.pinpointIntent;
@@ -1019,7 +1020,6 @@ export default async function plugin(bb: BbPluginApi) {
         mode: input.mode,
         tunnelMode: input.tunnelMode,
         publicUrl: status.publicUrl,
-        accessCode,
         accessCredentials,
         previewUrl,
         startedAt,
@@ -1039,7 +1039,29 @@ export default async function plugin(bb: BbPluginApi) {
       threadId: status.threadId,
       state: "active",
     });
-    return status;
+    // The plaintext code leaves the plugin only here, once, at creation.
+    return accessCode ? { ...status, accessCode } : status;
+  }
+
+  async function rotateShareCode(shareId: string): Promise<ShareStatus> {
+    const active = shares.get(shareId);
+    if (!active || !guestServer) {
+      throw new Error("This share is not live. Start a new share to get a code.");
+    }
+    const accessCode = generateAccessCode();
+    const credentials = await guestServer.rotateAccessCode(shareId, accessCode);
+    if (!credentials) {
+      throw new Error("This share is not live. Start a new share to get a code.");
+    }
+    shareStore.updateCredentials(shareId, credentials);
+    active.status.lockedUntil = null;
+    bb.log.info(`rotated the access code for shared session ${shareId}`);
+    bb.realtime.publish("session-share", {
+      shareId,
+      threadId: active.status.threadId,
+      state: "rotated",
+    });
+    return { ...active.status, accessCode };
   }
 
   async function stopAll(reason: string): Promise<void> {
@@ -1103,6 +1125,9 @@ export default async function plugin(bb: BbPluginApi) {
         shares: listKnownShares(),
       };
     },
+    rotate({ shareId }) {
+      return serialize(async () => ({ share: await rotateShareCode(shareId) }));
+    },
     revoke({ shareId }) {
       return serialize(async () => ({
         stopped: await stopShare(shareId, "owner revoked"),
@@ -1130,10 +1155,17 @@ export default async function plugin(bb: BbPluginApi) {
       share.expiresAt === null
         ? "until revoked"
         : `expires in ~${Math.max(0, Math.round((share.expiresAt - Date.now()) / 60_000))} min`;
+    const locked =
+      share.lockedUntil && share.lockedUntil > Date.now()
+        ? ["  Locked after too many wrong codes. Rotate the code to unlock."]
+        : [];
     return [
       `"${share.title}" (${share.mode} · ${share.tunnelMode})`,
       `  URL:  ${share.publicUrl}`,
-      `  Code: ${share.accessCode}`,
+      share.accessCode
+        ? `  Code: ${share.accessCode}  (shown once; it is not stored)`
+        : "  Code: hidden. Run `bb session-share rotate` for a new one.",
+      ...locked,
       `  ${share.ready ? "Ready" : "Restoring…"} · ${expiry}`,
     ].join("\n");
   }
@@ -1147,8 +1179,13 @@ export default async function plugin(bb: BbPluginApi) {
         summary: "Start a share for a thread; prints its public URL and access code.",
         usage: "bb session-share start [<thread-id>] [--minutes N|0] [--mode view|review] [--tunnel quick|custom]",
       },
-      { name: "list", summary: "List stored shares with their URLs and access codes.", usage: "bb session-share list" },
+      { name: "list", summary: "List stored shares with their URLs.", usage: "bb session-share list" },
       { name: "status", summary: "Show the stored share for a thread, if any.", usage: "bb session-share status [<thread-id>]" },
+      {
+        name: "rotate",
+        summary: "Replace a live share's access code; prints the new code once and signs out its guests.",
+        usage: "bb session-share rotate [<thread-id>]",
+      },
       { name: "stop", summary: "Revoke the stored share for a thread.", usage: "bb session-share stop [<thread-id>]" },
     ],
     async run(argv, ctx) {
@@ -1172,9 +1209,11 @@ export default async function plugin(bb: BbPluginApi) {
         "  bb session-share start [<thread-id>] [--minutes N|0] [--mode view|review] [--tunnel quick|custom]",
         "  bb session-share list",
         "  bb session-share status [<thread-id>]",
+        "  bb session-share rotate [<thread-id>]",
         "  bb session-share stop [<thread-id>]",
         "",
         "Thread id defaults to the current thread. Duration is 15–525600 minutes, or 0 for until revoked (default 60).",
+        "The access code is shown once, by start or rotate. It is stored only as a hash.",
       ].join("\n");
       try {
         if (!command || command === "help" || command === "--help" || command === "-h") {
@@ -1209,6 +1248,14 @@ export default async function plugin(bb: BbPluginApi) {
               ? persistentShareStatus(persisted)
               : null;
           return { exitCode: 0, stdout: status ? describeShare(status) : "No stored share for that thread." };
+        }
+        if (command === "rotate") {
+          const threadId = positionals[0] ?? ctx.threadId;
+          if (!threadId) return { exitCode: 1, stderr: "No thread id." };
+          const shareId = shareStore.getByThread(threadId)?.id;
+          if (!shareId) return { exitCode: 1, stderr: "No stored share for that thread." };
+          const share = await serialize(() => rotateShareCode(shareId));
+          return { exitCode: 0, stdout: `Access code rotated. Guests must use the new code.\n${describeShare(share)}` };
         }
         if (command === "stop") {
           const threadId = positionals[0] ?? ctx.threadId;
@@ -1248,18 +1295,6 @@ export default async function plugin(bb: BbPluginApi) {
           `could not restore shared session ${persisted.id}: ${String(error)}`,
         );
       }
-    }
-
-    const configuration = await settings.get();
-    const tunnelConfiguration = normalizeTunnelConfiguration(configuration);
-    if (
-      tunnelConfiguration.customHostname &&
-      tunnelConfiguration.tunnelToken &&
-      !tunnelState.custom.handle
-    ) {
-      const server = await ensureGuestServer(parsePort(configuration.viewerPort));
-      await ensureTunnel("custom", tunnelConfiguration, server.localUrl);
-      customInfrastructurePersistent = true;
     }
   }
 

@@ -12,39 +12,25 @@ function pluginAssetUrl(filename: string): URL {
   return path;
 }
 
-function escapeXml(value: string): string {
-  return value
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;")
-    .replaceAll("'", "&apos;");
-}
-
-function displayProjectName(projectName: string): string {
-  const value = projectName.trim();
-  return value.length > 48 ? `${value.slice(0, 47).trimEnd()}…` : value;
-}
-
 export const favicon = readFileSync(pluginAssetUrl("favicon-32x32.png"));
 export const darkFavicon = readFileSync(
   pluginAssetUrl("favicon-32x32-dark.png"),
 );
 const interFont = readFileSync(pluginAssetUrl("inter.roman.var.ttf"));
 
-export function renderOpenGraphSvg(projectName: string): string {
-  const name = displayProjectName(projectName);
-  const fontSize = name.length > 32 ? 50 : name.length > 22 ? 58 : 66;
+// The preview image is public: link unfurlers fetch it without the access
+// code. It must not name the project, thread, or owner.
+export function renderOpenGraphSvg(): string {
   return `<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
   <rect width="1200" height="630" fill="#09090b"/>
-  <text x="150" y="286" fill="#a1a1aa" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="28" font-weight="400">Shared session</text>
-  <text x="150" y="372" fill="#e4e4e7" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="${fontSize}" font-weight="600" letter-spacing="-1.5">${escapeXml(name)}</text>
+  <text x="150" y="300" fill="#e4e4e7" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="66" font-weight="600" letter-spacing="-1.5">Shared session</text>
+  <text x="150" y="366" fill="#a1a1aa" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="28" font-weight="400">Private link. An access code is required.</text>
 </svg>`;
 }
 
-export async function renderOpenGraphImage(projectName: string): Promise<Buffer> {
+export async function renderOpenGraphImage(): Promise<Buffer> {
   await (wasmReady ??= initWasm(readFileSync(runtimeRequire.resolve("@resvg/resvg-wasm/index_bg.wasm"))));
-  const renderer = new Resvg(renderOpenGraphSvg(projectName), {
+  const renderer = new Resvg(renderOpenGraphSvg(), {
     font: {
       defaultFontFamily: "Inter",
       fontBuffers: [interFont],

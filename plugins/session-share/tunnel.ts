@@ -24,6 +24,24 @@ export function parseQuickTunnelUrl(output: string): string | null {
   return output.match(QUICK_URL_PATTERN)?.[0] ?? null;
 }
 
+/**
+ * cloudflared gets only what it needs. Other plugin and host secrets in
+ * process.env must not reach it. SystemRoot keeps Windows networking working.
+ */
+export function cloudflaredEnvironment(
+  options: Pick<StartTunnelOptions, "mode" | "tunnelToken">,
+  source: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const environment: NodeJS.ProcessEnv = {};
+  for (const name of ["PATH", "HOME", "SystemRoot"]) {
+    if (source[name] !== undefined) environment[name] = source[name];
+  }
+  if (options.mode === "custom" && options.tunnelToken) {
+    environment.TUNNEL_TOKEN = options.tunnelToken;
+  }
+  return environment;
+}
+
 function waitForExit(child: ChildProcess): Promise<void> {
   if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) {
     return Promise.resolve();
@@ -94,7 +112,7 @@ export async function startCloudflareTunnel(
   const redact = (value: string) =>
     options.tunnelToken ? value.replaceAll(options.tunnelToken, "[token]") : value;
   const child = spawn(options.cloudflaredPath, args, {
-    env: { ...process.env, TUNNEL_TOKEN: options.mode === "custom" ? options.tunnelToken : undefined },
+    env: cloudflaredEnvironment(options),
     stdio: ["ignore", "pipe", "pipe"],
   });
 

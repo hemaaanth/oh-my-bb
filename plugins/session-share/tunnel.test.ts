@@ -2,7 +2,7 @@ import { writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { parseQuickTunnelUrl, startCloudflareTunnel } from "./tunnel.js";
+import { cloudflaredEnvironment, parseQuickTunnelUrl, startCloudflareTunnel } from "./tunnel.js";
 
 describe("parseQuickTunnelUrl", () => {
   it("extracts the published trycloudflare URL from mixed logs", () => {
@@ -28,7 +28,7 @@ describe("startCloudflareTunnel", () => {
       executable,
       [
         "#!/usr/bin/env node",
-        "process.stderr.write(JSON.stringify({args:process.argv.slice(2),tokenPresent:process.env.TUNNEL_TOKEN==='secret-tunnel-token'}) + '\\n');",
+        "process.stderr.write(JSON.stringify({args:process.argv.slice(2),tokenPresent:process.env.TUNNEL_TOKEN==='secret-tunnel-token',envKeys:Object.keys(process.env).sort()}) + '\\n');",
         "process.stderr.write(process.env.TUNNEL_TOKEN.slice(0,8), () => {",
         "  process.stderr.write(process.env.TUNNEL_TOKEN.slice(8)+'\\nRegistered tunnel connection\\n');",
         "  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);",
@@ -37,6 +37,7 @@ describe("startCloudflareTunnel", () => {
       { mode: 0o700 },
     );
     const logs: string[] = [];
+    process.env.SESSION_SHARE_UNRELATED_SECRET = "must-not-leak";
 
     try {
       const tunnel = await startCloudflareTunnel({
@@ -50,13 +51,28 @@ describe("startCloudflareTunnel", () => {
       });
       await tunnel.reachable;
       expect(tunnel.publicUrl).toBe("https://review.example.com");
-      expect(logs[0]).toBe(JSON.stringify({ args: ["tunnel", "--no-autoupdate", "run"], tokenPresent: true }));
+      const first = JSON.parse(logs[0]!) as { args: string[]; tokenPresent: boolean; envKeys: string[] };
+      expect(first.args).toEqual(["tunnel", "--no-autoupdate", "run"]);
+      expect(first.tokenPresent).toBe(true);
+      expect(first.envKeys).toContain("PATH");
+      expect(first.envKeys).toContain("TUNNEL_TOKEN");
+      expect(first.envKeys).not.toContain("SESSION_SHARE_UNRELATED_SECRET");
+      for (const key of first.envKeys) expect(["HOME", "PATH", "SystemRoot", "TUNNEL_TOKEN"]).toContain(key);
       expect(logs.join("\n")).not.toContain("secret-tunnel-token");
       await tunnel.stop();
       await tunnel.closed;
     } finally {
+      delete process.env.SESSION_SHARE_UNRELATED_SECRET;
       await rm(executable, { force: true });
     }
+  });
+  it("gives quick tunnels no token and no unrelated variables", () => {
+    expect(
+      cloudflaredEnvironment(
+        { mode: "quick", tunnelToken: "secret-tunnel-token" },
+        { PATH: "/bin", HOME: "/home/a", OPENAI_API_KEY: "sk-test", TUNNEL_TOKEN: "stale" },
+      ),
+    ).toEqual({ PATH: "/bin", HOME: "/home/a" });
   });
   it("rejects a missing executable without hanging during cleanup", async () => {
     await expect(startCloudflareTunnel({

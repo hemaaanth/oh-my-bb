@@ -17,8 +17,8 @@ afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); });
 function makeShare(overrides: Partial<ShareStatus> = {}): ShareStatus {
   return {
     id: "share-1", threadId: "thread-1", title: "Shared review", mode: "view", tunnelMode: "quick",
-    publicUrl: "https://share.example.test/session", localUrl: "http://127.0.0.1:3000", accessCode: "ABC123",
-    previewUrl: null, ready: true, startedAt: Date.now(), expiresAt: null, ...overrides,
+    publicUrl: "https://share.example.test/session", localUrl: "http://127.0.0.1:3000",
+    previewUrl: null, ready: true, startedAt: Date.now(), expiresAt: null, lockedUntil: null, ...overrides,
   };
 }
 const configuration = { share: null, customHostname: "share.example.test", customConfigured: true, cloudflaredAvailable: true, pinpointTargetUrl: null };
@@ -45,7 +45,7 @@ describe("Session Share modal", () => {
 
   it("waits for settings and defaults to the active thread's Pinpoint review", async () => {
     const settings = Promise.withResolvers<typeof configuration>();
-    const start = vi.fn(() => ({ share: makeShare({ mode: "review", tunnelMode: "custom" }) }));
+    const start = vi.fn(() => ({ share: makeShare({ mode: "review", tunnelMode: "custom", accessCode: "ABC123" }) }));
     const { app, slot } = await mount({ status: () => settings.promise, reviewTarget: () => ({ url: "https://app.example.test/" }), start });
     await openSharing(app);
     expect(slot.queryByRole("button", { name: "Start sharing" })).toBeNull();
@@ -63,7 +63,7 @@ describe("Session Share modal", () => {
     const { app, slot } = await mount({
       status: () => ({ ...configuration, customHostname: "", customConfigured: false }),
       reviewTarget: () => { throw new Error("Plugin not installed"); },
-      start: () => ({ share: makeShare() }),
+      start: () => ({ share: makeShare({ accessCode: "ABC123" }) }),
     });
     await openSharing(app);
     expect(slot.getByRole("button", { name: "Conversation" }).getAttribute("aria-pressed")).toBe("true");
@@ -83,7 +83,7 @@ describe("Session Share modal", () => {
 
   it("preserves an explicit conversation choice while Pinpoint finishes loading", async () => {
     const target = Promise.withResolvers<{ url: string | null }>();
-    const { app, slot } = await mount({ status: () => configuration, reviewTarget: () => target.promise, start: () => ({ share: makeShare() }) });
+    const { app, slot } = await mount({ status: () => configuration, reviewTarget: () => target.promise, start: () => ({ share: makeShare({ accessCode: "ABC123" }) }) });
     await openSharing(app);
     fireEvent.click(slot.getByRole("button", { name: "Conversation" }));
     expect(slot.getByRole("button", { name: "Start sharing" }).hasAttribute("disabled")).toBe(false);
@@ -97,10 +97,11 @@ describe("Session Share modal", () => {
 
   it("shows only the chosen thread's link and opens it through the configured URL handler", async () => {
     const share = makeShare();
-    const { app, slot } = await mount({ status: input => ({ ...configuration, share: rpcContract.status.input.parse(input).threadId === "thread-1" ? share : makeShare({ accessCode: "OTHER-THREAD-SECRET" }) }) }, { context: { threadId: "thread-2" }, openUrl: () => true });
+    const { app, slot } = await mount({ status: input => ({ ...configuration, share: rpcContract.status.input.parse(input).threadId === "thread-1" ? share : makeShare({ publicUrl: "https://share.example.test/OTHER-THREAD" }) }) }, { context: { threadId: "thread-2" }, openUrl: () => true });
     await openSharing(app);
-    expect(slot.queryByText("OTHER-THREAD-SECRET")).toBeNull();
-    expect(slot.getByText(share.accessCode)).toBeTruthy();
+    expect(slot.queryByText("https://share.example.test/OTHER-THREAD")).toBeNull();
+    expect(slot.getByText(share.publicUrl)).toBeTruthy();
+    expect(slot.getByText(/Hidden\. Rotate the code/)).toBeTruthy();
     fireEvent.click(slot.getByRole("button", { name: "Open viewer" }));
     expect(slot.inspection.navigateCalls).toContainEqual({ method: "openUrl", url: share.publicUrl });
     expect(slot.inspection.rpcCalls.some(call => call.method === "reviewTarget")).toBe(false);
@@ -127,7 +128,7 @@ describe("Session Share modal", () => {
     const button = slot.getByRole("button", { name: "Start sharing" });
     fireEvent.click(button);
     fireEvent.click(button);
-    started.resolve({ share: makeShare() });
+    started.resolve({ share: makeShare({ accessCode: "ABC123" }) });
     await advance();
     stale.resolve(configuration);
     await advance();
@@ -144,7 +145,7 @@ describe("Session Share modal", () => {
     fireEvent.click(slot.getByRole("button", { name: "Revoke" }));
     await advance();
     expect(document.activeElement?.textContent).toBe("Cancel");
-    share = makeShare({ id: "replacement", title: "Replacement session", accessCode: "REPLACEMENT" });
+    share = makeShare({ id: "replacement", title: "Replacement session", publicUrl: "https://share.example.test/REPLACEMENT" });
     await slot.behavior.emitRealtime("session-share", { threadId: "thread-1" });
     await advance();
     expect(slot.getByRole("alertdialog").textContent).toContain("Original session");
@@ -152,7 +153,54 @@ describe("Session Share modal", () => {
     fireEvent.click(slot.getByRole("alertdialog").querySelectorAll("button")[1]!);
     await advance();
     expect(revoke).toHaveBeenCalledWith({ shareId: "share-1" });
-    expect(slot.getByText("REPLACEMENT")).toBeTruthy();
+    expect(slot.getByText("https://share.example.test/REPLACEMENT")).toBeTruthy();
+  });
+
+  it("shows a new code once, keeps it through refreshes, and rotates it", async () => {
+    const rotate = vi.fn(() => ({ share: makeShare({ accessCode: "ROTATED-CODE" }) }));
+    let share: ShareStatus | null = null;
+    const { app, slot } = await mount({
+      status: () => ({ ...configuration, share }),
+      reviewTarget: () => ({ url: null }),
+      start: () => { share = makeShare(); return { share: makeShare({ accessCode: "ABC123" }) }; },
+      rotate,
+    });
+    await openSharing(app);
+    fireEvent.click(slot.getByRole("button", { name: "Start sharing" }));
+    await advance();
+    expect(slot.getByText("ABC123")).toBeTruthy();
+    expect(slot.getByText(/shown once and is not stored/)).toBeTruthy();
+    await slot.behavior.emitRealtime("session-share", { threadId: "thread-1" });
+    await advance();
+    expect(slot.getByText("ABC123")).toBeTruthy();
+    fireEvent.click(slot.getByRole("button", { name: "Rotate code" }));
+    await advance();
+    expect(rotate).toHaveBeenCalledWith({ shareId: "share-1" });
+    expect(slot.getByText("ROTATED-CODE")).toBeTruthy();
+    expect(slot.queryByText("ABC123")).toBeNull();
+    expect(slot.getByText(/old code no longer works/)).toBeTruthy();
+  });
+
+  it("tells the owner when a share is locked", async () => {
+    const { app, slot } = await mount({ status: () => ({ ...configuration, share: makeShare({ lockedUntil: Date.now() + 60_000 }) }) });
+    await openSharing(app);
+    expect(slot.getByRole("alert").textContent).toContain("locked after too many wrong codes");
+  });
+
+  it("shows no stored code in settings and rotates from there", async () => {
+    const app = await loadPluginApp(() => import("./app"));
+    const rotate = vi.fn(() => ({ share: makeShare({ accessCode: "SETTINGS-ROTATED" }) }));
+    const slot = renderSlot(app.settingsSections.find(({ id }) => id === "more")!, {}, {
+      rpc: { list: () => ({ shares: [makeShare({ lockedUntil: Date.now() + 60_000 })] }), rotate },
+    });
+    await advance();
+    fireEvent.click(slot.getByText("Shared sessions").closest("summary")!);
+    expect(slot.getByText("Hidden")).toBeTruthy();
+    expect(slot.getByRole("alert").textContent).toContain("Locked after too many wrong codes");
+    fireEvent.click(slot.getByRole("button", { name: "Rotate code" }));
+    await advance();
+    expect(rotate).toHaveBeenCalledWith({ shareId: "share-1" });
+    expect(slot.getByText("SETTINGS-ROTATED")).toBeTruthy();
   });
 
   it.each([true, false])("returns focus after the menu unmounts (linked trigger: %s)", async linked => {

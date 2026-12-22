@@ -29,7 +29,6 @@ function persistentShare(
     mode: "view",
     tunnelMode: "custom",
     publicUrl: "https://share.example.test/s/share_one/",
-    accessCode: "quiet-river-4821",
     accessCredentials: {
       salt: Buffer.from("salt"),
       hash: Buffer.from("hash"),
@@ -98,11 +97,34 @@ describe("persistent share store", () => {
     for (const row of rows) {
       expect(row.reviewRef).toMatch(/^review_[a-f0-9]{64}$/);
       expect(row.reviewRef).not.toBe(row.id);
-      expect(row.accessCode).toBe("synthetic-code");
       expect(row.accessCredentials).toEqual({ salt: Buffer.from("salt"), hash: Buffer.from("hash") });
       expect(row.publicUrl).toBe(`https://review.example.test/s/${row.id.slice(6)}/`);
     }
     store.save(rows[0]!);
     expect(store.get(rows[0]!.id)?.reviewRef).toBe(rows[0]!.reviewRef);
+  });
+
+  it("removes plaintext access codes from existing rows and never writes them", () => {
+    const database = new Database(":memory:");
+    databases.push(database);
+    for (const migration of SHARE_MIGRATIONS.slice(0, 4)) database.exec(migration);
+    database
+      .prepare(`INSERT INTO persistent_shares (
+        id, thread_id, title, mode, tunnel_mode, public_url, access_code, access_code_salt, access_code_hash, started_at
+      ) VALUES ('share_old', 'thr_old', 'Old', 'view', 'custom', 'https://x.test/s/share_old/', 'synthetic-code', ?, ?, 100)`)
+      .run(Buffer.from("salt"), Buffer.from("hash"));
+    for (const migration of SHARE_MIGRATIONS.slice(4)) database.exec(migration);
+    const store = createShareStore(database);
+    store.save(persistentShare());
+    store.updateCredentials("share_old", { salt: Buffer.from("salt2"), hash: Buffer.from("hash2") });
+
+    const codes = database.prepare(`SELECT access_code FROM persistent_shares`).all();
+    expect(codes).toEqual([{ access_code: "" }, { access_code: "" }]);
+    const dump = JSON.stringify(database.prepare(`SELECT * FROM persistent_shares`).all());
+    expect(dump).not.toContain("synthetic-code");
+    expect(store.get("share_old")?.accessCredentials).toEqual({
+      salt: Buffer.from("salt2"),
+      hash: Buffer.from("hash2"),
+    });
   });
 });

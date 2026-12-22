@@ -21,6 +21,10 @@ export const SHARE_MIGRATIONS = [
     ON persistent_shares (started_at DESC)`,
   `ALTER TABLE persistent_shares ADD COLUMN review_ref TEXT NOT NULL DEFAULT ''`,
   `UPDATE persistent_shares SET review_ref = 'review_' || lower(hex(randomblob(32))) WHERE mode = 'review'`,
+  // The access code is stored only as a salted hash. Older versions also kept
+  // the plaintext code; this removes it from existing rows. The column stays
+  // because SQLite cannot drop a NOT NULL column without a table rebuild.
+  `UPDATE persistent_shares SET access_code = ''`,
 ] as const;
 
 export interface PersistentShare {
@@ -30,7 +34,6 @@ export interface PersistentShare {
   mode: ShareMode;
   tunnelMode: TunnelMode;
   publicUrl: string;
-  accessCode: string;
   accessCredentials: GuestAccessCredentials;
   previewUrl: string | null;
   startedAt: number;
@@ -45,7 +48,6 @@ interface PersistentShareRow {
   mode: ShareMode;
   tunnel_mode: TunnelMode;
   public_url: string;
-  access_code: string;
   access_code_salt: Buffer;
   access_code_hash: Buffer;
   preview_url: string | null;
@@ -62,7 +64,6 @@ function fromRow(row: PersistentShareRow): PersistentShare {
     mode: row.mode,
     tunnelMode: row.tunnel_mode,
     publicUrl: row.public_url,
-    accessCode: row.access_code,
     accessCredentials: {
       salt: Buffer.from(row.access_code_salt),
       hash: Buffer.from(row.access_code_hash),
@@ -79,14 +80,14 @@ export function createShareStore(database: Database.Database) {
     INSERT INTO persistent_shares (
       id, thread_id, title, mode, tunnel_mode, public_url, access_code,
       access_code_salt, access_code_hash, preview_url, started_at, expires_at, review_ref
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       thread_id = excluded.thread_id,
       title = excluded.title,
       mode = excluded.mode,
       tunnel_mode = excluded.tunnel_mode,
       public_url = excluded.public_url,
-      access_code = excluded.access_code,
+      access_code = '',
       access_code_salt = excluded.access_code_salt,
       access_code_hash = excluded.access_code_hash,
       preview_url = excluded.preview_url,
@@ -106,6 +107,11 @@ export function createShareStore(database: Database.Database) {
   const updatePublicUrl = database.prepare(`
     UPDATE persistent_shares SET public_url = ? WHERE id = ?
   `);
+  const updateCredentials = database.prepare(`
+    UPDATE persistent_shares
+    SET access_code = '', access_code_salt = ?, access_code_hash = ?
+    WHERE id = ?
+  `);
   const remove = database.prepare(`DELETE FROM persistent_shares WHERE id = ?`);
   const removeExpired = database.prepare(`
     DELETE FROM persistent_shares
@@ -121,7 +127,6 @@ export function createShareStore(database: Database.Database) {
         share.mode,
         share.tunnelMode,
         share.publicUrl,
-        share.accessCode,
         share.accessCredentials.salt,
         share.accessCredentials.hash,
         share.previewUrl,
@@ -143,6 +148,9 @@ export function createShareStore(database: Database.Database) {
     },
     updatePublicUrl(id: string, publicUrl: string): void {
       updatePublicUrl.run(publicUrl, id);
+    },
+    updateCredentials(id: string, credentials: GuestAccessCredentials): void {
+      updateCredentials.run(credentials.salt, credentials.hash, id);
     },
     delete(id: string): boolean {
       return remove.run(id).changes > 0;

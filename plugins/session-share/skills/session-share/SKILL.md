@@ -10,9 +10,10 @@ Use `bb session-share` only when the owner intentionally asks to share or revoke
 - `bb session-share start [<thread-id>] [--minutes N|0] [--mode view|review] [--tunnel quick|custom]`
 - `bb session-share list`
 - `bb session-share status [<thread-id>]`
+- `bb session-share rotate [<thread-id>]`
 - `bb session-share stop [<thread-id>]`
 
-The thread defaults to the current thread. CLI defaults remain View, Quick and 60 minutes. Zero minutes means Until revoked. Output contains the URL and access code. Treat access codes as secrets and send them only to the intended recipient.
+The thread defaults to the current thread. CLI defaults remain View, Quick and 60 minutes. Zero minutes means Until revoked. `start` and `rotate` print the access code once; it is stored only as a hash, so `list` and `status` cannot show it. Use `rotate` for a lost code or a locked link; it signs out current guests. Treat access codes as secrets and send them only to the intended recipient.
 
 Set the existing `cloudflaredPath`, `viewerPort`, `customHostname` and secret `tunnelToken` in native Configuration. Session Share does not install cloudflared or change ingress. Never route a tunnel to the BB server.
 
