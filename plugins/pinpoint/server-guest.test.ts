@@ -323,6 +323,30 @@ describe("guest caller and pass boundary", () => {
     expect((await h.rows()).find((row) => row.annotation.id === rowA.captureId)!.annotation.comment).toBe("Review A secret");
   });
 
+  it("hides one review's guest replies on an owner row from other reviews, but not from the owner", async () => {
+    const h = await host();
+    const owner = rpcContract.capture.output.parse(await h.behavior.callRpc("capture", { threadId: scope.threadId, url: scope.url, comment: "Owner feedback" }));
+    const a = await issue(h);
+    const b = await issue(h);
+    const inA = { ...scope, reviewRef: a.reviewRef, pass: a.pass };
+    const inB = { ...scope, reviewRef: b.reviewRef, pass: b.pass };
+    await h.behavior.callRpc("replyGuest", { ...inA, id: owner.captureId, text: "Review A reply" });
+    const view = async (review: typeof inA) => rpcContract.listGuest.output.parse(await h.behavior.callRpc("listGuest", review)).rows;
+    const [rowA] = await view(inA);
+    expect(rowA!.annotation.thread.map((message) => message.content)).toEqual(["Review A reply"]);
+    expect(rowA!.guestPending).toBe(true);
+    const [rowB] = await view(inB);
+    expect(rowB!.annotation.comment).toBe("Owner feedback");
+    expect(rowB!.annotation.thread).toEqual([]);
+    expect(rowB!.guestPending).toBe(false);
+    expect(JSON.stringify(await view(inB))).not.toContain("Review A reply");
+    expect(await h.behavior.callRpc("screenshotGuest", { ...inB, id: owner.captureId, kind: "element" })).toEqual({ shot: null });
+    await expect(h.behavior.callRpc("deleteGuest", { ...inB, id: owner.captureId })).rejects.toThrow();
+    const ownerRow = (await h.rows())[0]!;
+    expect(ownerRow.annotation.thread.map((message) => message.content)).toEqual(["Review A reply"]);
+    expect(ownerRow.annotation.thread[0]).toMatchObject({ guest: true, guestReviewRef: a.reviewRef });
+  });
+
   it("requires a pass from Session Share once legacy passless calls are off", async () => {
     const h = await host();
     guestPassPolicy.allowMissingPass = false;

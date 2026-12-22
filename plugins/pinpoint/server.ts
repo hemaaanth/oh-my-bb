@@ -1410,8 +1410,15 @@ export default async function plugin(bb: BbPluginApi) {
     return row.review_state === "open" && source?.pendingOwnerDispatch === true &&
       source.reviewRef === actor.reviewRef && source.participantRef === actor.participantRef;
   }
+  // A guest sees only guest replies from its own review. Older replies without a
+  // review fall back to the row's review, so replies on owner rows stay hidden.
+  function guestThreadFor(annotation: AfsAnnotation, actor: GuestActor): AfsAnnotation {
+    const rowReview = annotation.pinpoint.guestReview?.reviewRef;
+    const thread = annotation.thread.filter((message) => !message.guest || (message.guestReviewRef ?? rowReview) === actor.reviewRef);
+    return thread.length === annotation.thread.length ? annotation : { ...annotation, thread };
+  }
   function toGuestOut(row: DbRow, actor: GuestActor, kinds: ScreenshotKind[]): GuestRow {
-    const annotation = annotationFor(row);
+    const annotation = guestThreadFor(annotationFor(row), actor);
     return {
       annotation: publicGuestAnnotationSchema.parse({
         ...annotation,
@@ -2481,7 +2488,7 @@ export default async function plugin(bb: BbPluginApi) {
       await passes.check(context, input);
       const updated = db.transaction(() => {
         const row = guestScopedRow(input, input.id);
-        const annotation = appendThreadMessage(annotationFor(row), "human", input.text, Date.now(), true);
+        const annotation = appendThreadMessage(annotationFor(row), "human", input.text, Date.now(), input.reviewRef);
         return storeWriteAnnotation(db, row, annotation, reviewStateSchema.parse(row.review_state), row.summary);
       })();
       publishChange(updated);

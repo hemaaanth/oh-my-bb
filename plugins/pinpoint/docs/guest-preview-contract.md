@@ -83,7 +83,7 @@ All calls require `isolationVersion: 1`. `scope` below means `{ isolationVersion
 
 A pass is 32 random bytes. Pinpoint stores only its SHA-256 hash. It lasts one hour and is bound to its thread, preview origin and `reviewRef`. Keep it on the Session Share server; never send it to the guest browser. A wrong, expired, replaced or revoked pass, or one used for another thread, origin or review, is refused with `forbidden`. While legacy mode is on (the default in this release), Session Share may still omit `pass`. When legacy mode is off, every guest call needs a pass.
 
-A review sees owner rows and its own guest rows. It cannot list, reply to, delete or read screenshots of another review's guest rows. `navigateLiveTarget` moves the owner's own Pinpoint panel, so it accepts only Session Share and only in legacy mode.
+A review sees owner rows and its own guest rows. It cannot list, reply to, delete or read screenshots of another review's guest rows. Each guest reply records its `reviewRef`. A review sees only its own guest replies, including on shared owner rows; `guestPending` counts only those replies. Older guest replies on owner rows without a `reviewRef` are hidden from every review. Owner views still show every reply. `navigateLiveTarget` moves the owner's own Pinpoint panel, so it accepts only Session Share and only in legacy mode.
 
 | RPC | Input and result |
 | --- | --- |
