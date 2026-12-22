@@ -72,16 +72,22 @@ The consumer's state and mutation endpoints must authenticate the guest, enforce
 
 ### Guest RPCs
 
-Only Session Share may call guest RPCs. Pinpoint reads the server-verified `experimental_caller` and refuses every other caller with `forbidden`, including the BB app, CLI, agents and other plugins. Owner RPCs are unchanged.
+Only Session Share may call guest RPCs. Pinpoint reads the server-verified `experimental_caller` and refuses every other caller with `forbidden`, including the BB app, CLI, agents and other plugins. This also covers the guest page resources: `prepareGuestProxy`, `prepareGuestPickerLibrary`, `publicReviewController` and `publicReviewStyles`. They hold no review state, but only Session Share serves guest pages, so no other caller needs them. Owner RPCs are unchanged.
 
 All calls require `isolationVersion: 1`. `scope` below means `{ isolationVersion: 1, threadId, url, reviewRef, participantRef, pass? }`.
 
 | Pass RPC | Input and result |
 | --- | --- |
-| `issueGuestPass` | `{ threadId, previewOrigin, reviewRef? }`; returns `{ reviewRef, pass, expiresAt }`. Without `reviewRef` it starts a new review. With one it renews that review and replaces its old pass. A review stays bound to its first thread. `previewOrigin` must be a bare `http(s)` origin. |
-| `revokeGuestPass` | `{ reviewRef }`; returns `{ ok: true }`. Deletes the pass and any open screenshot receipts for that review. |
+| `issueGuestPass` | `{ threadId, previewOrigin, reviewRef? }`; returns `{ reviewRef, pass, expiresAt }`. Without `reviewRef` it starts a new review. With one it renews that review and replaces its old pass. `previewOrigin` must be a bare `http(s)` origin and must not be a BB origin (the loopback server or the app URL). Refuses a revoked review, another thread, another preview origin, or a new pass when 256 passes are already active. |
+| `revokeGuestPass` | `{ reviewRef }`; returns `{ ok: true }`. Deletes the pass and marks the review revoked for good. Works for a review that never had a pass. |
 
-A pass is 32 random bytes. Pinpoint stores only its SHA-256 hash. It lasts one hour and is bound to its thread, preview origin and `reviewRef`. Keep it on the Session Share server; never send it to the guest browser. A wrong, expired, replaced or revoked pass, or one used for another thread, origin or review, is refused with `forbidden`. While legacy mode is on (the default in this release), Session Share may still omit `pass`. When legacy mode is off, every guest call needs a pass.
+A pass is 32 random bytes. Pinpoint stores only its SHA-256 hash. It lasts one hour. Keep it on the Session Share server; never send it to the guest browser. A wrong, expired, replaced or revoked pass, or one used for another thread, origin or review, is refused with `forbidden`.
+
+Pinpoint keeps two records in its database. The review record holds the review's thread, preview origin and revoked marker. It stays after the pass expires or is revoked, so a review can never move to another thread or origin, and a revoked review can never be renewed. The pass record holds only the current pass. Expired passes are deleted when the next pass is issued.
+
+While legacy mode is on (the default in this release), Session Share may omit `pass`, but only for a review that was never issued a pass and was never revoked. A review that has or had a pass always needs a valid one. When legacy mode is off, every guest call needs a pass.
+
+A screenshot upload receipt is bound to the pass that `captureGuest` used. An upload is refused once that pass expires, is replaced by a renewal, or is revoked. `captureGuest` checks its pass again inside the write, after it loads the thread, so a revoke during that wait leaves no row and no receipt.
 
 A review sees owner rows and its own guest rows. It cannot list, reply to, delete or read screenshots of another review's guest rows. Each guest reply records its `reviewRef`. A review sees only its own guest replies, including on shared owner rows; `guestPending` counts only those replies. Older guest replies on owner rows without a `reviewRef` are hidden from every review. Owner views still show every reply. `navigateLiveTarget` moves the owner's own Pinpoint panel, so it accepts only Session Share and only in legacy mode.
 

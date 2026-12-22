@@ -5,6 +5,8 @@
 - Accept guest RPCs only from Session Share. The app, CLI, agents and other plugins get `forbidden`; owner RPCs are unchanged.
 - Add `issueGuestPass` and `revokeGuestPass`. A pass is random, stored hashed, lasts one hour and is bound to its thread, preview origin and review. Guest RPCs accept an optional `pass` and refuse a wrong, expired or revoked one. Passless Session Share calls still work in legacy mode.
 - Keep each review's guest rows, and its guest replies on owner rows, away from other reviews. Limit `navigateLiveTarget`, which moves the owner's panel, to legacy Session Share calls.
+- Store guest reviews and passes in the Pinpoint database. A review stays bound to its thread and preview origin, a revoked review cannot be renewed, and a review that had a pass cannot fall back to passless calls. Refuse BB origins, cap active passes at 256, and end screenshot receipts with the pass that issued them.
+- Accept the guest page resource RPCs only from Session Share.
 
 - Remove the sidebar rail page. Open the setup guide in a dialog from settings or the thread panel.
 
