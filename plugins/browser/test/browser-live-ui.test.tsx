@@ -324,6 +324,39 @@ it("streams frames over one socket, sends keys and drops files as chunks", async
   await reply("drop-end");
   expect(socket.sent.some(m => m.type === "drop-cancel")).toBe(false);
 });
+it("keeps one stream move in flight, merges the rest and never holds a click behind them", async () => {
+  streamGlobals();
+  const { slot } = panel({ stream: true });
+  const socket = await control(slot);
+  const img = await slot.findByAltText("Browser page");
+  vi.spyOn(img, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 10, 360, 225));
+  const mouse = (type: string, x: number, buttons: number, button = -1) => {
+    const event = new MouseEvent("pointer" + type, { bubbles: true, clientX: x, clientY: 60, buttons, button });
+    fireEvent(img, Object.assign(event, { isPrimary: true, pointerType: "mouse", pointerId: 1 }));
+  };
+  const inputs = () => socket.sent.filter(m => m.type === "input");
+  const answer = async () => { for (const m of inputs()) await socket.push({ type: "result", seq: m.seq, ok: true }); };
+  // A 120 Hz screen fires many hovers while the page takes one.
+  for (let x = 10; x <= 50; x++) mouse("move", x, 0);
+  expect(inputs()).toHaveLength(1);
+  mouse("down", 50, 1, 0);
+  expect(inputs().map(m => m.action)).toMatchObject([
+    { event: "move", x: 40, buttons: 0 }, { event: "move", x: 200, buttons: 0 }, { event: "down", x: 200 },
+  ]);
+  expect(inputs()[1]!.action).not.toHaveProperty("trail");
+  await answer();
+  // A drag keeps every point it skipped in the trail.
+  for (let x = 51; x <= 60; x++) mouse("move", x, 1);
+  expect(inputs()).toHaveLength(4);
+  await socket.push({ type: "result", seq: inputs()[3]!.seq, ok: true });
+  mouse("up", 60, 0, 0);
+  expect(inputs().slice(3).map(m => m.action)).toMatchObject([
+    { event: "move", x: 204, buttons: 1 },
+    { event: "move", x: 240, buttons: 1, trail: Array.from({ length: 8 }, (_, i) => ({ x: (52 + i) * 4, y: 200 })) },
+    { event: "up", x: 240 },
+  ]);
+  await answer();
+});
 it("refuses a dropped folder and falls back to polling when the stream never starts", async () => {
   streamGlobals();
   const { slot } = panel({ stream: true });

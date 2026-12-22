@@ -1796,6 +1796,44 @@ describe("native cookie merge", () => {
   });
 });
 
+describe("thread window worker failures", () => {
+  // Run the shipped worker with an in-memory protocol peer. `failing` is the method that errors.
+  async function page(failing: string) {
+    const source = await readFile(script, "utf8");
+    const worker = source.match(/const THREAD_CDP = String.raw`([\s\S]*?)`;/)![1];
+    let stderr = "", status = 0;
+    class Peer {
+      onopen?: () => void;
+      onmessage?: (event: { data: string }) => void;
+      constructor() { queueMicrotask(() => this.onopen?.()); }
+      close() {}
+      send(message: string) {
+        const { id, method } = JSON.parse(message);
+        const result = method === "Target.getTargets" ? { targetInfos: [{ targetId: "T1", type: "page", url: "https://a.example" }] }
+          : method === "Browser.getWindowForTarget" ? { windowId: 7 } : {};
+        const error = method === failing ? { message: "Execution context was destroyed." } : undefined;
+        queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ id, result, error }) }));
+      }
+    }
+    const input = { port: 12345, op: "page", targetId: "T1", argv: ["observe"], operations: "unused", record: { browserKey: "/mock", windowId: 7, tabOrder: ["T1"] } };
+    await runInNewContext(worker, {
+      require: () => ({ readFileSync: () => JSON.stringify(input) }),
+      fetch: async () => ({ json: async () => ({ webSocketDebuggerUrl: "ws://127.0.0.1:12345/mock" }) }),
+      WebSocket: Peer, URL, setTimeout, clearTimeout,
+      process: { stdout: { write: () => {} }, stderr: { write: (text: string) => { stderr += text; } }, exit: (code: number) => { status = code; } },
+    });
+    return { stderr, status };
+  }
+
+  it("blames the window only for window steps", async () => {
+    expect(await page("Target.getTargets")).toEqual({ status: 1, stderr: "Browser window operation failed: Target.getTargets" });
+  });
+
+  it("blames the page for a failure after the window checks pass", async () => {
+    expect(await page("Target.attachToTarget")).toEqual({ status: 1, stderr: "Page operation failed: Target.attachToTarget" });
+  });
+});
+
 describe("guarded native actions", () => {
   it("reports an uncertain evaluation without replaying the action or leaking protocol details", async () => {
     const source = await readFile(script, "utf8");

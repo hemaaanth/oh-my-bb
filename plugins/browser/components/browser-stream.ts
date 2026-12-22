@@ -4,6 +4,23 @@ import type { Frame, Send } from "./browser-page";
 
 export const DROP_FILES = 16, DROP_FILE_LIMIT = 100 * 1024 * 1024, DROP_CHUNK = 256 * 1024;
 const hover = (action: ViewerAction) => action.type === "pointer" && action.event === "move" && action.buttons === 0;
+const move = (action?: ViewerAction) => action?.type === "pointer" && action.event === "move";
+
+// Put a newer move or scroll into an older one that has not been sent yet.
+// A drag keeps the older point in its trail. A hover needs only the newest point.
+export function mergeAction(older: ViewerAction, newer: ViewerAction) {
+  if (older.type === "scroll" && newer.type === "scroll" && older.current === newer.current && older.document === newer.document) {
+    older.deltaY = Math.max(-1000, Math.min(1000, older.deltaY + newer.deltaY));
+    return true;
+  }
+  if (older.type !== "pointer" || newer.type !== "pointer" || !move(older) || !move(newer) || older.current !== newer.current ||
+    older.document !== newer.document || older.buttons !== newer.buttons || older.modifiers !== newer.modifiers) return false;
+  let trail = newer.buttons ? [...older.trail ?? [], { x: older.x, y: older.y }, ...newer.trail ?? []] : [];
+  while (trail.length > 63) trail = trail.filter((_, i) => i % 2 === 0);
+  Object.assign(older, newer);
+  if (trail.length) older.trail = trail; else delete older.trail;
+  return true;
+}
 type Result = { ok: boolean; error?: string; };
 export type Drop = (files: File[], at: { x: number; y: number; current: string; document: string; }) => Promise<void>;
 export type DropProgress = { done: number; total: number; } | undefined;
@@ -16,7 +33,9 @@ function base64(bytes: Uint8Array) {
   return btoa(text);
 }
 
-// A live screencast over one socket. Input goes out at once and is never replayed.
+// A live screencast over one socket. Input is never replayed. Clicks and keys go
+// out at once. Moves and scrolls keep one in flight and merge the rest, because
+// the screen can fire them faster than the page takes them.
 // `failed` means the socket closed before the first frame; use polling instead.
 export function useStream(token?: string) {
   const [frame, setFrame] = useState<Frame>(), [error, setError] = useState(""), [failed, setFailed] = useState(false);
@@ -33,6 +52,9 @@ export function useStream(token?: string) {
     const waiting = new Map<number, { action?: ViewerAction; done?: (result: Result) => void; }>();
     let seq = 0, closed = false, shown = false, dropping = false, image: Omit<Frame, "tabs" | "dialog"> | undefined, size = "";
     let meta: Pick<Frame, "tabs" | "dialog" | "current"> | undefined, idle: ReturnType<typeof Promise.withResolvers<void>> | undefined;
+    let held: ViewerAction | undefined;
+    const merging = (action?: ViewerAction) => move(action) || action?.type === "scroll";
+    const moving = () => [...waiting.values()].some(entry => merging(entry.action));
     const post = (message: object) => { if (!closed && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message)); };
     const show = () => {
       if (closed || !meta || !meta.tabs.some(tab => tab.id === meta!.current)) return;
@@ -45,14 +67,16 @@ export function useStream(token?: string) {
       if (closed) return;
       closed = true;
       for (const entry of waiting.values()) entry.done?.({ ok: false, error: reason });
-      const lost = [...waiting.values()].some(entry => entry.action && !hover(entry.action));
-      waiting.clear(); idle?.reject(Error(reason));
+      const lost = [...waiting.values()].some(entry => entry.action && !hover(entry.action)) || !!held && !hover(held);
+      waiting.clear(); held = undefined; idle?.reject(Error(reason));
       try { socket.close(); } catch { }
       if (!shown) { setFailed(true); return; }
       setFrame(undefined);
       setError(lost ? "Input stopped. Check the page before trying again." : reason || "Can’t reach this page.");
     };
-    const settle = () => { if (idle && ![...waiting.values()].some(entry => entry.action)) { idle.resolve(); idle = undefined; } };
+    const settle = () => { if (idle && !held && ![...waiting.values()].some(entry => entry.action)) { idle.resolve(); idle = undefined; } };
+    const input = (action: ViewerAction) => request({ type: "input", action }, { action });
+    const release = () => { if (held) { const action = held; held = undefined; input(action); } };
     const request = (message: object, entry: { action?: ViewerAction; done?: (result: Result) => void; }) => {
       const id = ++seq;
       waiting.set(id, entry);
@@ -75,6 +99,7 @@ export function useStream(token?: string) {
         entry.done?.(message);
         // A press, release or keystroke that failed must never be followed blindly.
         if (!message.ok && entry.action && !hover(entry.action)) return stop("Input stopped. Check the page before trying again.");
+        if (!moving()) release();
         return settle();
       }
       if (message.type !== "frame" || !message.data || !message.document || !(message.width > 0) || !(message.height > 0)) return;
@@ -100,10 +125,14 @@ export function useStream(token?: string) {
           }).then(response => { if (!response.ok) throw Error(); }).catch(() => stop("Input stopped. Check the page before trying again."));
           return;
         }
-        request({ type: "input", action }, { action });
+        if (!merging(action)) { release(); return input(action); }
+        if (held && mergeAction(held, action)) return;
+        release();
+        if (moving()) held = action;
+        else input(action);
       },
       flush: () => {
-        if (closed || ![...waiting.values()].some(entry => entry.action)) return Promise.resolve();
+        if (closed || !held && ![...waiting.values()].some(entry => entry.action)) return Promise.resolve();
         idle ??= Promise.withResolvers<void>();
         return idle.promise;
       },

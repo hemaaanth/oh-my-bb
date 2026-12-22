@@ -2630,7 +2630,7 @@ function withThreadLock(identity, action) {
 // identity is checked first.
 const THREAD_CDP = String.raw`
 const fs = require('node:fs');
-let step = 'connect';
+let step = 'connect', scope = 'Browser window';
 (async () => {
  const input = JSON.parse(fs.readFileSync(0, 'utf8'));
  const version = await (await fetch('http://127.0.0.1:' + input.port + '/json/version')).json();
@@ -2746,6 +2746,8 @@ let step = 'connect';
    if(input.viewerSelection && owned.some(t=>t.targetId===input.viewerSelection))input.targetId=input.viewerSelection;
    if (!owned.some(t => t.targetId === input.targetId)) throw Error('Target does not belong to this thread');
    if(input.dialog?.targetId!==input.targetId)input.dialog=null;
+   // The window is fine from here on. A failure belongs to the page.
+   scope = 'Page';
    const session = (await call('Target.attachToTarget', {targetId:input.targetId, flatten:true})).sessionId;
    try {
      const {pageOperation} = await import(input.operations);
@@ -2827,14 +2829,20 @@ let step = 'connect';
    await call('Target.closeTarget', {targetId:input.targetId});
  }
  ws.close(); process.stdout.write(JSON.stringify(output));
-})().catch(error => { process.stderr.write('Browser window operation failed: ' + step + (/deadline/.test(error.message) ? ' (deadline)' : '')); process.exit(1); });
+})().catch(error => { process.stderr.write(scope + ' operation failed: ' + step + (/deadline/.test(error.message) ? ' (deadline)' : '')); process.exit(1); });
 `;
 function threadCdp(identity, browser, op, extra = {}) {
   const result = spawnSync(nodeRuntime(), ["-e", THREAD_CDP], {
     input: JSON.stringify({ port: browser.port, op, record: readThreadRecord(identity), privateDisplay:browser.placement==="private" && (!identity.shared || (op==="ensure" || op==="new") && !sharedNativeHandoff(identity)), ...extra }),
     encoding: "utf8", timeout: 20_000, maxBuffer: op === 'page' ? 8 * 1024 * 1024 : 1024 * 1024,
   });
-  if (result.status !== 0) fail(`could not manage this thread's browser window (${firstLine(result.stderr) || op + " timed out"}); no other window was selected`);
+  const reason = firstLine(result.stderr);
+  // The page failed, not the window. A redirect during the step is the usual cause.
+  if (result.status !== 0 && reason.startsWith("Page operation failed: ")) {
+    const detail = reason.slice("Page operation failed: ".length);
+    fail(`page operation failed (${detail})${detail.includes("observe") ? "" : "; the page may have changed, so observe before retrying"}`);
+  }
+  if (result.status !== 0) fail(`could not manage this thread's browser window (${reason || op + " timed out"}); no other window was selected`);
   try { return JSON.parse(result.stdout); } catch { fail("invalid browser window response"); }
 }
 function ensureNativeGroup(identity, browser) {
