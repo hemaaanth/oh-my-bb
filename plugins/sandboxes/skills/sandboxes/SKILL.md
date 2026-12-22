@@ -83,7 +83,7 @@ bb sandbox upgrade-status <job-id>
 ```
 
 `upgrade` rebuilds the image with Docker/Buildx on this BB server using the saved optional contents and the latest Claude Code,
-Codex, OMP, FX, Pi, Prime Agent, pinned ACP adapters, and this server's bb when the active image is behind,
+Codex, OMP, FX, Pi, Prime Agent, the Antigravity CLI (`agy`), pinned ACP adapters, and this server's bb when the active image is behind,
 registers and activates it, verifies new machines will boot it, then heals the
 harnesses on every live native machine in place (waking and re-sleeping those
 asleep). Build duration depends on selected tools, Docker cache and network. The job continues on the server after the CLI returns. Use

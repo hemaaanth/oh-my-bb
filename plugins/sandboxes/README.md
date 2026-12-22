@@ -466,6 +466,7 @@ daemon is installed from npm at the server's own version through the
 `BB_APP_VERSION` build argument.
 
 The image includes bb, OMP, Claude Code, Codex CLI, FX, Pi, Prime Agent,
+the Antigravity CLI (`agy`),
 `fx-acp`, `nanocodex-acp`, `prime-agent-acp`, Node 22, Bun, Deno, Go,
 Rust, Java, Python/uv, Git/GitHub CLI, compilers, database clients, common
 debugging tools, Docker CE with compose and buildx, nix with devbox, direnv and
@@ -488,7 +489,8 @@ in a verified native VM snapshot. Freestyle uses its portable launch bootstrap.
 ## Upgrading harnesses and bb
 
 One command brings the image and every live native sandbox up to the latest
-Claude Code, Codex CLI, OMP, FX, Pi, Prime Agent, and the three ACP adapters,
+Claude Code, Codex CLI, OMP, FX, Pi, Prime Agent, the Antigravity CLI, and the
+three ACP adapters,
 and to the bb version this server runs:
 
 ```bash
@@ -528,6 +530,13 @@ Pi and Prime Agent have explicit version pins in `install-gateway-harnesses.sh`.
 Prime's release archive is checked against `SHA256SUMS`; the Bookworm image
 has glibc 2.36 (Prime requires at least 2.35). All adapters come from one
 immutable `ADAPTERS_REF` in the public `hemaaanth/oh-my-bb` repository.
+
+The Antigravity CLI is pinned the same way. Google publishes no checksum file,
+so the installer reads the SHA-256 digest GitHub records for the release asset
+and refuses a tarball that does not match. Each sandbox needs its own sign-in:
+run `agy login --no-browser` in a sandbox terminal once. Google's terms forbid
+proxying Antigravity's sign-in, so `agy` runs directly and never goes through
+the Model Gateway.
 The pinned commit must contain all three adapters. `BB_SANDBOX_ADAPTERS_REF` can supply that commit
 to the upgrade resolver; the local build uses the same adapter ref.
 Image labels track the adapter executable SHA-256, separately from the

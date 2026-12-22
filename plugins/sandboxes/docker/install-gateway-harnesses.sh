@@ -9,6 +9,7 @@ else
 fi
 PI_VERSION="${PI_VERSION:-1.7.0}"
 PRIME_AGENT_VERSION="${PRIME_AGENT_VERSION:-0.10.5}"
+AGY_VERSION="${AGY_VERSION:-1.6.1}"
 # Release owner supplies the commit containing all three adapters before rollout.
 ADAPTERS_REF="${ADAPTERS_REF:-767333e2c1f8f87154e1c64c8928bdf87d8d0d95}"
 P="${BB_HARNESS_PREFIX:-/usr/local}"
@@ -33,8 +34,8 @@ if [ "$(prime-agent --version 2>/dev/null | awk '{print $NF; exit}')" != "$PRIME
     echo 'Prime Agent requires glibc >= 2.35' >&2; exit 1;
   }
   case "$(uname -m)" in
-    x86_64) arch=x64 ;;
-    aarch64|arm64) arch=arm64 ;;
+    x86_64) arch=x64; sum="${AGY_SHA256_X64:-}" ;;
+    aarch64|arm64) arch=arm64; sum="${AGY_SHA256_ARM64:-}" ;;
     *) echo 'Unsupported Prime Agent architecture' >&2; exit 1 ;;
   esac
   asset="prime-agent-$PRIME_AGENT_VERSION-linux-$arch.tar.gz"
@@ -92,3 +93,41 @@ for name in fx-acp nanocodex-acp prime-agent-acp; do
   esac
   [ -z "$expected" ] || printf '%s  %s\n' "$expected" "$(command -v "$name")" | sha256sum --check --status
 done
+
+# Antigravity runs as Google's own unmodified CLI (agy acp), like Claude Code.
+# Its terms forbid proxying its sign-in, so it never goes through the gateway.
+if bb_image_has agy; then
+if [ "$(agy --version 2>/dev/null | awk '{print $NF; exit}')" != "$AGY_VERSION" ]; then
+  case "$(uname -m)" in
+    x86_64) arch=x64; sum="${AGY_SHA256_X64:-}" ;;
+    aarch64|arm64) arch=arm64; sum="${AGY_SHA256_ARM64:-}" ;;
+    *) echo 'Unsupported Antigravity CLI architecture' >&2; exit 1 ;;
+  esac
+  printf '%s' "$AGY_VERSION" | grep -Eq '^[0-9]+[.][0-9]+[.][0-9]+$' || {
+    echo "Refusing unexpected Antigravity CLI version $AGY_VERSION" >&2; exit 1;
+  }
+  asset="agy_cli_linux_$arch.tar.gz"
+  repo="google-antigravity/antigravity-cli"
+  # Google publishes no checksum file. GitHub records each asset's SHA-256.
+  # The plugin passes it in, because anonymous GitHub API calls share one
+  # 60/hour limit per egress IP. Read it here only for a plain image build.
+  if [ -z "$sum" ]; then
+    curl -fsSL --retry 5 -H 'Accept: application/vnd.github+json' \
+      "https://api.github.com/repos/$repo/releases/tags/$AGY_VERSION" -o "$work/agy-release.json"
+    sum="$(node -e '
+      const release = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
+      const digest = release.assets?.find(asset => asset.name === process.argv[2])?.digest ?? "";
+      if (/^sha256:[0-9a-f]{64}$/.test(digest)) console.log(digest.slice(7));
+    ' "$work/agy-release.json" "$asset")"
+  fi
+  printf '%s' "$sum" | grep -Eq '^[0-9a-f]{64}$' || { echo "No Antigravity CLI checksum for $asset" >&2; exit 1; }
+  curl -fsSL --retry 5 "https://github.com/$repo/releases/download/$AGY_VERSION/$asset" -o "$work/$asset"
+  printf '%s  %s\n' "$sum" "$work/$asset" | sha256sum --check --status
+  mkdir "$work/agy"
+  tar -xzf "$work/$asset" -C "$work/agy" antigravity
+  rm -f "$work/$asset"
+  chmod 755 "$work/agy/antigravity"
+  mv -f "$work/agy/antigravity" "$P/bin/antigravity"
+  ln -sf antigravity "$P/bin/agy"
+fi
+fi

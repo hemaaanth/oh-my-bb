@@ -45,6 +45,13 @@ export const imageTools = [
     "requires": []
   },
   {
+    "id": "agy",
+    "label": "Antigravity CLI",
+    "category": "Agent CLIs",
+    "defaultEnabled": true,
+    "requires": []
+  },
+  {
     "id": "fx-acp",
     "label": "FX ACP",
     "category": "Agent CLIs",
@@ -358,7 +365,7 @@ export const imageTools = [
     "requires": []
   }
 ] as const;
-export const imageToolIds = ["omp", "claude-code", "codex", "fx", "pi", "prime-agent", "fx-acp", "nanocodex-acp", "prime-agent-acp", "python", "go", "rust", "java", "bun", "deno", "pnpm", "docker", "mise", "nix", "devbox", "direnv", "process-compose", "aws", "kubectl", "helm", "doppler", "duckdb", "op", "clickhouse", "postgresql", "redis", "sqlite", "freeze", "vhs", "cua", "build-tools", "clang", "cmake", "ninja", "gdb", "protobuf", "fzf", "shellcheck", "strace", "tmux", "vim", "zsh", "goldsky", "hubspot"] as const;
+export const imageToolIds = ["omp", "claude-code", "codex", "fx", "pi", "prime-agent", "agy", "fx-acp", "nanocodex-acp", "prime-agent-acp", "python", "go", "rust", "java", "bun", "deno", "pnpm", "docker", "mise", "nix", "devbox", "direnv", "process-compose", "aws", "kubectl", "helm", "doppler", "duckdb", "op", "clickhouse", "postgresql", "redis", "sqlite", "freeze", "vhs", "cua", "build-tools", "clang", "cmake", "ninja", "gdb", "protobuf", "fzf", "shellcheck", "strace", "tmux", "vim", "zsh", "goldsky", "hubspot"] as const;
 export const defaultImageTools: Array<(typeof imageToolIds)[number]> = imageTools.filter(tool => tool.defaultEnabled).map(tool => tool.id);
 export const selectedImageToolsSchema = z.array(z.enum(imageToolIds)).max(imageToolIds.length).refine(ids => new Set(ids).size === ids.length, "Duplicate image tool");
 export function normalizeImageTools(ids: readonly string[]): Array<(typeof imageToolIds)[number]> {

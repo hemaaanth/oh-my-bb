@@ -24,13 +24,13 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { gzipSync } from "node:zlib";
 import { stripVTControlCharacters } from "node:util";
-import { adaptersRef, latestHarnessVersions } from "./upgrade-sources.js";
+import { adaptersRef, agyDigests, latestHarnessVersions, type AgyDigests } from "./upgrade-sources.js";
 import { executorRunner, gatewaySetupOnHost, reconcileGatewaySetup, outputTail, type GatewaySetupResult } from "./gateway-setup.js";
 import type { BbPluginApi, MachineExecutor } from "@get-bb/plugin-sdk";
 import type { SandboxImageProvider } from "./config.js";
 import type { NativeIdleSuspendHolds } from "./provider/idle-suspend.js";
 
-export const harnessNames = ["claude-code", "codex", "omp", "fx", "pi", "prime-agent", "fx-acp", "nanocodex-acp", "prime-agent-acp"] as const;
+export const harnessNames = ["claude-code", "codex", "omp", "fx", "pi", "prime-agent", "agy", "fx-acp", "nanocodex-acp", "prime-agent-acp"] as const;
 export type HarnessName = (typeof harnessNames)[number];
 export type HarnessVersions = Record<HarnessName, string>;
 
@@ -41,6 +41,7 @@ const harnessLabels: Record<HarnessName, string> = {
   fx: "FX",
   pi: "Pi",
   "prime-agent": "Prime Agent",
+  agy: "Antigravity CLI",
   "fx-acp": "FX ACP",
   "nanocodex-acp": "nanocodex ACP",
   "prime-agent-acp": "Prime Agent ACP",
@@ -132,6 +133,8 @@ export interface SandboxUpgradeDeps {
   bb: BbPluginApi;
   serverVersion(): Promise<string>;
   latestHarnessVersions(): Promise<HarnessVersions>;
+  /** Antigravity CLI release digests; null lets each machine read them. */
+  agyDigests?(version: string): Promise<AgyDigests | null>;
   /** The active image's build tag and the versions its labels name. */
   activeImage(): Promise<{ tag: string; versions: CarriedVersions } | null>;
   buildImage(input: { tag: string; bbAppVersion: string; harness: HarnessVersions; onLog: (message: string) => void }): Promise<void>;
@@ -224,6 +227,7 @@ const inventory={
   fx:version('fx',v=>v.split(' ').at(-1)),
   pi:version('pi',v=>v.split(' ').at(-1)),
   'prime-agent':version('prime-agent',v=>v.split(' ').at(-1)),
+  agy:version('agy',v=>v.split(/\s+/).at(-1)),
   'fx-acp':digest('fx-acp'),'nanocodex-acp':digest('nanocodex-acp'),'prime-agent-acp':digest('prime-agent-acp')
 };
 console.log('BB-UPGRADE-RESULT '+JSON.stringify(inventory));
@@ -249,12 +253,16 @@ export function hostScriptCommand(script: string): string {
 }
 
 /** Install required harnesses, including binaries absent from older images. */
-export function healScript(target: HarnessVersions, options: { bbApp?: string } = {}): string {
+export function healScript(target: HarnessVersions, options: { bbApp?: string; agy?: AgyDigests | null } = {}): string {
   const gatewayInstaller = readFileSync(new URL("../docker/install-gateway-harnesses.sh", import.meta.url), "utf8");
   for (const name of harnessNames) {
     if (!shellVersion.test(target[name])) {
       throw new Error(`Refusing unexpected ${harnessLabels[name]} version ${JSON.stringify(target[name])}`);
     }
+  }
+  const agy = options.agy ?? null;
+  if (agy !== null && ![agy.x64, agy.arm64].every(digest => /^[0-9a-f]{64}$/u.test(digest))) {
+    throw new Error("Refusing unexpected Antigravity CLI digest");
   }
   const bbApp = options.bbApp;
   if (bbApp !== undefined && !shellVersion.test(bbApp)) {
@@ -362,8 +370,9 @@ if image_tool_enabled fx && [ -n "$fx_arch" ] && [ "$(fxv)" != "$FX_VERSION" ]; 
   fi
   rm -rf "/tmp/$asset" "/tmp/$asset.sha256" /tmp/bb-upgrade-fx
 fi
-BB_HARNESS_PREFIX="$P" PI_VERSION=${target.pi} PRIME_AGENT_VERSION=${target["prime-agent"]} \\
-ADAPTERS_REF='${adaptersRef().replaceAll("'", "'\\''")}' \\
+BB_HARNESS_PREFIX="$P" PI_VERSION=${target.pi} PRIME_AGENT_VERSION=${target["prime-agent"]} AGY_VERSION=${target.agy} \\
+${agy === null ? "" : `AGY_SHA256_X64=${agy.x64} AGY_SHA256_ARM64=${agy.arm64} \\
+`}ADAPTERS_REF='${adaptersRef().replaceAll("'", "'\\''")}' \\
 FX_ACP_SHA256=${target["fx-acp"]} NANOCODEX_ACP_SHA256=${target["nanocodex-acp"]} PRIME_AGENT_ACP_SHA256=${target["prime-agent-acp"]} \\
 bash -c '${gatewayInstaller.replaceAll("'", "'\\''")}' || echo "Gateway harness installation failed" >&2
 npm cache clean --force >/dev/null 2>&1 || true
@@ -393,6 +402,23 @@ export function parseHealResult(output: string): CarriedVersions | null {
   }
 }
 
+/**
+ * The versions an image's labels pin. An image built before a harness existed
+ * has no label for it and never selected it, so that harness is disabled.
+ */
+export function imageHarnessTarget(
+  labels: Record<HarnessName, string | null>,
+  tools: readonly string[],
+): HarnessVersions | null {
+  const target = {} as HarnessVersions;
+  for (const name of harnessNames) {
+    const version = labels[name] ?? (tools.includes(name) ? null : "disabled");
+    if (!version) return null;
+    target[name] = version;
+  }
+  return target;
+}
+
 export interface StartupHarnessPolicy {
   /** null preserves an explicitly customized Dockerfile's installed versions. */
   target: HarnessVersions | null;
@@ -419,8 +445,11 @@ export async function prepareGatewayHarnesses(
     }
   }
   if (target !== null && staleParts(carried, { bb: "", harness: target }, { includeBb: false }).length > 0) {
-    const output = await run(["bash", "-c", healScript(target)]);
-    const stale = staleParts(parseHealResult(output), { bb: "", harness: target }, { includeBb: false });
+    const output = await run(["bash", "-c", healScript(target, { agy: await agyDigests(target.agy) })]);
+    // Antigravity never routes through the gateway, so a failed download of it
+    // must not block a resume; the next upgrade --check still reports it.
+    const stale = staleParts(parseHealResult(output), { bb: "", harness: target }, { includeBb: false })
+      .filter(part => !part.startsWith(`${harnessLabels.agy} `));
     if (stale.length) throw new Error(`Sandbox harness preparation failed: ${stale.join(", ")}${outputTail(output)}`);
   }
   // Plain vendor images do not include the required BB preview supervisor.
@@ -450,6 +479,10 @@ export class SandboxUpgrader {
   private running: string | null = null;
 
   constructor(private readonly deps: SandboxUpgradeDeps) {}
+
+  private agyDigests(version: string): Promise<AgyDigests | null> {
+    return this.deps.agyDigests?.(version) ?? Promise.resolve(null);
+  }
 
   /** Start an upgrade and return its job id; one runs at a time. */
   start(options: SandboxUpgradeOptions = {}): string {
@@ -692,7 +725,7 @@ export class SandboxUpgrader {
           await this.wake(host.id);
         }
       }
-      const output = await this.runOnHost(host.id, healScript(target));
+      const output = await this.runOnHost(host.id, healScript(target, { agy: await this.agyDigests(target.agy) }));
       const versions = parseHealResult(output);
       if (versions === null) {
         return {
@@ -766,7 +799,7 @@ export class SandboxUpgrader {
     let started = false;
     try {
       log(`Healing ${machine.name}`);
-      const run = await legacy.run(machine.id, healScript(target.harness, { bbApp: target.bb }), HEAL_TIMEOUT_MS);
+      const run = await legacy.run(machine.id, healScript(target.harness, { bbApp: target.bb, agy: await this.agyDigests(target.harness.agy) }), HEAL_TIMEOUT_MS);
       started = run.started;
       const versions = parseHealResult(run.output);
       if (versions === null) {

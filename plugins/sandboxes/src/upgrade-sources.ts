@@ -27,6 +27,7 @@ export const harnessImageLabels: Record<HarnessName, string> = {
   fx: "bb.harness.fx",
   pi: "bb.harness.pi",
   "prime-agent": "bb.harness.prime-agent",
+  agy: "bb.harness.agy",
   "fx-acp": "bb.harness.fx-acp",
   "nanocodex-acp": "bb.harness.nanocodex-acp",
   "prime-agent-acp": "bb.harness.prime-agent-acp",
@@ -86,19 +87,51 @@ async function githubLatest(repository: string): Promise<string> {
   return tag.replace(/^v/u, "");
 }
 
+export interface AgyDigests { x64: string; arm64: string }
+
+const agyDigestCache = new Map<string, Promise<AgyDigests>>();
+
+/**
+ * Google publishes no Antigravity CLI checksum file; GitHub records each
+ * release asset's SHA-256. Read it once here, through the signed-in gh, so
+ * sandboxes never call the GitHub API (anonymous calls share one 60/hour
+ * limit per egress IP). null leaves the installer to read it itself.
+ */
+export async function agyDigests(version: string): Promise<AgyDigests | null> {
+  if (!/^[0-9]+[.][0-9]+[.][0-9]+$/u.test(version)) return null;
+  let pending = agyDigestCache.get(version);
+  if (!pending) {
+    pending = (async () => {
+      const out = await gh(["api", `repos/google-antigravity/antigravity-cli/releases/tags/${version}`,
+        "--jq", '.assets[] | "\\(.name) \\(.digest)"']);
+      const digest = (arch: string) => {
+        const line = out.split("\n").find(row => row.startsWith(`agy_cli_linux_${arch}.tar.gz `));
+        const match = /sha256:([0-9a-f]{64})$/u.exec(line?.trim() ?? "");
+        if (!match) throw new Error(`No Antigravity CLI ${version} digest for ${arch}`);
+        return match[1]!;
+      };
+      return { x64: digest("x64"), arm64: digest("arm64") };
+    })();
+    agyDigestCache.set(version, pending);
+    pending.catch(() => agyDigestCache.delete(version));
+  }
+  return pending.catch(() => null);
+}
+
 export async function latestHarnessVersions(): Promise<HarnessVersions> {
-  const [claudeCode, codex, omp, fx, pi, prime, fxAcp, nanocodexAcp, primeAcp] = await Promise.all([
+  const [claudeCode, codex, omp, fx, pi, prime, agy, fxAcp, nanocodexAcp, primeAcp] = await Promise.all([
     npmLatest("@anthropic-ai/claude-code"),
     npmLatest("@openai/codex"),
     githubLatest("can1357/oh-my-pi"),
     githubLatest("vercel-labs/fx"),
     npmLatest("@earendil-works/pi-coding-agent"),
     githubLatest("PrimeIntellect-ai/prime-agent"),
+    githubLatest("google-antigravity/antigravity-cli"),
     adapterDigest("fx-acp"),
     adapterDigest("nanocodex-acp"),
     adapterDigest("prime-agent-acp"),
   ]);
-  return { "claude-code": claudeCode, codex, omp, fx, pi, "prime-agent": prime,
+  return { "claude-code": claudeCode, codex, omp, fx, pi, "prime-agent": prime, agy,
     "fx-acp": fxAcp, "nanocodex-acp": nanocodexAcp, "prime-agent-acp": primeAcp };
 }
 
@@ -143,7 +176,7 @@ export function bundledHarnessVersions(): Promise<HarnessVersions> {
     return {
       "claude-code": pin("CLAUDE_CODE_VERSION"), codex: pin("CODEX_VERSION"),
       omp: pin("OMP_VERSION"), fx: pin("FX_VERSION"), pi: pin("PI_VERSION"),
-      "prime-agent": pin("PRIME_AGENT_VERSION"),
+      "prime-agent": pin("PRIME_AGENT_VERSION"), agy: pin("AGY_VERSION"),
       "fx-acp": fxAcp, "nanocodex-acp": nanocodexAcp, "prime-agent-acp": primeAcp,
     };
   })().catch(error => { bundledVersions = undefined; throw error; });

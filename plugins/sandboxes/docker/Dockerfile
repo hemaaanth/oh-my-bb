@@ -11,7 +11,7 @@ RUN bash /tmp/build-voxl.sh /opt/voxl
 
 FROM node:22-bookworm-slim
 
-ARG BB_IMAGE_TOOLS=omp,claude-code,codex,fx,pi,prime-agent,fx-acp,nanocodex-acp,prime-agent-acp,python,go,rust,java,bun,deno,pnpm,docker,mise,nix,devbox,direnv,process-compose,aws,kubectl,helm,doppler,duckdb,op,clickhouse,postgresql,redis,sqlite,freeze,vhs,cua,build-tools,clang,cmake,ninja,gdb,protobuf,fzf,shellcheck,strace,tmux,vim,zsh
+ARG BB_IMAGE_TOOLS=omp,claude-code,codex,fx,pi,prime-agent,agy,fx-acp,nanocodex-acp,prime-agent-acp,python,go,rust,java,bun,deno,pnpm,docker,mise,nix,devbox,direnv,process-compose,aws,kubectl,helm,doppler,duckdb,op,clickhouse,postgresql,redis,sqlite,freeze,vhs,cua,build-tools,clang,cmake,ninja,gdb,protobuf,fzf,shellcheck,strace,tmux,vim,zsh
 ENV BB_IMAGE_TOOLS="${BB_IMAGE_TOOLS}"
 COPY image-tools.sh /usr/local/lib/bb-sandbox/image-tools.sh
 LABEL bb.image.tools="${BB_IMAGE_TOOLS}"
@@ -82,6 +82,9 @@ ARG CODEX_VERSION=0.172.0
 ARG FX_VERSION=0.0.18
 ARG PI_VERSION=1.7.0
 ARG PRIME_AGENT_VERSION=0.10.5
+ARG AGY_VERSION=1.6.1
+ARG AGY_SHA256_X64=
+ARG AGY_SHA256_ARM64=
 ARG ADAPTERS_REF=767333e2c1f8f87154e1c64c8928bdf87d8d0d95
 ARG FX_ACP_SHA256=
 ARG NANOCODEX_ACP_SHA256=
@@ -140,7 +143,7 @@ RUN chmod 755 /usr/local/bin/bb-sandbox-entrypoint /usr/local/bin/bb-sandbox-pre
 # the host daemon. Only the names that exist get one, so a CLI dropping out of
 # the image cannot break every launch.
 RUN mkdir --parents /opt/bb-agent-shims \
-  && for name in omp claude codex fx; do \
+  && for name in omp claude codex fx agy; do \
        if [ -e "/usr/local/bin/$name" ]; then \
          ln -sf /usr/local/bin/bb-sandbox-agent-shim "/opt/bb-agent-shims/$name"; \
        fi; \
@@ -165,6 +168,7 @@ LABEL bb.harness.omp="${OMP_VERSION}" \
   bb.harness.fx="${FX_VERSION}" \
   bb.harness.pi="${PI_VERSION}" \
   bb.harness.prime-agent="${PRIME_AGENT_VERSION}" \
+  bb.harness.agy="${AGY_VERSION}" \
   bb.harness.fx-acp="${FX_ACP_SHA256}" \
   bb.harness.nanocodex-acp="${NANOCODEX_ACP_SHA256}" \
   bb.harness.prime-agent-acp="${PRIME_AGENT_ACP_SHA256}" \

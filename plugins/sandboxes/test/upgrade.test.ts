@@ -30,6 +30,7 @@ const latest: HarnessVersions = {
   fx: "0.0.11",
   pi: "1.2.0",
   "prime-agent": "0.10.0",
+  agy: "1.6.1",
   ...adapterHashes,
 };
 
@@ -62,6 +63,7 @@ function healPrefix(claudeVersion: string): string {
   fakeBin(prefix, "bb", "0.43.0");
   fakeBin(prefix, "pi", latest.pi);
   fakeBin(prefix, "prime-agent", `prime-agent ${latest["prime-agent"]}`);
+  fakeBin(prefix, "agy", latest.agy);
   for (const name of adapters) fakeBin(prefix, name, name);
   // Records every npm call; `npm install` also "upgrades" claude.
   const npm = join(prefix, "bin", "npm");
@@ -74,8 +76,8 @@ function healPrefix(claudeVersion: string): string {
   return prefix;
 }
 
-function runHeal(prefix: string): string {
-  return execFileSync("bash", ["-c", healScript(latest)], {
+function runHeal(prefix: string, options: Parameters<typeof healScript>[1] = {}): string {
+  return execFileSync("bash", ["-c", healScript(latest, options)], {
     env: { PATH: `${join(prefix, "bin")}:/usr/bin:/bin`, BB_HARNESS_PREFIX: prefix },
     encoding: "utf8",
   });
@@ -97,6 +99,39 @@ describe("heal script", () => {
     const output = runHeal(prefix);
     expect(npmInstalls(prefix)).toEqual([]);
     expect(parseHealResult(output)).toEqual({ bb: "0.43.0", harness: latest, setupRevision: null });
+  });
+
+  it("installs a stale Antigravity CLI only when GitHub's digest matches", () => {
+    for (const [tampered, passed] of [[false, false], [true, false], [false, true]]) {
+      const prefix = healPrefix(latest["claude-code"]);
+      fakeBin(prefix, "agy", "1.5.30");
+      const release = join(prefix, "release");
+      mkdirSync(release);
+      writeFileSync(join(release, "antigravity"), `#!/bin/sh\necho '${latest.agy}'\n`);
+      chmodSync(join(release, "antigravity"), 0o755);
+      execFileSync("tar", ["-czf", join(prefix, "agy.tar.gz"), "-C", release, "antigravity"]);
+      const digest = createHash("sha256").update(readFileSync(join(prefix, "agy.tar.gz"))).digest("hex");
+      const assets = ["x64", "arm64"].map(arch => ({
+        name: `agy_cli_linux_${arch}.tar.gz`, digest: `sha256:${tampered ? "0".repeat(64) : digest}`,
+      }));
+      writeFileSync(join(prefix, "release.json"), JSON.stringify({ assets }));
+      writeFileSync(join(prefix, "bin", "curl"), `#!/bin/sh
+out=; url=
+while [ $# -gt 0 ]; do case "$1" in -o) out=$2; shift ;; https://*) url=$1 ;; esac; shift; done
+echo "$url" >> '${prefix}/curl-calls'
+case "$url" in
+  https://api.github.com/repos/google-antigravity/antigravity-cli/releases/tags/${latest.agy}) cp '${prefix}/release.json' "$out" ;;
+  https://github.com/google-antigravity/antigravity-cli/releases/download/${latest.agy}/agy_cli_linux_*) cp '${prefix}/agy.tar.gz' "$out" ;;
+  *) exit 22 ;;
+esac
+`);
+      chmodSync(join(prefix, "bin", "curl"), 0o755);
+      // A passed digest skips the rate-limited GitHub API call.
+      const output = runHeal(prefix, passed ? { agy: { x64: digest, arm64: digest } } : {});
+      expect(readFileSync(join(prefix, "curl-calls"), "utf8").split("\n").filter(Boolean)).toHaveLength(passed ? 1 : 2);
+      expect(parseHealResult(output)?.harness.agy).toBe(tampered ? "1.5.30" : latest.agy);
+      if (!tampered) expect(execFileSync(join(prefix, "bin", "agy"), { encoding: "utf8" }).trim()).toBe(latest.agy);
+    }
   });
 
   it("installs only the stale harness, into the machine's prefix", () => {
@@ -170,6 +205,7 @@ describe("heal script", () => {
 
   it("refuses versions that could inject shell", () => {
     expect(() => healScript({ ...latest, codex: "1; rm -rf /" })).toThrow(/unexpected Codex CLI/u);
+    expect(() => healScript(latest, { agy: { x64: "0".repeat(64), arm64: "$(reboot)" } })).toThrow(/Antigravity CLI digest/u);
   });
 
   it("parses the marker out of noisy terminal output", () => {
@@ -180,7 +216,7 @@ describe("heal script", () => {
     ).toEqual({
       bb: "0.43.0",
       harness: { "claude-code": "2.1.300", codex: null, omp: "18.4.0", fx: "0.0.11",
-        pi: null, "prime-agent": null, "fx-acp": null, "nanocodex-acp": null, "prime-agent-acp": null },
+        pi: null, "prime-agent": null, agy: null, "fx-acp": null, "nanocodex-acp": null, "prime-agent-acp": null },
       setupRevision: null,
     });
     expect(parseHealResult("no marker")).toBeNull();

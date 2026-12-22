@@ -1,5 +1,11 @@
 # Unreleased
 
+- Install Google's Antigravity CLI (`agy` 1.6.1) in the sandbox image and heal
+  it on live machines. The tarball must match GitHub's recorded SHA-256 digest.
+  Sign in once per sandbox with `agy login --no-browser`. The plugin reads
+  the digest once through `gh` and passes it in, so sandboxes never hit the
+  anonymous GitHub API limit. A failed Antigravity install no longer blocks a
+  resume.
 - Build voxl 0.4.1 with its optimized x264 and allow file drops in controlled
   private Browser sessions. Cancel pending uploads on disconnect. Keep
   shared desktops and read-only viewers closed to file transfers.

@@ -1,4 +1,4 @@
-import { adaptersRef } from "./upgrade-sources.js";
+import { adaptersRef, agyDigests } from "./upgrade-sources.js";
 import type { HarnessVersions } from "./upgrade.js";
 import { spawn } from "node:child_process";
 import { verifiedBrowserArtifact } from "./browser-artifact.js";
@@ -150,6 +150,7 @@ export async function buildAndPushSandboxImage(
   // Layer cache lives in the registry next to the image, so a fresh builder
   // (a new sandbox, CI machine, or host) reuses unchanged layers.
   const cacheRef = `${repository}:buildcache-${input.platform.replaceAll("/", "-")}`;
+  const agy = input.harness ? await agyDigests(input.harness.agy) : null;
   const buildArgs = (exportCache: boolean) =>
     [
       "buildx",
@@ -162,9 +163,10 @@ export async function buildAndPushSandboxImage(
       "--build-arg", `BROWSER_INPUTS_SHA256=${browser.inputsSha256}`,
       "--build-arg", `BROWSER_ARCHIVE_SHA256=${browser.archiveSha256}`,
       "--build-arg", `ADAPTERS_REF=${adapterRef}`,
+      ...(agy === null ? [] : ["--build-arg", `AGY_SHA256_X64=${agy.x64}`, "--build-arg", `AGY_SHA256_ARM64=${agy.arm64}`]),
       ...Object.entries(input.harness ?? {}).flatMap(([name, version]) => {
         if (!/^[0-9A-Za-z][0-9A-Za-z.+-]*$/u.test(version)) throw new Error("Invalid harness version");
-        const arg = ({ "claude-code": "CLAUDE_CODE_VERSION", codex: "CODEX_VERSION", omp: "OMP_VERSION", fx: "FX_VERSION", pi: "PI_VERSION", "prime-agent": "PRIME_AGENT_VERSION", "fx-acp": "FX_ACP_SHA256", "nanocodex-acp": "NANOCODEX_ACP_SHA256", "prime-agent-acp": "PRIME_AGENT_ACP_SHA256" } as Record<string, string>)[name];
+        const arg = ({ "claude-code": "CLAUDE_CODE_VERSION", codex: "CODEX_VERSION", omp: "OMP_VERSION", fx: "FX_VERSION", pi: "PI_VERSION", "prime-agent": "PRIME_AGENT_VERSION", agy: "AGY_VERSION", "fx-acp": "FX_ACP_SHA256", "nanocodex-acp": "NANOCODEX_ACP_SHA256", "prime-agent-acp": "PRIME_AGENT_ACP_SHA256" } as Record<string, string>)[name];
         return ["--build-arg", `${arg}=${version}`];
       }),
       "--tag",

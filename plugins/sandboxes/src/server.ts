@@ -81,9 +81,10 @@ import {
 } from "./image-catalog.js";
 import { SandboxImageManager } from "./image-manager.js";
 import { SandboxProviderConfigurationStore } from "./provider-configuration.js";
-import { harnessNames, prepareGatewayHarnesses, SandboxUpgrader, type StartupHarnessPolicy, type HarnessVersions } from "./upgrade.js";
+import { harnessNames, imageHarnessTarget, prepareGatewayHarnesses, SandboxUpgrader, type StartupHarnessPolicy, type HarnessVersions } from "./upgrade.js";
 import { gatewaySetupOnHost } from "./gateway-setup.js";
 import {
+  agyDigests,
   latestHarnessVersions,
   bundledHarnessVersions,
   readImageVersions,
@@ -496,10 +497,15 @@ export default async function plugin(bb: BbPluginApi) {
             readImageVersions({ registry, tag }),
             readRegistryImageLabel({ registry, reference: tag, label: "bb.image.tools", platform: registry.platform }),
           ]);
-          if (harnessNames.some(name => !versions.harness[name]) || tools === null) {
+          if (tools === null) {
             throw new Error("The shared sandbox image is missing toolchain version labels; rebuild it before starting another provider.");
           }
-          return { target: versions.harness as HarnessVersions, tools: tools.split(",").filter(Boolean) };
+          const selected = tools.split(",").filter(Boolean);
+          const target = imageHarnessTarget(versions.harness, selected);
+          if (target === null) {
+            throw new Error("The shared sandbox image is missing toolchain version labels; rebuild it before starting another provider.");
+          }
+          return { target, tools: selected };
         })().catch(error => { startupPolicies.delete(key); throw error; });
         startupPolicies.set(key, policy);
       }
@@ -768,6 +774,7 @@ export default async function plugin(bb: BbPluginApi) {
       },
       serverVersion: async () => (await bb.sdk.system.version()).currentVersion,
       latestHarnessVersions,
+      agyDigests,
       activeImage: async () => {
         const image = sandboxImageProviders
           .map((provider) => store.getDefaultImage(provider))
