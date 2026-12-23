@@ -417,8 +417,9 @@ export default async function plugin(bb: BbPluginApi) {
       },
       (error: unknown) => {
         bb.log.warn(`could not save a revoke to disk; retrying: ${String(error)}`);
-        // A send in flight can still finish the entry. Let it decide.
-        if (!entry.sending) entry.durable.resolve(false);
+        // A send in flight can finish the entry only if the row is gone.
+        // Otherwise nothing is saved, so warn now.
+        if (!entry.sending || !entry.rowGone) entry.durable.resolve(false);
         revokeFailed();
         return false;
       },

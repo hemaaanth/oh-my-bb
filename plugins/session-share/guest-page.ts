@@ -25,7 +25,7 @@ const GUEST_STYLE = String.raw`
 
 const GUEST_SCRIPT = String.raw`
 const bootStatus=document.getElementById('boot-status'),login=document.getElementById('login'),loginText=document.getElementById('login-text'),guestName=document.getElementById('guest-name'),loginForm=document.getElementById('login-form'),joinButton=document.getElementById('join'),accessCode=document.getElementById('access-code'),loginError=document.getElementById('login-error'),unavailable=document.getElementById('unavailable'),proxyError=document.getElementById('proxy-error'),sharedSession=document.getElementById('shared-session'),timeline=document.getElementById('timeline'),title=document.getElementById('title'),expiry=document.getElementById('expiry'),activeDot=document.getElementById('active-dot'),pinpointStage=document.getElementById('pinpoint-stage'),pinpointRoot=document.getElementById('pinpoint-root'),newActivity=document.getElementById('new-activity');
-let csrf='',lastMaxSeq=-1,hasLoaded=false,stopped=false,knownExpiresAt=0,inviteError='',joining=false;
+let csrf='',lastMaxSeq=-1,hasLoaded=false,stopped=false,knownExpiresAt=0,inviteError='',joining=false,session=0,mountedPermissions='';
 // The invite secret is in the fragment, so it never reaches a server log.
 // Take it out of the address bar at once. Opening the page spends nothing:
 // only a click on Join redeems it, so a link scanner cannot use it up.
@@ -44,7 +44,10 @@ newActivity.addEventListener('click',()=>scrollToLatest());
 function firstVisibleMessage(){for(const card of timeline.querySelectorAll('.message')){const rect=card.getBoundingClientRect();if(rect.bottom>0)return{id:card.id,top:rect.top}}return null}
 function renderMessages(messages){const initial=!hasLoaded,follow=initial||atBottom(),anchor=follow?null:firstVisibleMessage();timeline.replaceChildren();if(!messages.length){const empty=document.createElement('div');empty.className='empty';empty.textContent='This session has no messages yet.';timeline.append(empty)}else{for(const message of messages){const card=document.createElement('article');card.className='message '+message.role;card.id='message-'+message.id;const role=document.createElement('div');role.className='role';role.textContent=message.role;const body=document.createElement('div');body.className='body';body.innerHTML=message.html;card.append(role,body);timeline.append(card)}}hasLoaded=true;requestAnimationFrame(()=>{if(follow){window.scrollTo({top:document.documentElement.scrollHeight,behavior:initial||reducedMotion.matches?'auto':'smooth'});newActivity.classList.add('hidden');return}if(anchor){const restored=document.getElementById(anchor.id);if(restored)window.scrollBy({top:restored.getBoundingClientRect().top-anchor.top,behavior:'auto'})}newActivity.classList.remove('hidden')})}
 async function loadState(){
+  // A response that started before Join belongs to the old guest. Drop it.
+  const started=session,stale=()=>joining||started!==session;
   const response=await fetch('./api/state',{cache:'no-store'});
+  if(stale())return;
   if(response.status===404||response.status===410){showUnavailable();return}
   if(response.status===401){
     const info=await response.json().catch(()=>({}));
@@ -52,6 +55,7 @@ async function loadState(){
   }
   if(!response.ok)throw new Error('Unable to load the shared session.');
   const data=await response.json();
+  if(stale())return;
   // A new invite wins over an old session in this browser, but only on Join.
   if(invite){showSignIn(false,data.guest?data.guest.name:'Guest');return}
   knownExpiresAt=Number(data.share.expiresAt)||0;
@@ -67,6 +71,10 @@ async function loadState(){
     const target=String(data.navigation&&data.navigation.url||data.share.previewUrl);
     const proxyBase='./sandbox/'+encodeURIComponent(String(data.proxyToken))+'/proxy';
     if(!window.PinpointPublicReview)throw new Error('Pinpoint review controller did not load.');
+    // Pinpoint takes permissions only on its first mount. Remount when they change.
+    const permissions=JSON.stringify(data.guest.permissions);
+    if(mountedPermissions&&mountedPermissions!==permissions)window.PinpointPublicReview.unmount();
+    mountedPermissions=permissions;
     window.PinpointPublicReview.mount({
       isolationVersion:1,
       permissions:data.guest.permissions,
@@ -84,7 +92,7 @@ async function loadState(){
   finishBoot();
 }
 async function poll(){try{await loadState()}catch{if(knownExpiresAt>0&&Date.now()>=knownExpiresAt)showUnavailable();else if(document.body.classList.contains('booting'))bootStatus.textContent='Reconnecting…';else expiry.textContent='Reconnecting…'}finally{if(!stopped)setTimeout(poll,2000)}}
-joinButton.addEventListener('click',async()=>{if(joining||!invite)return;joining=true;joinButton.disabled=true;const code=invite;invite='';let joined=false;try{joined=await redeem(code)}catch{invite=code;inviteError='Could not reach the shared session. Try again.'}finally{joining=false;joinButton.disabled=false}if(joined){joinButton.classList.add('hidden');hasLoaded=false;loadState().catch(()=>{})}else if(!stopped)showSignIn(false)});
+joinButton.addEventListener('click',async()=>{if(joining||!invite)return;joining=true;joinButton.disabled=true;const code=invite;invite='';let joined=false;try{joined=await redeem(code);if(joined)session+=1}catch{invite=code;inviteError='Could not reach the shared session. Try again.'}finally{joining=false;joinButton.disabled=false}if(joined){joinButton.classList.add('hidden');hasLoaded=false;loadState().catch(()=>{})}else if(!stopped)showSignIn(false)});
 loginForm.addEventListener('submit',async(event)=>{event.preventDefault();loginError.textContent='';const response=await fetch('./api/unlock',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({accessCode:accessCode.value.trim()})});if(!response.ok){const data=await response.json().catch(()=>({error:'Could not unlock this session.'}));loginError.textContent=data.error;return}accessCode.value='';hasLoaded=false;await loadState()});
 poll();
 `;

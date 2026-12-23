@@ -127,6 +127,81 @@ describe("guest page", () => {
     }
   });
 
+  it("mounts Pinpoint with the new guest's permissions when an old poll lands during Join", async () => {
+    const viewer = { name: "Sam", role: "viewer", permissions: { capture: false } };
+    const reviewer = { name: "Pat", role: "reviewer", permissions: { capture: true } };
+    let redeemed = false;
+    let holdState: Promise<void> | null = null;
+    let releaseRedeem = () => {};
+    const stateCalls: Array<() => void> = [];
+    // Pinpoint reads permissions only on its first mount, like the real controller.
+    let livePermissions: unknown = null;
+    const dom: { window: Window & typeof globalThis } = new JSDOM(renderGuestPage(false, "https://share.example.test/og.png"), {
+      url: "https://share.example.test/s/share_x/#invite=SECRET",
+      runScripts: "dangerously",
+      pretendToBeVisual: true,
+      beforeParse(window: Window & typeof globalThis) {
+        window.matchMedia = (() => ({ matches: false })) as never;
+        window.scrollTo = vi.fn() as never;
+        Object.assign(window, {
+          PinpointPublicReview: {
+            mount: (config: { permissions: unknown }) => { livePermissions ??= config.permissions; },
+            unmount: () => { livePermissions = null; },
+            updateState: () => {},
+          },
+        });
+        window.fetch = (async (input: string) => {
+          const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+          if (String(input).endsWith("api/redeem")) {
+            await new Promise<void>((resolve) => { releaseRedeem = resolve; });
+            redeemed = true;
+            return json({ ok: true });
+          }
+          // The browser sends the cookie it holds when the request starts.
+          const guest = redeemed ? reviewer : viewer;
+          if (holdState) {
+            const hold = holdState;
+            holdState = null;
+            await new Promise<void>((resolve) => stateCalls.push(resolve));
+            await hold;
+          }
+          return json({
+            share: { title: "Shared", mode: "review", previewUrl: "http://preview.example.test/", expiresAt: 0, threadId: "thr_x" },
+            thread: { status: "idle" },
+            guest,
+            csrfToken: guest.name,
+            proxyToken: "p",
+            messages: [],
+            maxSeq: 0,
+            expiresIn: "1h",
+          });
+        }) as never;
+      },
+    });
+    try {
+      await settle();
+      const document = dom.window.document;
+      expect(document.getElementById("login-text")!.textContent).toBe("You are signed in as Sam. Join with this new link?");
+      // The next poll starts with the viewer cookie and is still in flight.
+      holdState = Promise.resolve();
+      await vi.waitFor(() => expect(stateCalls).toHaveLength(1), { timeout: 3_000 });
+      document.getElementById("join")!.click();
+      await settle();
+      // The old poll lands while Join is still running.
+      stateCalls[0]!();
+      await settle();
+      releaseRedeem();
+      await settle();
+      expect(document.getElementById("guest-name")!.textContent).toBe("Pat · reviewer");
+      expect(livePermissions).toEqual(reviewer.permissions);
+      // Later polls keep the reviewer's panel.
+      await new Promise((resolve) => setTimeout(resolve, 2_100));
+      expect(livePermissions).toEqual(reviewer.permissions);
+    } finally {
+      dom.window.close();
+    }
+  });
+
   it("shows no Join button without an invite", async () => {
     const { dom, calls } = openPage("https://share.example.test/s/share_x/");
     try {

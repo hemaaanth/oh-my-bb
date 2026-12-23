@@ -1930,6 +1930,31 @@ describe("persistent session shares", () => {
     }
   }, 15_000);
 
+  it("warns at once when the marker write fails while Pinpoint is still ending the pass", async () => {
+    const answer = Promise.withResolvers<void>();
+    const instance = await reviewHost(async (method) => (method === "liveTarget" ? { url: "http://preview.example.test/" } : { rows: [] }), {
+      // Pinpoint answers only after the owner has the result.
+      revoke: async () => {
+        await answer.promise;
+        return { ok: true };
+      },
+    });
+    const faults = kvFaults(instance);
+    try {
+      await plugin(instance.bb);
+      const { share } = await startReview(instance);
+      storeFaults.failDelete = true;
+      faults.failSet = true;
+      const startedAt = performance.now();
+      expect(await instance.harness.behavior.callRpc("revoke", { shareId: share.id })).toEqual({ stopped: true, warning: REVOKE_NOT_SAVED_WARNING });
+      expect(performance.now() - startedAt).toBeLessThan(1_000);
+    } finally {
+      answer.resolve();
+      storeFaults.failDelete = false;
+      await instance.harness.lifecycle.dispose();
+    }
+  }, 15_000);
+
   it("keeps stored shares closed until the revoke markers can be read", async () => {
     let instance = quickHost(await availablePort());
     try {
