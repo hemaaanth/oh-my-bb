@@ -911,7 +911,7 @@ function SessionSharePanel({ threadId, onClose }: { threadId: string; onClose():
             {cleanupWarning}
             {/Funnel|Tailnet|Tailscale/i.test(cleanupWarning) && (
               <>
-                {" "}Run <code>tailscale serve status</code> to see what is still on.{" "}
+                {!cleanupWarning.includes("tailscale serve status") && <>{" "}Run <code>tailscale serve status</code> to see what is still on.</>}{" "}
                 <SetupLink onNavigate={onClose} />
               </>
             )}

@@ -206,7 +206,10 @@ function rootProxy(config: unknown, port: number): unknown {
  * - cmd/tailscale/cli/serve_v2.go:1250-1297 applyWebServe builds a new handler
  *   that holds only Proxy (plus AcceptAppCaps, which we never pass), from
  *   ipn/serve.go:763-841 ExpandProxyTargetValue. A `unix:` target comes back
- *   unchanged (:777-788). A local `http://127.0.0.1:N` comes back unchanged.
+ *   unchanged (:777-788). A local `http://127.0.0.1:N`, `localhost:N` or
+ *   `[::1]:N` comes back unchanged: :810 treats all three as local, and :834
+ *   rebuilds the host with net.JoinHostPort, which brackets ::1 again.
+ *   serve_v2.go:1203 isRemote also treats them as local, so no remote warning.
  * - ipn/serve.go:426-468 SetWebHandler replaces only the `/` mount. It also
  *   sets TCP[PORT] to {HTTPS: true}, so that entry must already be exactly that.
  * - serve_v2.go:1029-1031 then calls applyFunnel(..., false), and :1356-1369
@@ -216,7 +219,7 @@ function rootProxy(config: unknown, port: number): unknown {
  */
 function servesBackExactly(config: unknown, port: number, root: unknown): root is { Proxy: string } {
   if (!isRecord(root) || !hasOnlyKeys(root, ["Proxy"]) || typeof root.Proxy !== "string") return false;
-  const local = /^(https?|https\+insecure):\/\/(127\.0\.0\.1|localhost):([1-9]\d{0,4})(\/[A-Za-z0-9._~/-]*)?$/.exec(root.Proxy);
+  const local = /^(https?|https\+insecure):\/\/(127\.0\.0\.1|localhost|\[::1\]):([1-9]\d{0,4})(\/[A-Za-z0-9._~/-]*)?$/.exec(root.Proxy);
   if (!/^unix:[^\n]+$/.test(root.Proxy) && !(local && Number(local[3]) <= 65535)) return false;
   const tcp = isRecord(config) && isRecord(config.TCP) ? config.TCP[String(port)] : undefined;
   return isRecord(tcp) && tcp.HTTPS === true && hasOnlyKeys(tcp, ["HTTPS"]);

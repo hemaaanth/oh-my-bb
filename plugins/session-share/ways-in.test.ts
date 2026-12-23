@@ -674,6 +674,7 @@ describe("Funnel stop", () => {
   it.each([
     ["removed our root and left a sub-path", { "/other/": OTHER }],
     ["replaced our root with its own proxy", { "/": { Proxy: "http://127.0.0.1:3000" }, "/other/": OTHER }],
+    ["replaced our root with its own IPv6 loopback proxy", { "/": { Proxy: "http://[::1]:3000" }, "/other/": OTHER }],
   ])("a start whose port another app changed after the funnel call (%s) ends with Funnel off and that app's handlers unchanged", async (_label, handlers) => {
     const instance = await host();
     try {

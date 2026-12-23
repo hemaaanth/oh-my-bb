@@ -103,6 +103,19 @@ describe("Session Share modal", () => {
     expect(slot.getByRole("status").textContent).toBe("");
   });
 
+  it("names tailscale serve status once when the cleanup warning already names it", async () => {
+    const warning = 'The start was cancelled, but Funnel is still on for port 8443. Run "tailscale serve status --json" to see it.';
+    let pending: { tunnelMode: "funnel"; expiresAt: number; error: null } | null = { tunnelMode: "funnel", expiresAt: Date.now() + 300_000, error: null };
+    const cancelStart = vi.fn(() => { pending = null; return { cancelled: true, warning }; });
+    const { app, slot } = await mount({ status: () => ({ ...configuration, pending }), reviewTarget: () => ({ url: null }), cancelStart });
+    await openSharing(app);
+    fireEvent.click(slot.getByRole("button", { name: "Cancel" }));
+    await advance();
+    const callout = slot.getAllByRole("alert").find((node) => node.textContent?.includes(warning))!;
+    expect(callout.textContent!.split("tailscale serve status").length - 1).toBe(1);
+    expect(callout.querySelector("button")?.textContent).toBe("Open setup guide");
+  });
+
   it("keeps conversation sharing usable without Pinpoint or a custom domain", async () => {
     let share: ShareStatus | null = null;
     const { app, slot } = await mount({
