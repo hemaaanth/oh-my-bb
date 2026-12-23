@@ -185,6 +185,31 @@ describe("Session Share modal", () => {
     expect(slot.getByText(/Link not used/)).toBeTruthy();
   });
 
+  it("shows who is watching and removes one guest", async () => {
+    let guests = [
+      { id: "guest-aaaaaa11", name: "Sam", role: "reviewer" as const, createdAt: 1, redeemedAt: 2, watching: true },
+      { id: "guest-bbbbbb22", name: "Ana", role: "viewer" as const, createdAt: 1, redeemedAt: 2, watching: false },
+    ];
+    const removeGuest = vi.fn((input: unknown) => {
+      const { guestId } = rpcContract.removeGuest.input.parse(input);
+      guests = guests.filter(guest => guest.id !== guestId);
+      return { removed: true };
+    });
+    const { app, slot } = await mount({
+      status: () => ({ ...configuration, share: makeShare({ mode: "review" }) }),
+      guests: () => ({ guests, watchingWithCode: 0 }),
+      removeGuest,
+      audit: () => ({ rows: [] }),
+    });
+    await openSharing(app);
+    expect(slot.getByText("1 watching now")).toBeTruthy();
+    fireEvent.click(slot.getByRole("button", { name: "Remove Sam" }));
+    await advance();
+    expect(removeGuest).toHaveBeenCalledWith({ shareId: "share-1", guestId: "guest-aaaaaa11" });
+    expect(slot.queryByText("Sam")).toBeNull();
+    expect(slot.getByText("Ana")).toBeTruthy();
+  });
+
   it("offers only the viewer role on a conversation share", async () => {
     const addGuest = vi.fn(() => ({ guest: { id: "guest-1", name: "Ana", role: "viewer" as const, createdAt: 1, redeemedAt: null }, link: "https://share.example.test/session#invite=X" }));
     const { app, slot } = await mount({ status: () => ({ ...configuration, share: makeShare() }), guests: () => ({ guests: [] }), addGuest });

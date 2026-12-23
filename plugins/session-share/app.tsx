@@ -15,7 +15,9 @@ import { ActivityMotion } from "@/components/ui/activity-motion";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { cn } from "@/lib/utils";
+import { AUDIT_EVENT_LABELS } from "./audit-labels";
 import type {
+  AuditRowStatus,
   rpcContract,
   ShareGuestStatus,
   ShareMode,
@@ -121,6 +123,109 @@ function CopyField({
 
 type GuestRole = ShareGuestStatus["role"];
 
+/** "Watching now" needs a fresh list. The guest page reports every 2 s. */
+const GUESTS_REFRESH_MS = 5_000;
+
+/** Guests of a share and who has the page open now. Polls while shown. */
+function useGuests(shareId: string) {
+  const rpc = useRpc<typeof rpcContract>();
+  const [guests, setGuests] = useState<ShareGuestStatus[]>([]);
+  const [watchingWithCode, setWatchingWithCode] = useState(0);
+  const version = useRef(0);
+  async function load() {
+    const current = ++version.current;
+    const result = await rpc.call("guests", { shareId });
+    if (current !== version.current) return;
+    setGuests(result.guests);
+    setWatchingWithCode(result.watchingWithCode);
+  }
+  useEffect(() => {
+    void load().catch(() => undefined);
+    const timer = window.setInterval(() => void load().catch(() => undefined), GUESTS_REFRESH_MS);
+    return () => {
+      version.current++;
+      window.clearInterval(timer);
+    };
+  }, [shareId]);
+  useShareSignals(() => void load().catch(() => undefined));
+  return { guests, watchingWithCode, load };
+}
+
+/** The short guest tag that Pinpoint shows on guest replies. */
+function guestTag(guestId: string): string {
+  return guestId.replace(/^guest-/, "").slice(0, 6);
+}
+
+/** Old password shares: how many code guests have the page open now. */
+function CodeWatching({ shareId }: { shareId: string }) {
+  const { watchingWithCode } = useGuests(shareId);
+  if (watchingWithCode === 0) return null;
+  return (
+    <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
+      <WatchingDot />
+      {watchingWithCode === 1 ? "1 guest with the code is watching now" : `${watchingWithCode} guests with the code are watching now`}
+    </p>
+  );
+}
+
+function auditTime(at: number): string {
+  return new Date(at).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit" });
+}
+
+/** What happened on this thread's shares. Rows are read-only. */
+function AuditSection({ threadId }: { threadId: string }) {
+  const rpc = useRpc<typeof rpcContract>();
+  const [open, setOpen] = useState(false);
+  const [rows, setRows] = useState<AuditRowStatus[] | null>(null);
+  const [failed, setFailed] = useState(false);
+  async function load() {
+    try {
+      setRows((await rpc.call("audit", { threadId })).rows);
+      setFailed(false);
+    } catch {
+      setFailed(true);
+    }
+  }
+  useEffect(() => {
+    if (open) void load();
+  }, [open, threadId]);
+  useShareSignals(() => {
+    if (open) void load();
+  }, threadId);
+  return (
+    <details className="text-xs" onToggle={(event) => setOpen(event.currentTarget.open)}>
+      <summary className="cursor-pointer select-none font-medium text-muted-foreground">Activity log</summary>
+      <div className="mt-2 max-h-48 overflow-y-auto">
+        {failed ? (
+          <p className="text-destructive">Could not load the activity log.</p>
+        ) : rows === null ? (
+          <p className="text-muted-foreground">Loading…</p>
+        ) : rows.length === 0 ? (
+          <p className="text-muted-foreground">Nothing yet.</p>
+        ) : (
+          <ul className="space-y-1">
+            {rows.map((row, index) => (
+              <li className="flex gap-2" key={`${row.at}-${index}`}>
+                <span className="shrink-0 tabular-nums text-muted-foreground">{auditTime(row.at)}</span>
+                <span className="min-w-0 flex-1 break-words text-foreground">
+                  {AUDIT_EVENT_LABELS[row.event]}
+                  {row.guestName && <span> · {row.guestName}</span>}
+                  {row.guestId && <span className="text-muted-foreground" title={row.guestId}> · {guestTag(row.guestId)}</span>}
+                  {row.reason && <span className="text-muted-foreground"> · {row.reason}</span>}
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+    </details>
+  );
+}
+
+function WatchingDot() {
+  return <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-success" />;
+}
+
 /** Named guests of an invite share. Each guest gets one link that works once. */
 function GuestsSection({
   shareId,
@@ -132,21 +237,13 @@ function GuestsSection({
   announce(text: string, isError?: boolean): void;
 }) {
   const rpc = useRpc<typeof rpcContract>();
-  const [guests, setGuests] = useState<ShareGuestStatus[]>([]);
+  const { guests, load } = useGuests(shareId);
   const [name, setName] = useState("");
   const [role, setRole] = useState<GuestRole>("viewer");
   const [adding, setAdding] = useState(false);
+  const [removing, setRemoving] = useState<string | null>(null);
   // The server stores only a hash of the secret, so the link lives here until the dialog closes.
   const [shownLink, setShownLink] = useState<{ name: string; link: string } | null>(null);
-
-  async function load() {
-    const result = await rpc.call("guests", { shareId });
-    setGuests(result.guests);
-  }
-  useEffect(() => {
-    void load().catch(() => undefined);
-  }, [shareId]);
-  useShareSignals(() => void load().catch(() => undefined));
 
   async function add() {
     const trimmed = name.trim();
@@ -165,16 +262,61 @@ function GuestsSection({
     }
   }
 
+  async function remove(guest: ShareGuestStatus) {
+    if (removing) return;
+    setRemoving(guest.id);
+    announce("");
+    try {
+      const result = await rpc.call("removeGuest", { shareId, guestId: guest.id });
+      if (shownLink?.name === guest.name) setShownLink(null);
+      announce(result.warning ?? (result.removed ? `${guest.name} removed. Their access ended.` : `${guest.name} was already removed.`), Boolean(result.warning));
+      await load();
+    } catch (error) {
+      announce(error instanceof Error ? error.message : String(error), true);
+    } finally {
+      setRemoving(null);
+    }
+  }
+
+  const watching = guests.filter((guest) => guest.watching).length;
   return (
     <div className="space-y-3">
-      <span className="text-xs font-medium text-muted-foreground">Guests</span>
+      <div className="flex items-center gap-2 text-xs">
+        <span className="font-medium text-muted-foreground">Guests</span>
+        {watching > 0 && (
+          <span className="ml-auto flex items-center gap-1.5 text-muted-foreground">
+            <WatchingDot />
+            {watching} watching now
+          </span>
+        )}
+      </div>
       {guests.length > 0 && (
         <ul className="space-y-1 text-xs">
           {guests.map((guest) => (
             <li className="flex items-center gap-2" key={guest.id}>
-              <span className="min-w-0 flex-1 truncate text-foreground">{guest.name}</span>
+              <span className="min-w-0 flex-1 truncate text-foreground">
+                {guest.name}
+                <span className="ml-1.5 text-muted-foreground" title={guest.id}>· {guestTag(guest.id)}</span>
+              </span>
+              {guest.watching && (
+                <span className="flex items-center gap-1.5 text-foreground">
+                  <WatchingDot />
+                  Watching now
+                </span>
+              )}
               <span className="text-muted-foreground">{guest.role === "reviewer" ? "Reviewer" : "Viewer"}</span>
               <span className="text-muted-foreground">· {guest.redeemedAt ? "Joined" : "Link not used"}</span>
+              <Button
+                aria-label={`Remove ${guest.name}`}
+                className="size-7 text-muted-foreground hover:text-destructive"
+                disabled={removing !== null}
+                onClick={() => void remove(guest)}
+                size="icon"
+                type="button"
+                variant="ghost"
+              >
+                <ActivityMotion motion="spin" active={removing === guest.id} icon={removing === guest.id ? "Loading" : "Trash2"} className="size-3.5" aria-hidden />
+              </Button>
             </li>
           ))}
         </ul>
@@ -400,7 +542,7 @@ function SessionSharePanel({ threadId }: { threadId: string }) {
       const result = await rpc.call("rotate", { shareId });
       setShare(result.share);
       if (result.share.accessCode) setShownCode({ shareId, code: result.share.accessCode });
-      announce("New access code created. The old code no longer works.");
+      announce(result.warning ?? "New access code created. The old code no longer works.", Boolean(result.warning));
     } catch (error) {
       announce(error instanceof Error ? error.message : String(error), true);
     } finally {
@@ -477,7 +619,7 @@ function SessionSharePanel({ threadId }: { threadId: string }) {
             value={share.publicUrl}
           />
           {share.access === "invite" ? (
-            <GuestsSection announce={announce} reviewEnabled={share.mode === "review"} shareId={share.id} />
+            <GuestsSection announce={announce} key={share.id} reviewEnabled={share.mode === "review"} shareId={share.id} />
           ) : code ? (
             <div className="space-y-1.5">
               <CopyField
@@ -498,6 +640,8 @@ function SessionSharePanel({ threadId }: { threadId: string }) {
               </p>
             </div>
           )}
+          {share.access === "password" && <CodeWatching key={share.id} shareId={share.id} />}
+          <AuditSection threadId={threadId} />
         </div>
 
         {locked && (

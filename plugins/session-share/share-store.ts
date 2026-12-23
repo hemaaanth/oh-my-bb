@@ -1,5 +1,6 @@
 import type Database from "better-sqlite3";
-import type { ShareMode, TunnelMode } from "./contract.js";
+import type { z } from "zod";
+import type { auditEventSchema, ShareMode, TunnelMode } from "./contract.js";
 import type { GuestAccessCredentials, GuestStore, StoredGuestSession } from "./guest-server.js";
 import type { GuestRole } from "./guest-role.js";
 
@@ -62,12 +63,40 @@ export const SHARE_MIGRATIONS = [
     locked_until INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (share_id, client)
   )`,
+  // Append-only audit rows. No secrets, cookies, invite codes or addresses.
+  `CREATE TABLE share_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at INTEGER NOT NULL,
+    share_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
+    guest_id TEXT,
+    guest_name TEXT,
+    event TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT ''
+  );
+  CREATE INDEX share_audit_share ON share_audit (share_id, id);
+  CREATE INDEX share_audit_thread ON share_audit (thread_id, id)`,
 ] as const;
 
 /** Password sessions kept per share. Older ones end first. Invite sessions never do. */
 export const MAX_PASSWORD_SESSIONS_PER_SHARE = 500;
 export const MAX_ATTEMPT_ROWS = 10_000;
 export const MAX_GUESTS_PER_SHARE = 100;
+/** Audit rows of a share that ended are dropped after this age. */
+export const AUDIT_KEEP_MS = 30 * 24 * 60 * 60_000;
+/** Audit rows kept per share. Older rows go first, so refusal floods stay bounded. */
+export const MAX_AUDIT_ROWS_PER_SHARE = 1_000;
+
+export type AuditEvent = z.infer<typeof auditEventSchema>;
+
+export interface AuditRow {
+  at: number;
+  shareId: string;
+  guestId: string | null;
+  guestName: string | null;
+  event: AuditEvent;
+  reason: string;
+}
 
 /**
  * Remove freed plaintext from the database file and its WAL. Run after
@@ -233,7 +262,7 @@ export function createShareStore(database: Database.Database) {
   const redeem = database.prepare(`
     UPDATE share_guests SET redeemed_at = ?
     WHERE share_id = ? AND invite_hash = ? AND redeemed_at IS NULL
-    RETURNING id
+    RETURNING id, name
   `);
   const insertSession = database.prepare(`
     INSERT INTO guest_sessions (token_hash, proxy_hash, share_id, guest_id, participant_ref, created_at, expires_at)
@@ -279,6 +308,30 @@ export function createShareStore(database: Database.Database) {
   const selectExpired = database.prepare(`
     SELECT id FROM persistent_shares
     WHERE expires_at IS NOT NULL AND expires_at <= ?
+  `);
+  const removeGuest = database.prepare(`DELETE FROM share_guests WHERE share_id = ? AND id = ?`);
+  const removeGuestSessions = database.prepare(`DELETE FROM guest_sessions WHERE share_id = ? AND guest_id = ?`);
+  const insertAudit = database.prepare(`
+    INSERT INTO share_audit (at, share_id, thread_id, guest_id, guest_name, event, reason)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `);
+  const capAudit = database.prepare(`
+    DELETE FROM share_audit WHERE id IN (
+      SELECT id FROM share_audit WHERE share_id = ?
+      ORDER BY id DESC LIMIT -1 OFFSET ${MAX_AUDIT_ROWS_PER_SHARE}
+    )
+  `);
+  // A share has ended when its row is gone. Its last audit row is its end.
+  const pruneAudit = database.prepare(`
+    DELETE FROM share_audit WHERE share_id IN (
+      SELECT share_id FROM share_audit
+      WHERE share_id NOT IN (SELECT id FROM persistent_shares)
+      GROUP BY share_id HAVING max(at) < ?
+    )
+  `);
+  const selectAudit = database.prepare(`
+    SELECT at, share_id, guest_id, guest_name, event, reason FROM share_audit
+    WHERE thread_id = ? ORDER BY id DESC LIMIT ?
   `);
   const deleteAll = database.transaction((ids: readonly string[]) => {
     for (const id of ids) {
@@ -349,6 +402,35 @@ export function createShareStore(database: Database.Database) {
         insertGuest.run(guest.id, guest.shareId, guest.name, guest.role, guest.inviteHash, guest.createdAt);
       })();
     },
+    /**
+     * Remove one guest and end its sessions in one step. Its unused link
+     * stops working too, because the invite hash goes with the row.
+     */
+    removeGuest(shareId: string, guestId: string): boolean {
+      return database.transaction(() => {
+        removeGuestSessions.run(shareId, guestId);
+        return removeGuest.run(shareId, guestId).changes > 0;
+      })();
+    },
+    /** Append one audit row. There is no update or delete for single rows. */
+    appendAudit(row: AuditRow & { threadId: string }): void {
+      database.transaction(() => {
+        insertAudit.run(row.at, row.shareId, row.threadId, row.guestId, row.guestName, row.event, row.reason.slice(0, 120));
+        capAudit.run(row.shareId);
+      })();
+    },
+    /** The newest audit rows of every share of this thread, newest first. */
+    listAudit(threadId: string, limit = 200): AuditRow[] {
+      return (selectAudit.all(threadId, limit) as Array<{
+        at: number; share_id: string; guest_id: string | null; guest_name: string | null; event: AuditEvent; reason: string;
+      }>).map((row) => ({
+        at: row.at, shareId: row.share_id, guestId: row.guest_id, guestName: row.guest_name, event: row.event, reason: row.reason,
+      }));
+    },
+    /** Drop audit rows of shares that ended more than AUDIT_KEEP_MS ago. */
+    pruneAudit(now = Date.now()): number {
+      return pruneAudit.run(now - AUDIT_KEEP_MS).changes;
+    },
     listGuests(shareId: string): ShareGuest[] {
       return (selectGuests.all(shareId) as Array<{
         id: string; name: string; role: GuestRole; created_at: number; redeemed_at: number | null;
@@ -380,12 +462,12 @@ export function createShareStore(database: Database.Database) {
       },
       redeemInvite(input, now) {
         return database.transaction(() => {
-          const guest = redeem.get(now, input.shareId, input.inviteHash) as { id: string } | undefined;
-          if (!guest) return false;
+          const guest = redeem.get(now, input.shareId, input.inviteHash) as { id: string; name: string } | undefined;
+          if (!guest) return null;
           removeExpiredSessions.run(now);
           // The guest id is also the Pinpoint participant, so rows name the guest.
           insertSession.run(input.tokenHash, input.proxyHash, input.shareId, guest.id, guest.id, now, input.expiresAt);
-          return true;
+          return { id: guest.id, name: guest.name };
         })();
       },
       findSession(by, hash, now) {
