@@ -1080,7 +1080,7 @@ describe("persistent session shares", () => {
   // Pinpoint as it behaves: a renewal replaces the pass and the old one is
   // refused at once. Every pass is inside the renewal window, so each guest
   // call renews it. `hold` pauses the next call to a method.
-  function renewingPinpoint(previewUrl: string) {
+  function renewingPinpoint(previewUrl: string, passTtlMs = 60_000) {
     const base = fullPinpoint(previewUrl);
     const gates = new Map<string, { started: () => void; gate: Promise<void> }>();
     const state = { issued: 0, live: "", results: [] as Array<{ method: string; pass: string | undefined; ok: boolean }> };
@@ -1110,7 +1110,7 @@ describe("persistent session shares", () => {
         await pause("issueGuestPass");
         state.issued += 1;
         state.live = `pass_${state.issued}`;
-        return { reviewRef: input.reviewRef, pass: state.live, expiresAt: Date.now() + 60_000 };
+        return { reviewRef: input.reviewRef, pass: state.live, expiresAt: Date.now() + passTtlMs };
       },
     };
   }
@@ -2478,6 +2478,74 @@ describe("persistent session shares", () => {
         .toEqual({ removed: true, warning: CUT_OFF_NOT_CONFIRMED_WARNING });
       // Access is closed either way.
       expect((await fetch(`${share.localUrl}api/state`, { headers: { cookie } })).status).toBe(401);
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
+  it("keeps the newest pass when two renewals would finish in reverse order", async () => {
+    const previewUrl = "http://preview.example.test/";
+    // A long pass, so Session Share keeps it cached between calls.
+    const pinpoint = renewingPinpoint(previewUrl, 3_600_000);
+    const instance = await reviewHost(pinpoint.handler, { issue: pinpoint.issue, hostRpc: () => hostFetch() });
+    try {
+      await plugin(instance.bb);
+      const first = await startReview(instance);
+      const { share } = first;
+      const second = await invite(instance, share, "viewer", "Second");
+      await joinGuest(share, second.secret);
+      const kept = await joinGuest(share, (await invite(instance, share, "reviewer", "Kept")).secret);
+      // The first removal's renewal stays inside Pinpoint. The second one
+      // would reach Pinpoint first if it did not wait for it.
+      const held = pinpoint.hold("issueGuestPass");
+      const removeFirst = instance.harness.behavior.callRpc("removeGuest", { shareId: share.id, guestId: first.guest.id });
+      await held.started;
+      const removeSecond = instance.harness.behavior.callRpc("removeGuest", { shareId: share.id, guestId: second.guest.id });
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      held.release();
+      expect(await removeFirst).toEqual({ removed: true });
+      expect(await removeSecond).toEqual({ removed: true });
+
+      // The other guest's next calls use the pass Pinpoint holds.
+      const before = pinpoint.state.results.length;
+      for (const clientId of ["cap_a", "cap_b"]) {
+        expect((await guestPost(share, kept.cookie, kept.csrfToken, "api/feedback", {
+          comment: "Smaller", pinpoint: { url: previewUrl, comment: "Smaller", clientId },
+        })).status).toBe(200);
+      }
+      expect(pinpoint.state.results.slice(before).every((result) => result.ok)).toBe(true);
+
+      // Pinpoint holds another pass. The retry asks for a new one; it does not reuse the cached one.
+      pinpoint.state.live = "pass_elsewhere";
+      const issued = pinpoint.state.issued;
+      const mark = pinpoint.state.results.length;
+      expect((await guestPost(share, kept.cookie, kept.csrfToken, "api/feedback", {
+        comment: "Smaller", pinpoint: { url: previewUrl, comment: "Smaller", clientId: "cap_c" },
+      })).status).toBe(200);
+      expect(pinpoint.state.issued).toBe(issued + 1);
+      const after = pinpoint.state.results.slice(mark);
+      expect(after.map(({ method, ok }) => ({ method, ok }))).toEqual([{ method: "captureGuest", ok: false }, { method: "captureGuest", ok: true }]);
+      expect(after[1]!.pass).toBe(pinpoint.state.live);
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
+  it("warns when a guest is removed before its review is restored", async () => {
+    const previewUrl = "http://preview.example.test/";
+    const pinpoint = renewingPinpoint(previewUrl);
+    const first = await reviewHost(pinpoint.handler, { issue: pinpoint.issue, hostRpc: () => hostFetch() });
+    let instance: FakePluginHost = first;
+    try {
+      await plugin(instance.bb);
+      const { share, guest, cookie } = await startReview(first);
+      instance = await instance.harness.lifecycle.reload(plugin);
+      // The review is not restored, so its pass cannot be renewed yet.
+      expect(await instance.harness.behavior.callRpc("removeGuest", { shareId: share.id, guestId: guest.id }))
+        .toEqual({ removed: true, warning: CUT_OFF_NOT_CONFIRMED_WARNING });
+      await runRestoreOnce(instance);
+      const { share: restored } = (await instance.harness.behavior.callRpc("share", { threadId: "thr_review" })) as { share: StartedShare };
+      expect((await fetch(`${restored.localUrl}api/state`, { headers: { cookie } })).status).toBe(401);
     } finally {
       await instance.harness.lifecycle.dispose();
     }

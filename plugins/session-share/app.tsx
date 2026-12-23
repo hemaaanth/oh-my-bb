@@ -243,7 +243,7 @@ function GuestsSection({
   const [adding, setAdding] = useState(false);
   const [removing, setRemoving] = useState<string | null>(null);
   // The server stores only a hash of the secret, so the link lives here until the dialog closes.
-  const [shownLink, setShownLink] = useState<{ name: string; link: string } | null>(null);
+  const [shownLink, setShownLink] = useState<{ guestId: string; name: string; link: string } | null>(null);
 
   async function add() {
     const trimmed = name.trim();
@@ -252,7 +252,7 @@ function GuestsSection({
     announce("");
     try {
       const result = await rpc.call("addGuest", { shareId, name: trimmed, role });
-      setShownLink({ name: result.guest.name, link: result.link });
+      setShownLink({ guestId: result.guest.id, name: result.guest.name, link: result.link });
       setName("");
       await load();
     } catch (error) {
@@ -268,7 +268,7 @@ function GuestsSection({
     announce("");
     try {
       const result = await rpc.call("removeGuest", { shareId, guestId: guest.id });
-      if (shownLink?.name === guest.name) setShownLink(null);
+      if (shownLink?.guestId === guest.id) setShownLink(null);
       announce(result.warning ?? (result.removed ? `${guest.name} removed. Their access ended.` : `${guest.name} was already removed.`), Boolean(result.warning));
       await load();
     } catch (error) {

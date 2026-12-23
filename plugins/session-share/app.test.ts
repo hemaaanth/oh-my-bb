@@ -210,6 +210,35 @@ describe("Session Share modal", () => {
     expect(slot.getByText("Ana")).toBeTruthy();
   });
 
+  it("keeps a new guest's link when another guest with the same name is removed", async () => {
+    let guests: Array<{ id: string; name: string; role: "viewer"; createdAt: number; redeemedAt: number | null }> = [{ id: "guest-old", name: "Sam", role: "viewer", createdAt: 1, redeemedAt: 2 }];
+    const addGuest = vi.fn(() => {
+      const guest = { id: "guest-new", name: "Sam", role: "viewer" as const, createdAt: 3, redeemedAt: null };
+      guests = [...guests, guest];
+      return { guest, link: "https://share.example.test/session#invite=NEW-LINK" };
+    });
+    const removeGuest = vi.fn((input: unknown) => {
+      const { guestId } = rpcContract.removeGuest.input.parse(input);
+      guests = guests.filter(guest => guest.id !== guestId);
+      return { removed: true };
+    });
+    const { app, slot } = await mount({
+      status: () => ({ ...configuration, share: makeShare() }),
+      guests: () => ({ guests }),
+      addGuest,
+      removeGuest,
+      audit: () => ({ rows: [] }),
+    });
+    await openSharing(app);
+    fireEvent.change(slot.getByRole("textbox", { name: "Guest name" }), { target: { value: "Sam" } });
+    fireEvent.click(slot.getByRole("button", { name: "Add" }));
+    await advance();
+    fireEvent.click(slot.getAllByRole("button", { name: "Remove Sam" })[0]!);
+    await advance();
+    expect(removeGuest).toHaveBeenCalledWith({ shareId: "share-1", guestId: "guest-old" });
+    expect(slot.getByText("https://share.example.test/session#invite=NEW-LINK")).toBeTruthy();
+  });
+
   it("offers only the viewer role on a conversation share", async () => {
     const addGuest = vi.fn(() => ({ guest: { id: "guest-1", name: "Ana", role: "viewer" as const, createdAt: 1, redeemedAt: null }, link: "https://share.example.test/session#invite=X" }));
     const { app, slot } = await mount({ status: () => ({ ...configuration, share: makeShare() }), guests: () => ({ guests: [] }), addGuest });
@@ -261,6 +290,23 @@ describe("Session Share modal", () => {
     await advance();
     expect(rotate).toHaveBeenCalledWith({ shareId: "share-1" });
     expect(slot.getByText("SETTINGS-ROTATED")).toBeTruthy();
+  });
+
+  it("shows the rotate warning in settings when Pinpoint cannot confirm the cut-off", async () => {
+    const app = await loadPluginApp(() => import("./app"));
+    const warning = "Pinpoint could not confirm the cut-off.";
+    const slot = renderSlot(app.settingsSections.find(({ id }) => id === "more")!, {}, {
+      rpc: {
+        list: () => ({ shares: [makeShare({ access: "password" })] }),
+        rotate: () => ({ share: makeShare({ accessCode: "SETTINGS-ROTATED" }), warning }),
+      },
+    });
+    await advance();
+    fireEvent.click(slot.getByText("Shared sessions").closest("summary")!);
+    fireEvent.click(slot.getByRole("button", { name: "Rotate code" }));
+    await advance();
+    expect(slot.getByText(warning)).toBeTruthy();
+    expect(slot.queryByText("New access code created. The old code no longer works.")).toBeNull();
   });
 
   it("forgets a shown code in the modal once its share is gone", async () => {

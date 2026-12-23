@@ -1346,7 +1346,9 @@ export default async function plugin(bb: BbPluginApi) {
           signal: AbortSignal.timeout(PASS_ISSUE_DEADLINE_MS),
         });
         if (issued.reviewRef !== reviewRef) throw new Error("Pinpoint issued a pass for another review.");
-        if (generation === passGeneration) guestPass = { pass: issued.pass, expiresAt: issued.expiresAt };
+        // An older issue that lands late may be the pass Pinpoint now holds.
+        // Then the cache is unsure, so the next call gets a new pass.
+        guestPass = generation === passGeneration ? { pass: issued.pass, expiresAt: issued.expiresAt } : null;
         return issued.pass;
       };
       const trackPass = (request: Promise<string>): Promise<string> => {
@@ -1361,8 +1363,8 @@ export default async function plugin(bb: BbPluginApi) {
         return passRequest ?? trackPass(issuePass());
       };
       // Pinpoint replaces the pass on issue, and every older pass dies at
-      // once. An older issue still in flight may land later; its pass is not
-      // kept, so the next guest call is refused once and renews again.
+      // once. Issues can land in either order. `issuePass` clears the cache
+      // when an older issue lands late, so the next call gets a new pass.
       const renewPass = async (): Promise<boolean> => {
         if (!previewUrl) return true;
         passGeneration += 1;
@@ -1387,8 +1389,14 @@ export default async function plugin(bb: BbPluginApi) {
         assertReviewActive();
         if (!allowed()) throw new GuestAccessEndedError();
       };
+      // Pinpoint refused `refused`. Drop it from the cache, so the next pass
+      // is a new one. Calls refused together share one new issue.
+      const passAfterRefusal = (refused: string): Promise<string> => {
+        if (guestPass?.pass === refused) guestPass = null;
+        return currentPass();
+      };
       // Pinpoint replaces the pass on renewal and the old one dies at once.
-      // A call that raced a renewal retries once with the new pass.
+      // A call that raced a renewal retries once with a newer pass.
       const withPass = async <T>(call: (pass: string) => Promise<T>, allowed: StillAllowed, used?: string): Promise<T> => {
         assertGuestAllowed(allowed);
         const pass = used ?? await currentPass();
@@ -1398,7 +1406,7 @@ export default async function plugin(bb: BbPluginApi) {
         } catch (error) {
           if (!isForbidden(error)) throw error;
           assertGuestAllowed(allowed);
-          const fresh = await currentPass();
+          const fresh = await passAfterRefusal(pass);
           if (fresh === pass) throw error;
           // A rotate or revoke may land while the pass renews.
           assertGuestAllowed(allowed);
@@ -1828,7 +1836,9 @@ export default async function plugin(bb: BbPluginApi) {
     bb.log.info(`removed guest ${guest.id} from shared session ${input.shareId}`);
     writeAudit(input.shareId, stored.threadId, "guest_removed", { guestId: guest.id, guestName: guest.name, reason: "removed by owner" });
     bb.realtime.publish("session-share", { shareId: input.shareId, threadId: stored.threadId, state: "guest-removed" });
-    const confirmed = active ? await active.cutOffGuests() : true;
+    // A review that is not restored yet cannot renew its pass, so this
+    // cannot confirm that Pinpoint ended a call the guest already sent.
+    const confirmed = active ? await active.cutOffGuests() : !stored.previewUrl;
     return confirmed ? { removed: true } : { removed: true, warning: CUT_OFF_NOT_CONFIRMED_WARNING };
   }
 

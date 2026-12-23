@@ -58,9 +58,9 @@ function SessionShareSettings() {
 
   async function rotate(shareId: string) {
     try {
-      const { share } = await rpc.call("rotate", { shareId });
+      const { share, warning } = await rpc.call("rotate", { shareId });
       if (share.accessCode) setShownCodes((current) => ({ ...current, [shareId]: share.accessCode! }));
-      setMessage("New access code created. The old code no longer works.");
+      setMessage(warning ?? "New access code created. The old code no longer works.");
       await refresh();
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "Could not rotate the access code.");

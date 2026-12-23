@@ -790,15 +790,23 @@ export async function createGuestServer(
       const client = hashSecret(`client:${access.client}`).toString("hex");
 
       if (request.method === "POST" && route === "api/redeem") {
+        // Repeat rows are thinned in `audit`, so a flood adds one row a minute.
         if (!countAttempt(shareId, client, now)) {
+          audit(shareId, { event: "redeem_refused", guestId: null, guestName: null, reason: "too many attempts" });
           sendJson(response, 429, { error: "Too many attempts. Try again later." });
           return;
         }
-        const body = redeemBodySchema.parse(await readJson(
-          request,
-          UNLOCK_BODY_BYTES,
-          options.unlockBodyTimeoutMs ?? UNLOCK_BODY_TIMEOUT_MS,
-        ));
+        let body: z.infer<typeof redeemBodySchema>;
+        try {
+          body = redeemBodySchema.parse(await readJson(
+            request,
+            UNLOCK_BODY_BYTES,
+            options.unlockBodyTimeoutMs ?? UNLOCK_BODY_TIMEOUT_MS,
+          ));
+        } catch (error) {
+          audit(shareId, { event: "redeem_refused", guestId: null, guestName: null, reason: "unreadable request" });
+          throw error;
+        }
         const redeemedAt = Date.now();
         if (!shareLive(redeemedAt)) {
           sendJson(response, 410, { error: "This shared session is unavailable." });
