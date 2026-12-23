@@ -53,11 +53,13 @@ interface ConfigurationState {
 
 function ChoiceButton({
   active,
+  className,
   disabled = false,
   label,
   onClick,
 }: {
   active: boolean;
+  className?: string;
   disabled?: boolean;
   label: string;
   onClick(): void;
@@ -67,6 +69,7 @@ function ChoiceButton({
       aria-pressed={active}
       className={cn(
         "h-9 min-w-0 justify-center rounded-md px-2 text-sm shadow-none",
+        className,
         active
           ? "bg-background text-foreground shadow-sm hover:bg-background"
           : "text-muted-foreground hover:bg-state-hover hover:text-foreground",
@@ -81,11 +84,22 @@ function ChoiceButton({
   );
 }
 
-function ShareDialogFooter({ children }: { children?: React.ReactNode }) {
+function ShareDialogFooter({ status, children }: { status: React.ReactNode; children?: React.ReactNode }) {
   return (
-    <div className="flex shrink-0 justify-end gap-2 border-t border-border p-3">
+    <div className="flex shrink-0 items-center gap-2 border-t border-border p-3">
+      <div className="min-w-0 flex-1">{status}</div>
       <DialogPrimitive.Close asChild><Button type="button" variant="outline">Done</Button></DialogPrimitive.Close>
       {children}
+    </div>
+  );
+}
+
+/** A section heading. `aside` is muted text after the heading. */
+function SectionHeading({ children, aside }: { children: React.ReactNode; aside?: React.ReactNode }) {
+  return (
+    <div className="flex h-5 items-center gap-2 text-xs">
+      <span className="font-medium text-muted-foreground">{children}</span>
+      {aside}
     </div>
   );
 }
@@ -103,9 +117,9 @@ function CopyField({
 }) {
   return (
     <div className="space-y-1.5">
-      <span className="text-xs font-medium text-muted-foreground">{label}</span>
-      <div className="flex items-center gap-1 border-b border-border pb-2">
-        <code className="min-w-0 flex-1 truncate text-xs">{value}</code>
+      <SectionHeading>{label}</SectionHeading>
+      <div className="flex h-9 items-center gap-1 rounded-md border border-input pl-3 pr-1">
+        <code className="min-w-0 flex-1 truncate font-mono text-xs text-foreground">{value}</code>
         <Button
           aria-label={`Copy ${label.toLowerCase()}`}
           className="size-7"
@@ -169,7 +183,11 @@ function CodeWatching({ shareId }: { shareId: string }) {
 }
 
 function auditTime(at: number): string {
-  return new Date(at).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  const time = new Date(at);
+  const today = time.toDateString() === new Date().toDateString();
+  return time.toLocaleString(undefined, today
+    ? { hour: "2-digit", minute: "2-digit", second: "2-digit" }
+    : { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 }
 
 /** What happened on this thread's shares. Rows are read-only. */
@@ -193,9 +211,13 @@ function AuditSection({ threadId }: { threadId: string }) {
     if (open) void load();
   }, threadId);
   return (
-    <details className="text-xs" onToggle={(event) => setOpen(event.currentTarget.open)}>
-      <summary className="cursor-pointer select-none font-medium text-muted-foreground">Activity log</summary>
-      <div className="mt-2 max-h-48 overflow-y-auto">
+    <details className="group text-xs" onToggle={(event) => setOpen(event.currentTarget.open)}>
+      <summary className="flex h-5 cursor-pointer list-none items-center gap-1 font-medium text-muted-foreground select-none [&::-webkit-details-marker]:hidden">
+        <Icon name="ChevronRight" className="size-3.5 transition-transform group-open:rotate-90" />
+        Activity log
+      </summary>
+      {/* About 8 rows, then it scrolls. Rows come newest first. */}
+      <div className="mt-1.5 max-h-44 overflow-y-auto rounded-md border border-border px-3 py-2">
         {failed ? (
           <p className="text-destructive">Could not load the activity log.</p>
         ) : rows === null ? (
@@ -203,14 +225,14 @@ function AuditSection({ threadId }: { threadId: string }) {
         ) : rows.length === 0 ? (
           <p className="text-muted-foreground">Nothing yet.</p>
         ) : (
-          <ul className="space-y-1">
+          <ul className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 leading-4">
             {rows.map((row, index) => (
-              <li className="flex gap-2" key={`${row.at}-${index}`}>
-                <span className="shrink-0 tabular-nums text-muted-foreground">{auditTime(row.at)}</span>
-                <span className="min-w-0 flex-1 break-words text-foreground">
+              <li className="contents" key={`${row.at}-${index}`}>
+                <span className="whitespace-nowrap tabular-nums text-muted-foreground">{auditTime(row.at)}</span>
+                <span className="break-words text-foreground">
                   {AUDIT_EVENT_LABELS[row.event]}
                   {row.guestName && <span> · {row.guestName}</span>}
-                  {row.guestId && <span className="text-muted-foreground" title={row.guestId}> · {guestTag(row.guestId)}</span>}
+                  {row.guestId && <span className="font-mono text-muted-foreground" title={row.guestId}> {guestTag(row.guestId)}</span>}
                   {row.reason && <span className="text-muted-foreground"> · {row.reason}</span>}
                 </span>
               </li>
@@ -281,88 +303,97 @@ function GuestsSection({
 
   const watching = guests.filter((guest) => guest.watching).length;
   return (
-    <div className="space-y-3">
-      <div className="flex items-center gap-2 text-xs">
-        <span className="font-medium text-muted-foreground">Guests</span>
-        {watching > 0 && (
-          <span className="ml-auto flex items-center gap-1.5 text-muted-foreground">
+    <>
+      <section className="space-y-1.5">
+        <SectionHeading aside={watching > 0 && (
+          <span className="flex items-center gap-1.5 text-muted-foreground">
             <WatchingDot />
             {watching} watching now
           </span>
-        )}
-      </div>
-      {guests.length > 0 && (
-        <ul className="space-y-1 text-xs">
-          {guests.map((guest) => (
-            <li className="flex items-center gap-2" key={guest.id}>
-              <span className="min-w-0 flex-1 truncate text-foreground">
-                {guest.name}
-                <span className="ml-1.5 text-muted-foreground" title={guest.id}>· {guestTag(guest.id)}</span>
-              </span>
-              {guest.watching && (
-                <span className="flex items-center gap-1.5 text-foreground">
-                  <WatchingDot />
-                  Watching now
+        )}>
+          Guests
+        </SectionHeading>
+        {guests.length === 0 ? (
+          <p className="text-xs text-muted-foreground">No guests yet. Add one to get a link.</p>
+        ) : (
+          <ul className="divide-y divide-border rounded-md border border-border">
+            {guests.map((guest) => (
+              <li className="flex h-10 items-center gap-2 pl-3 pr-1 text-xs" key={guest.id}>
+                <span className="min-w-0 flex-1 truncate">
+                  <span className="text-sm text-foreground">{guest.name}</span>
+                  {" "}
+                  <span className="font-mono text-muted-foreground" title={guest.id}>{guestTag(guest.id)}</span>
                 </span>
-              )}
-              <span className="text-muted-foreground">{guest.role === "reviewer" ? "Reviewer" : "Viewer"}</span>
-              <span className="text-muted-foreground">· {guest.redeemedAt ? "Joined" : "Link not used"}</span>
-              <Button
-                aria-label={`Remove ${guest.name}`}
-                className="size-7 text-muted-foreground hover:text-destructive"
-                disabled={removing !== null}
-                onClick={() => void remove(guest)}
-                size="icon"
-                type="button"
-                variant="ghost"
-              >
-                <ActivityMotion motion="spin" active={removing === guest.id} icon={removing === guest.id ? "Loading" : "Trash2"} className="size-3.5" aria-hidden />
-              </Button>
-            </li>
-          ))}
-        </ul>
-      )}
-      {shownLink && (
-        <div className="space-y-1.5">
-          <CopyField
-            label={`Link for ${shownLink.name}`}
-            onCopied={() => announce("Invite link copied.")}
-            onCopyFailed={() => announce("Could not copy the invite link.", true)}
-            value={shownLink.link}
-          />
-          <p className="text-xs text-muted-foreground">
-            Copy it now. It is shown once and works for one person once.
-          </p>
-        </div>
-      )}
-      <div className="flex items-center gap-2">
-        <input
-          aria-label="Guest name"
-          className="h-9 min-w-0 flex-1 rounded-md border border-input bg-transparent px-3 text-sm text-foreground outline-none placeholder:text-muted-foreground focus:ring-1 focus:ring-ring"
-          disabled={adding}
-          maxLength={60}
-          onChange={(event) => setName(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key === "Enter") {
-              event.preventDefault();
-              void add();
-            }
-          }}
-          placeholder="Guest name"
-          value={name}
-        />
-        {reviewEnabled && (
-          <div className="grid shrink-0 grid-cols-2 gap-1 rounded-md border border-border bg-muted/20 p-1">
-            <ChoiceButton active={role === "viewer"} disabled={adding} label="Viewer" onClick={() => setRole("viewer")} />
-            <ChoiceButton active={role === "reviewer"} disabled={adding} label="Reviewer" onClick={() => setRole("reviewer")} />
+                {guest.watching && (
+                  <span className="flex shrink-0 items-center gap-1.5 text-success">
+                    <WatchingDot />
+                    Watching
+                  </span>
+                )}
+                <span className="w-[4.5rem] shrink-0 rounded border border-border text-center leading-5 text-muted-foreground">
+                  {guest.role === "reviewer" ? "Reviewer" : "Viewer"}
+                </span>
+                <span className="w-[5.25rem] shrink-0 whitespace-nowrap text-muted-foreground">{guest.redeemedAt ? "Joined" : "Link not used"}</span>
+                <Button
+                  aria-label={`Remove ${guest.name}`}
+                  className="size-8 shrink-0 text-muted-foreground hover:text-destructive"
+                  disabled={removing !== null}
+                  onClick={() => void remove(guest)}
+                  size="icon"
+                  type="button"
+                  variant="ghost"
+                >
+                  <ActivityMotion motion="spin" active={removing === guest.id} icon={removing === guest.id ? "Loading" : "Trash2"} className="size-3.5" aria-hidden />
+                </Button>
+              </li>
+            ))}
+          </ul>
+        )}
+        {shownLink && (
+          <div className="space-y-1.5 rounded-md border border-border bg-muted/30 p-3">
+            <CopyField
+              label={`Link for ${shownLink.name}`}
+              onCopied={() => announce("Invite link copied.")}
+              onCopyFailed={() => announce("Could not copy the invite link.", true)}
+              value={shownLink.link}
+            />
+            <p className="text-xs text-muted-foreground">
+              Copy it now. It is shown once and works for one person once.
+            </p>
           </div>
         )}
-        <Button disabled={adding || !name.trim()} onClick={() => void add()} type="button" variant="outline">
-          <Icon name="Plus" />
-          Add
-        </Button>
-      </div>
-    </div>
+      </section>
+      <section className="space-y-1.5">
+        <SectionHeading>Add guest</SectionHeading>
+        <div className="flex h-8 items-stretch gap-2">
+          <input
+            aria-label="Guest name"
+            className="min-w-0 flex-1 rounded-md border border-input bg-transparent px-3 text-sm text-foreground outline-none placeholder:text-muted-foreground focus:ring-1 focus:ring-ring"
+            disabled={adding}
+            maxLength={60}
+            onChange={(event) => setName(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") {
+                event.preventDefault();
+                void add();
+              }
+            }}
+            placeholder="Guest name"
+            value={name}
+          />
+          {reviewEnabled && (
+            <div className="flex shrink-0 items-stretch gap-0.5 rounded-md border border-border bg-muted/20 p-0.5">
+              <ChoiceButton active={role === "viewer"} className="h-auto rounded-sm text-xs" disabled={adding} label="Viewer" onClick={() => setRole("viewer")} />
+              <ChoiceButton active={role === "reviewer"} className="h-auto rounded-sm text-xs" disabled={adding} label="Reviewer" onClick={() => setRole("reviewer")} />
+            </div>
+          )}
+          <Button className="h-auto" disabled={adding || !name.trim()} onClick={() => void add()} size="sm" type="button" variant="outline">
+            <Icon name="Plus" />
+            Add
+          </Button>
+        </div>
+      </section>
+    </>
   );
 }
 
@@ -576,7 +607,7 @@ function SessionSharePanel({ threadId }: { threadId: string }) {
     <p
       aria-live="polite"
       className={cn(
-        "h-8 overflow-y-auto break-words text-xs outline-none focus-visible:ring-1 focus-visible:ring-ring",
+        "max-h-8 overflow-y-auto break-words text-xs outline-none focus-visible:ring-1 focus-visible:ring-ring",
         messageIsError ? "text-destructive" : "text-muted-foreground",
       )}
       role="status"
@@ -592,58 +623,58 @@ function SessionSharePanel({ threadId }: { threadId: string }) {
     const locked = share.access === "password" && share.lockedUntil !== null && share.lockedUntil > Date.now();
     return (
       <>
-      <div className="min-h-0 space-y-5 overflow-y-auto p-4">
-        <div className="flex items-center gap-2 text-xs">
-          <span
-            className={cn(
-              "size-2 rounded-full",
-              share.ready
-                ? "bg-success shadow-[0_0_0_4px_color-mix(in_srgb,var(--success)_12%,transparent)]"
-                : "bg-muted-foreground/50",
-            )}
-          />
-          <span className="font-medium text-foreground">
-            {share.ready ? "Live" : "Preparing"}
-          </span>
-          <span className="ml-auto whitespace-nowrap text-muted-foreground">
-            {share.mode === "review" ? "Review" : "View"}
-            {" · "}
-            {remainingLabel}
-          </span>
-        </div>
+      <div className="min-h-0 space-y-4 overflow-y-auto p-4">
+        <section className="space-y-1.5">
+          <SectionHeading>Status</SectionHeading>
+          <div className="flex items-center gap-2 text-xs">
+            <span
+              className={cn(
+                "size-2 rounded-full",
+                share.ready
+                  ? "bg-success shadow-[0_0_0_4px_color-mix(in_srgb,var(--success)_12%,transparent)]"
+                  : "bg-muted-foreground/50",
+              )}
+            />
+            <span className="font-medium text-foreground">
+              {share.ready ? "Live" : "Preparing"}
+            </span>
+            <span className="ml-auto whitespace-nowrap text-muted-foreground">
+              {share.mode === "review" ? "Review" : "View"}
+              {" · "}
+              {remainingLabel}
+            </span>
+          </div>
+        </section>
 
-        <div className="space-y-5">
-          <CopyField
-            label="Public link"
-            onCopied={() => announce("Link copied.")}
-            onCopyFailed={() => announce("Could not copy the link.", true)}
-            value={share.publicUrl}
-          />
-          {share.access === "invite" ? (
-            <GuestsSection announce={announce} key={share.id} reviewEnabled={share.mode === "review"} shareId={share.id} />
-          ) : code ? (
-            <div className="space-y-1.5">
-              <CopyField
-                label="Access code"
-                onCopied={() => announce("Access code copied.")}
-                onCopyFailed={() => announce("Could not copy the access code.", true)}
-                value={code}
-              />
-              <p className="text-xs text-muted-foreground">
-                Copy it now. It is shown once and is not stored.
-              </p>
-            </div>
-          ) : (
-            <div className="space-y-1.5">
-              <span className="text-xs font-medium text-muted-foreground">Access code</span>
-              <p className="border-b border-border pb-2 text-xs text-muted-foreground">
-                Hidden. Rotate the code to get a new one.
-              </p>
-            </div>
-          )}
-          {share.access === "password" && <CodeWatching key={share.id} shareId={share.id} />}
-          <AuditSection threadId={threadId} />
-        </div>
+        <CopyField
+          label="Public link"
+          onCopied={() => announce("Link copied.")}
+          onCopyFailed={() => announce("Could not copy the link.", true)}
+          value={share.publicUrl}
+        />
+        {share.access === "invite" ? (
+          <GuestsSection announce={announce} key={share.id} reviewEnabled={share.mode === "review"} shareId={share.id} />
+        ) : code ? (
+          <div className="space-y-1.5">
+            <CopyField
+              label="Access code"
+              onCopied={() => announce("Access code copied.")}
+              onCopyFailed={() => announce("Could not copy the access code.", true)}
+              value={code}
+            />
+            <p className="text-xs text-muted-foreground">
+              Copy it now. It is shown once and is not stored.
+            </p>
+          </div>
+        ) : (
+          <section className="space-y-1.5">
+            <SectionHeading>Access code</SectionHeading>
+            <p className="text-xs text-muted-foreground">
+              Hidden. Rotate the code to get a new one.
+            </p>
+          </section>
+        )}
+        {share.access === "password" && <CodeWatching key={share.id} shareId={share.id} />}
 
         {locked && (
           <div className="flex gap-2 rounded-lg border border-warning/30 bg-warning/10 p-3 text-xs text-warning-text" role="alert">
@@ -671,14 +702,15 @@ function SessionSharePanel({ threadId }: { threadId: string }) {
             </Button>
           )}
           <RevokeConfirmation title={share.title} onConfirm={stop}>
-            <Button aria-label="Revoke" className="text-destructive hover:text-destructive" disabled={busy} size="icon" type="button" variant="ghost">
+            <Button className="text-destructive hover:text-destructive" disabled={busy} type="button" variant="outline">
               <ActivityMotion motion="spin" active={busy} icon={busy ? "Loading" : "CircleX"} className="size-4" aria-hidden />
+              Revoke
             </Button>
           </RevokeConfirmation>
         </div>
-        {statusMessage}
+        <AuditSection threadId={threadId} />
       </div>
-      <ShareDialogFooter />
+      <ShareDialogFooter status={statusMessage} />
       </>
     );
   }
@@ -692,9 +724,8 @@ function SessionSharePanel({ threadId }: { threadId: string }) {
       >
         <ActivityMotion motion="spin" icon="Loading" className="size-4" aria-hidden />
         <span className="sr-only">Loading share settings</span>
-        {statusMessage}
       </div>
-      <ShareDialogFooter />
+      <ShareDialogFooter status={statusMessage} />
       </>
     );
   }
@@ -772,10 +803,8 @@ function SessionSharePanel({ threadId }: { threadId: string }) {
           </p>
         </div>
       )}
-
-      {statusMessage}
       </div>
-      <ShareDialogFooter>
+      <ShareDialogFooter status={statusMessage}>
         <Button disabled={busy || sharingUnavailable} type="submit">
           {busy ? "Starting…" : "Start sharing"}
         </Button>
