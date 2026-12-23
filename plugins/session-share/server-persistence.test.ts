@@ -282,7 +282,7 @@ describe("persistent session shares", () => {
     }
   });
 
-  it("finishes a revoke within one second while 20 guests poll", async () => {
+  it("finishes the last revoke within one second with 20 guest sessions and a slow tunnel stop", async () => {
     let hang = false;
     const instance = quickHost(await availablePort(), {
       threads: {
@@ -293,37 +293,46 @@ describe("persistent session shares", () => {
     const polls = new AbortController();
     try {
       await plugin(instance.bb);
+      // The only live share, so revoke must also stop the tunnel and the server.
       const polled = await start(instance, "thr_polled");
-      // A second live share keeps the guest server up, so revoke cannot win by closing it.
-      await start(instance, "thr_other");
-      const guest = await unlock(polled, polled.accessCode!);
-      const cookie = guest.headers.get("set-cookie")!.split(";", 1)[0]!;
+      const cookies: string[] = [];
+      for (let index = 0; index < 20; index += 1) {
+        const guest = await unlock(polled, polled.accessCode!);
+        expect(guest.status).toBe(200);
+        cookies.push(guest.headers.get("set-cookie")!.split(";", 1)[0]!);
+      }
+      expect(new Set(cookies).size).toBe(20);
       hang = true;
-      const requests = Array.from({ length: 20 }, () =>
+      const requests = cookies.map((cookie) =>
         fetch(`${polled.localUrl}api/state`, { headers: { cookie }, signal: polls.signal }).catch(() => undefined));
       await new Promise((resolve) => setTimeout(resolve, 100));
+      tunnel.stop.mockImplementationOnce(() => new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 3_000)));
 
       const startedAt = performance.now();
       await instance.harness.behavior.callRpc("revoke", { shareId: polled.id });
       expect(performance.now() - startedAt).toBeLessThan(1_000);
+      expect(tunnel.stop).toHaveBeenCalled();
       expect(await instance.harness.behavior.callRpc("share", { threadId: "thr_polled" })).toEqual({ share: null });
+      const database = instance.bb.storage.database() as unknown as { prepare(sql: string): { all(): unknown[] } };
+      expect(database.prepare("SELECT id FROM persistent_shares").all()).toEqual([]);
       polls.abort();
       await Promise.all(requests);
     } finally {
       polls.abort();
       await instance.harness.lifecycle.dispose();
     }
-  });
+  }, 15_000);
 
   it("records a lockout and tells the owner by realtime", async () => {
-    const instance = quickHost(await availablePort());
+    const viewerPort = await availablePort();
+    const instance = quickHost(viewerPort);
     try {
       await plugin(instance.bb);
       const share = await start(instance, "thr_locked");
-      const port = Number(new URL(share.localUrl).port);
+      // The tunnel listener is the viewer port. It trusts cf-connecting-ip.
       const attempts = Array.from({ length: 30 }, (_, index) => new Promise<number>((resolve, reject) => {
         const outgoing = httpRequest({
-          host: "127.0.0.1", port, method: "POST", path: `/s/${share.id}/api/unlock`,
+          host: "127.0.0.1", port: viewerPort, method: "POST", path: `/s/${share.id}/api/unlock`,
           headers: {
             host: "share.example.test",
             origin: "https://share.example.test",
@@ -350,6 +359,138 @@ describe("persistent session shares", () => {
       await instance.harness.lifecycle.dispose();
     }
   });
+
+  it("stops the guest server when the tunnel does not start", async () => {
+    tunnel.start.mockClear();
+    const viewerPort = await availablePort();
+    const instance = quickHost(viewerPort);
+    try {
+      await plugin(instance.bb);
+      tunnel.start.mockRejectedValueOnce(new Error("cloudflared exited"));
+      await expect(start(instance, "thr_fail")).rejects.toThrow(/cloudflared exited/);
+      await expect(fetch(`http://127.0.0.1:${viewerPort}/`)).rejects.toThrow();
+      expect(await instance.harness.behavior.callRpc("list", null)).toEqual({ shares: [] });
+      // The port is free again, so a later start works.
+      const share = await start(instance, "thr_fail");
+      expect((await unlock(share, share.accessCode!)).status).toBe(200);
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
+  it("stops the tunnel and guest server when the share cannot be saved", async () => {
+    tunnel.start.mockClear();
+    tunnel.stop.mockClear();
+    const viewerPort = await availablePort();
+    const instance = quickHost(viewerPort);
+    try {
+      await plugin(instance.bb);
+      const database = instance.bb.storage.database() as unknown as { exec(sql: string): void };
+      database.exec("CREATE TRIGGER fail_save BEFORE INSERT ON persistent_shares BEGIN SELECT RAISE(ABORT, 'disk full'); END;");
+      await expect(start(instance, "thr_unsaved")).rejects.toThrow(/disk full/);
+      expect(tunnel.start).toHaveBeenCalledTimes(1);
+      expect(tunnel.stop).toHaveBeenCalledTimes(1);
+      await expect(fetch(`http://127.0.0.1:${viewerPort}/`)).rejects.toThrow();
+      expect(await instance.harness.behavior.callRpc("list", null)).toEqual({ shares: [] });
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
+  it("keeps the old code working when a rotate cannot be saved", async () => {
+    const instance = quickHost(await availablePort());
+    try {
+      await plugin(instance.bb);
+      const share = await start(instance, "thr_rotate");
+      const database = instance.bb.storage.database() as unknown as { exec(sql: string): void };
+      database.exec("CREATE TRIGGER fail_rotate BEFORE UPDATE ON persistent_shares BEGIN SELECT RAISE(ABORT, 'disk full'); END;");
+      await expect(instance.harness.behavior.callRpc("rotate", { shareId: share.id })).rejects.toThrow(/disk full/);
+      expect((await unlock(share, share.accessCode!)).status).toBe(200);
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
+  it("does not send queued guest feedback to Pinpoint after a revoke", async () => {
+    const previewUrl = "http://preview.example.test/";
+    let listGate: Promise<void> | null = null;
+    let listStarted: (() => void) | null = null;
+    const writes: string[] = [];
+    const row = {
+      annotation: {
+        id: "ann_guest", comment: "Too small", elementPath: "main > p", timestamp: 1, x: 1, y: 1,
+        element: "p", kind: "feedback", url: previewUrl,
+        pinpoint: { selector: null, pathname: "/", title: null, xIsPercentage: false },
+        thread: [],
+      },
+      workflowState: "open", summary: null, screenshots: [], createdAt: 1,
+      guestPending: true, guestCanDelete: true, authoredByGuest: true,
+    };
+    const instance = quickHost(await availablePort(), {
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, environmentId: "env_review" }),
+        timeline: async () => ({ rows: [] }) as never,
+      },
+      environments: { get: async () => ({ hostId: "host_review" }) as never },
+      plugins: {
+        callRpc: (async ({ method }: { method: string }) => {
+          if (method === "liveTarget") return { url: previewUrl };
+          if (method === "listGuest") {
+            listStarted?.();
+            if (listGate) await listGate;
+            return { rows: [row] };
+          }
+          writes.push(method);
+          return { ok: true };
+        }) as never,
+      },
+    });
+    try {
+      await plugin(instance.bb);
+      const share = ((await instance.harness.behavior.callRpc("start", {
+        threadId: "thr_review", durationMinutes: 60, mode: "review", tunnelMode: "quick",
+      })) as { share: StartedShare }).share;
+      const guest = await unlock(share, share.accessCode!);
+      const cookie = guest.headers.get("set-cookie")!.split(";", 1)[0]!;
+      const state = await fetch(`${share.localUrl}api/state`, { headers: { cookie } });
+      expect(state.status).toBe(200);
+      const { csrfToken } = (await state.json()) as { csrfToken: string };
+
+      const { promise: gate, resolve: release } = Promise.withResolvers<void>();
+      const { promise: started, resolve: markStarted } = Promise.withResolvers<void>();
+      listGate = gate;
+      listStarted = markStarted;
+      const feedback = fetch(`${share.localUrl}api/feedback`, {
+        method: "POST",
+        headers: {
+          cookie, "content-type": "application/json", "x-share-csrf": csrfToken,
+          origin: new URL(share.localUrl).origin,
+        },
+        body: JSON.stringify({ comment: "Agreed", intent: { id: "ann_guest", action: "reply", text: "Agreed" } }),
+      }).then((response) => response.status, () => 0);
+      await started;
+      await instance.harness.behavior.callRpc("revoke", { shareId: share.id });
+      release();
+      expect(await feedback).not.toBe(200);
+      expect(writes).not.toContain("replyGuest");
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
+  it("caps the number of live shares", async () => {
+    const instance = quickHost(await availablePort());
+    try {
+      await plugin(instance.bb);
+      for (let index = 0; index < 100; index += 1) await start(instance, `thr_cap_${index}`);
+      await expect(start(instance, "thr_cap_100")).rejects.toThrow(/At most 100 can be live/);
+      const first = (await instance.harness.behavior.callRpc("share", { threadId: "thr_cap_0" })) as { share: StartedShare };
+      await instance.harness.behavior.callRpc("revoke", { shareId: first.share.id });
+      await expect(start(instance, "thr_cap_100")).resolves.toMatchObject({ accessCode: expect.any(String) });
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  }, 30_000);
 
   it("stops the tunnel when no share is live", async () => {
     // Changed in 0.3.0: a custom tunnel used to keep running with no shares.

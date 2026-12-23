@@ -223,6 +223,10 @@ function SessionSharePanel({ threadId }: { threadId: string }) {
     return () => { requestVersion.current++; };
   }, [threadId]);
   useShareSignals(() => void refresh().catch(reportRefreshError), threadId);
+  // Forget a shown code as soon as its share is revoked, replaced or ends.
+  useEffect(() => {
+    if (shownCode && shownCode.shareId !== share?.id) setShownCode(null);
+  }, [share?.id, shownCode]);
   const preparing = share !== null && !share.ready;
   useEffect(() => {
     const timer = window.setInterval(

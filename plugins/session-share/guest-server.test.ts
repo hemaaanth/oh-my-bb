@@ -5,11 +5,14 @@ import {
   capMap,
   createGuestServer,
   formatExpiryLabel,
+  hashAccessCode,
   type GuestServerHandle,
   type GuestShareRegistration,
 } from "./guest-server.js";
 import type { ShareStatus } from "./contract.js";
-import { PREVIEW_ERROR_HEADERS } from "./preview-contract.js";
+import { PREVIEW_ERROR_HEADERS, PREVIEW_SANDBOX, preparedPreviewSchema } from "./preview-contract.js";
+
+const tunnelHost = "guest-test.trycloudflare.com";
 
 const handles: GuestServerHandle[] = [];
 const guestStateSchema = z.object({
@@ -58,6 +61,7 @@ function registration(
     expiresAt: status.expiresAt,
     reviewEnabled: status.mode === "review",
     previewUrl: status.previewUrl,
+    publicHost: () => tunnelHost,
     getState: async () => ({
       share: publicShare,
       thread: { status: "idle" },
@@ -327,6 +331,7 @@ describe("guest server", () => {
     });
     expect(navigate).toHaveBeenCalledWith(
       "http://127.0.0.1:3000/settings",
+      expect.any(Function),
     );
 
     const previewUrl =
@@ -522,16 +527,107 @@ describe("guest server", () => {
     expect(writes).toBe(1);
   });
 
-  describe("request trust", () => {
-    const tunnelHost = "guest-test.trycloudflare.com";
+  it("ends access when a share is rotated or revoked while a read waits", async () => {
+    const server = await createGuestServer({ port: 0, log: vi.fn() });
+    handles.push(server);
+    let hold: PromiseWithResolvers<void> | null = null;
+    const held = async () => { if (hold) await hold.promise; };
+    // These mocks finish their work even after access ends, so the guest
+    // server's own re-check must refuse the response. The host's check before
+    // its Pinpoint write is covered in server-persistence.test.ts.
+    const feedback = vi.fn(async (_input: unknown, _participant: string, _stillAllowed: () => boolean) => { await held(); });
+    const navigate = vi.fn(async (url: string, _stillAllowed: () => boolean) => { await held(); return { url, revision: 1 }; });
+    const base = registration({ ...shareStatus("share_race", "review"), expiresAt: null }, feedback);
+    const review = { ...shareStatus("share_race", "review"), expiresAt: null };
+    await server.addShare({
+      ...base,
+      getState: async (participant) => { await held(); return base.getState(participant); },
+      loadScreenshot: async () => { await held(); return { mime: "image/png", data: "cGl4ZWxz" }; },
+      navigate,
+      proxyRequest: async () => {
+        await held();
+        return { status: 200, contentType: "text/html", body: Buffer.from("<html>private preview</html>"), isolationVersion: 1 as const, headers: { ...PREVIEW_ERROR_HEADERS } };
+      },
+    });
+    const url = shareUrl(server, review.id);
+    const login = async () => {
+      const cookie = (await unlock(server, review.id, codeFor(review))).headers.get("set-cookie")!.split(";", 1)[0]!;
+      const state = guestStateSchema.parse(await (await fetch(`${url}api/state`, { headers: { cookie } })).json());
+      return { cookie, state, headers: { cookie, "content-type": "application/json", "x-share-csrf": state.csrfToken, origin: server.localUrl } };
+    };
+    const requests = (session: Awaited<ReturnType<typeof login>>) => [
+      fetch(`${url}api/state`, { headers: { cookie: session.cookie } }),
+      fetch(`${url}api/pinpoint-screenshot?id=pp_1&kind=element`, { headers: { cookie: session.cookie } }),
+      fetch(`${url}api/navigation`, { method: "POST", headers: session.headers, body: JSON.stringify({ url: "http://127.0.0.1:3000/next" }) }),
+      fetch(`${url}api/feedback`, { method: "POST", headers: session.headers, body: JSON.stringify({ comment: "late feedback" }) }),
+      fetch(`${url}sandbox/${session.state.proxyToken}/proxy?u=${encodeURIComponent(review.previewUrl!)}`, { redirect: "manual" })
+        .then(() => fetch(`${url}preview/${session.state.proxyToken}/index.html`)),
+    ];
 
-    /** node:http lets a test set Host and forwarding headers that fetch would not. */
+    // Rotate while every read waits.
+    let session = await login();
+    hold = Promise.withResolvers<void>();
+    let pending = requests(session);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    server.replaceAccessCredentials(review.id, await hashAccessCode(codeFor(review)));
+    hold.resolve();
+    let responses = await Promise.all(pending);
+    expect(responses.map((response) => response.status)).toEqual([401, 401, 401, 401, 401]);
+    // The host gets a live check it can run before each queued write.
+    expect(feedback.mock.calls.at(-1)![2]()).toBe(false);
+    expect(navigate.mock.calls.at(-1)![1]()).toBe(false);
+    expect(await Promise.all(responses.map((response) => response.text()))).not.toContainEqual(expect.stringContaining("private preview"));
+
+    // Revoke while every read waits.
+    hold = null;
+    session = await login();
+    hold = Promise.withResolvers<void>();
+    pending = requests(session);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    server.removeShare(review.id);
+    hold.resolve();
+    responses = await Promise.all(pending);
+    for (const response of responses) expect(response.status).toBe(401);
+  });
+
+  it("caps the live share registry", async () => {
+    const server = await createGuestServer({ port: 0, log: vi.fn() });
+    handles.push(server);
+    const accessCredentials = await hashAccessCode("capped-code-1234");
+    const add = (index: number) => {
+      const { accessCode: _accessCode, ...rest } = registration(shareStatus(`share_cap_${index}`, "view"));
+      return server.addShare({ ...rest, accessCredentials });
+    };
+    for (let index = 0; index < 200; index += 1) await add(index);
+    await expect(add(200)).rejects.toThrow(/Too many live shared sessions/);
+    // Re-adding a live share replaces it and is not a new entry.
+    await expect(add(0)).resolves.toBeDefined();
+    server.removeShare("share_cap_1");
+    await expect(add(200)).resolves.toBeDefined();
+  });
+
+  it("never lets the preview sandbox share the guest page origin", () => {
+    expect(PREVIEW_SANDBOX.split(" ")).not.toContain("allow-same-origin");
+    expect(PREVIEW_ERROR_HEADERS["content-security-policy"]).not.toContain("allow-same-origin");
+    const prepared = (sandbox: string) => preparedPreviewSchema.safeParse({
+      isolationVersion: 1, contentType: "text/html", bodyBase64: "",
+      headers: { ...PREVIEW_ERROR_HEADERS, "content-security-policy": `sandbox ${sandbox}; default-src 'none'` },
+    }).success;
+    expect(prepared(PREVIEW_SANDBOX)).toBe(true);
+    expect(prepared(`${PREVIEW_SANDBOX} allow-same-origin`)).toBe(false);
+  });
+
+  describe("request trust", () => {
+    /**
+     * node:http lets a test set Host and forwarding headers that fetch would not.
+     * Requests go to the tunnel listener unless `listener` is "local".
+     */
     function raw(
       server: GuestServerHandle,
       path: string,
-      options: { method?: string; headers?: Record<string, string>; body?: string } = {},
+      options: { method?: string; headers?: Record<string, string>; body?: string; listener?: "tunnel" | "local" } = {},
     ): Promise<{ status: number; headers: Record<string, string | string[] | undefined>; text: string }> {
-      const port = Number(new URL(server.localUrl).port);
+      const port = Number(new URL(options.listener === "local" ? server.localUrl : server.tunnelUrl).port);
       return new Promise((resolve, reject) => {
         const outgoing = httpRequest(
           { host: "127.0.0.1", port, path, method: options.method ?? "GET", headers: options.headers },
@@ -564,13 +660,14 @@ describe("guest server", () => {
     }
 
     it("ignores forged forwarding headers and refuses unknown hosts", async () => {
-      const server = await createGuestServer({ port: 0, log: vi.fn(), tunnelHosts: () => [tunnelHost] });
+      const server = await createGuestServer({ port: 0, log: vi.fn() });
       handles.push(server);
       const status = shareStatus("share_forged", "view");
       await server.addShare(registration(status));
       const localHost = new URL(server.localUrl).host;
 
       const page = await raw(server, `/s/${status.id}/`, {
+        listener: "local",
         headers: { host: localHost, "x-forwarded-host": "evil.example", "x-forwarded-proto": "https" },
       });
       expect(page.status).toBe(200);
@@ -582,8 +679,13 @@ describe("guest server", () => {
       });
       expect(tunnelPage.text).toContain(`content="https://${tunnelHost}/s/${status.id}/og.png"`);
 
-      for (const host of ["evil.example", "127.0.0.1:1", `${tunnelHost}.evil.example`]) {
+      const tunnelLoopbackHost = new URL(server.tunnelUrl).host;
+      for (const host of ["evil.example", "127.0.0.1:1", `${tunnelHost}.evil.example`, tunnelLoopbackHost, localHost]) {
         const wrongHost = await raw(server, `/s/${status.id}/`, { headers: { host } });
+        expect(wrongHost.status).toBe(421);
+      }
+      for (const host of ["evil.example", tunnelHost, tunnelLoopbackHost]) {
+        const wrongHost = await raw(server, `/s/${status.id}/`, { listener: "local", headers: { host } });
         expect(wrongHost.status).toBe(421);
       }
 
@@ -591,6 +693,7 @@ describe("guest server", () => {
       const forged = [];
       for (let index = 0; index < 13; index += 1) {
         forged.push(await raw(server, `/s/${status.id}/api/unlock`, {
+          listener: "local",
           method: "POST",
           headers: {
             host: localHost,
@@ -610,7 +713,7 @@ describe("guest server", () => {
     });
 
     it("refuses every POST, including unlock, without a matching Origin", async () => {
-      const server = await createGuestServer({ port: 0, log: vi.fn(), tunnelHosts: () => [tunnelHost] });
+      const server = await createGuestServer({ port: 0, log: vi.fn() });
       handles.push(server);
       const status = shareStatus("share_origin", "view");
       await server.addShare(registration(status));
@@ -634,7 +737,7 @@ describe("guest server", () => {
 
     it("locks a share after repeated wrong codes, tells the owner, and unlocks on rotate", async () => {
       const onLockout = vi.fn();
-      const server = await createGuestServer({ port: 0, log: vi.fn(), tunnelHosts: () => [tunnelHost], onLockout });
+      const server = await createGuestServer({ port: 0, log: vi.fn(), onLockout });
       handles.push(server);
       const status = { ...shareStatus("share_lockout", "view"), expiresAt: null };
       await server.addShare(registration(status));
@@ -655,13 +758,113 @@ describe("guest server", () => {
         error: "This link is locked after too many wrong codes. Ask the owner for a new code.",
       });
 
-      const credentials = await server.rotateAccessCode(status.id, "fresh-code-9999");
-      expect(credentials?.salt).toBeTruthy();
-      expect(await server.rotateAccessCode("share_missing", "fresh-code-9999")).toBeNull();
+      const credentials = await hashAccessCode("fresh-code-9999");
+      expect(server.replaceAccessCredentials(status.id, credentials)).toBe(true);
+      expect(server.replaceAccessCredentials("share_missing", credentials)).toBe(false);
       expect((await tunnelUnlock(server, status.id, codeFor(status), "192.0.2.2")).status).toBe(401);
       expect((await tunnelUnlock(server, status.id, "fresh-code-9999", "192.0.2.3")).status).toBe(200);
       const oldSession = await raw(server, `/s/${status.id}/api/state`, { headers: { host: tunnelHost, cookie: oldCookie } });
       expect(oldSession.status).toBe(401);
+    });
+
+    it("keeps counting a client's attempts after its window expires", async () => {
+      const server = await createGuestServer({ port: 0, log: vi.fn() });
+      handles.push(server);
+      const status = { ...shareStatus("share_window", "view"), expiresAt: null };
+      await server.addShare(registration(status));
+      const realNow = Date.now.bind(Date);
+      let offset = 0;
+      const clock = vi.spyOn(Date, "now").mockImplementation(() => realNow() + offset);
+      try {
+        for (let round = 0; round < 2; round += 1) {
+          const statuses = [];
+          for (let index = 0; index < 13; index += 1) {
+            statuses.push((await unlock(server, status.id, "incorrect")).status);
+          }
+          expect(statuses.slice(0, 12)).toEqual(Array(12).fill(401));
+          expect(statuses[12]).toBe(429);
+          offset += 10 * 60 * 1_000 + 1;
+        }
+      } finally {
+        clock.mockRestore();
+      }
+    });
+
+    it("counts only verified wrong codes toward the share lock", async () => {
+      const onLockout = vi.fn();
+      const server = await createGuestServer({ port: 0, log: vi.fn(), onLockout });
+      handles.push(server);
+      const status = { ...shareStatus("share_verified", "view"), expiresAt: null };
+      await server.addShare(registration(status));
+      const wrong = await Promise.all(
+        Array.from({ length: 29 }, (_, index) => tunnelUnlock(server, status.id, "incorrect", `198.51.100.${index}`)),
+      );
+      expect(wrong.every((response) => response.status === 401)).toBe(true);
+      expect((await tunnelUnlock(server, status.id, codeFor(status), "192.0.2.10")).status).toBe(200);
+      expect(onLockout).not.toHaveBeenCalled();
+      expect((await tunnelUnlock(server, status.id, codeFor(status), "192.0.2.11")).status).toBe(200);
+      // The 30th real failure locks.
+      expect((await tunnelUnlock(server, status.id, "incorrect", "192.0.2.12")).status).toBe(401);
+      expect(onLockout).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not lock when 30 guests send the right code at once", async () => {
+      const onLockout = vi.fn();
+      const server = await createGuestServer({ port: 0, log: vi.fn(), onLockout });
+      handles.push(server);
+      const status = { ...shareStatus("share_crowd", "view"), expiresAt: null };
+      await server.addShare(registration(status));
+      const right = await Promise.all(
+        Array.from({ length: 30 }, (_, index) => tunnelUnlock(server, status.id, codeFor(status), `198.51.100.${index}`)),
+      );
+      expect(right.map((response) => response.status)).toEqual(Array(30).fill(200));
+      expect(onLockout).not.toHaveBeenCalled();
+      expect((await tunnelUnlock(server, status.id, codeFor(status), "192.0.2.20")).status).toBe(200);
+    });
+
+    it("refuses parallel guesses above the burst limit", async () => {
+      const onLockout = vi.fn();
+      const server = await createGuestServer({ port: 0, log: vi.fn(), onLockout });
+      handles.push(server);
+      const status = { ...shareStatus("share_burst", "view"), expiresAt: null };
+      await server.addShare(registration(status));
+      const guesses = await Promise.all(
+        Array.from({ length: 40 }, (_, index) => tunnelUnlock(server, status.id, "incorrect", `198.51.100.${index}`)),
+      );
+      expect(guesses.filter((response) => response.status === 401)).toHaveLength(30);
+      expect(guesses.filter((response) => response.status === 429)).toHaveLength(10);
+      expect(onLockout).toHaveBeenCalledTimes(1);
+    });
+
+    it("trusts cf-connecting-ip only on the tunnel listener, under the share's own host", async () => {
+      const server = await createGuestServer({ port: 0, log: vi.fn() });
+      handles.push(server);
+      const first = shareStatus("share_host_first", "view");
+      const second = shareStatus("share_host_second", "view");
+      const otherHost = "other-guest.trycloudflare.com";
+      await server.addShare(registration(first));
+      await server.addShare({ ...registration(second), publicHost: () => otherHost });
+
+      // A direct loopback request cannot claim the tunnel identity.
+      const forged = await raw(server, `/s/${first.id}/api/unlock`, {
+        listener: "local",
+        method: "POST",
+        headers: {
+          host: tunnelHost,
+          origin: `https://${tunnelHost}`,
+          "cf-connecting-ip": "203.0.113.9",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ accessCode: codeFor(first) }),
+      });
+      expect(forged.status).toBe(421);
+      expect(forged.headers["set-cookie"]).toBeUndefined();
+
+      // One share's public host does not open another share.
+      expect((await raw(server, `/s/${first.id}/`, { headers: { host: otherHost } })).status).toBe(421);
+      expect((await raw(server, `/s/${second.id}/`, { headers: { host: tunnelHost } })).status).toBe(421);
+      expect((await raw(server, `/s/${second.id}/`, { headers: { host: otherHost } })).status).toBe(200);
+      expect((await tunnelUnlock(server, first.id, codeFor(first), "203.0.113.10")).status).toBe(200);
     });
 
     it("shows no share name before login", async () => {

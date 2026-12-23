@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { randomBytes, scrypt, timingSafeEqual } from "node:crypto";
 import { promisify } from "node:util";
 import {
@@ -29,6 +29,7 @@ const SHARE_LOCK_MS = 15 * 60 * 1_000;
 const MAX_SESSIONS = 2_000;
 const MAX_ATTEMPT_BUCKETS = 10_000;
 const MAX_SCREENSHOT_RECEIPTS = 50;
+const MAX_GUEST_SHARES = 200;
 const LOCKED_MESSAGE =
   "This link is locked after too many wrong codes. Ask the owner for a new code.";
 const unlockBodySchema = z.object({ accessCode: z.string().catch("") });
@@ -125,6 +126,19 @@ export interface GuestProxyResponse {
   headers?: Record<string, string>;
 }
 
+/**
+ * Thrown when a guest's access ended while its request waited. The guest
+ * server answers 401. Queued writes call `stillAllowed()` and throw this.
+ */
+export class GuestAccessEndedError extends Error {
+  constructor() {
+    super("Guest access expired.");
+  }
+}
+
+/** Returns false once the guest's session, or the share, has ended. */
+export type StillAllowed = () => boolean;
+
 export interface GuestShareRegistration {
   id: string;
   accessCode?: string;
@@ -132,10 +146,15 @@ export interface GuestShareRegistration {
   expiresAt: number | null;
   reviewEnabled: boolean;
   previewUrl?: string | null;
+  /**
+   * The public host (host[:port]) of this share's tunnel. The tunnel listener
+   * serves this share only for this Host. Null while no tunnel is known.
+   */
+  publicHost?(): string | null;
   getState(participantRef: string): Promise<GuestState>;
-  submitFeedback(input: GuestFeedback, participantRef: string): Promise<GuestCaptureResult | void>;
+  submitFeedback(input: GuestFeedback, participantRef: string, stillAllowed: StillAllowed): Promise<GuestCaptureResult | void>;
   uploadScreenshot?(input: { token: string; kind: "element" | "viewport"; mime: "image/png" | "image/webp" | "image/jpeg"; screenshot: string }): Promise<void>;
-  navigate?(url: string): Promise<GuestNavigation>;
+  navigate?(url: string, stillAllowed: StillAllowed): Promise<GuestNavigation>;
   loadScreenshot?(input: {
     id: string;
     kind: "element" | "viewport";
@@ -144,15 +163,14 @@ export interface GuestShareRegistration {
 }
 
 interface GuestServerOptions {
+  /**
+   * The tunnel listener's port. cloudflared sends guest traffic here. Only
+   * this listener reads `cf-connecting-ip`, and only for a share's own
+   * public Host. A separate loopback listener on a random port serves local
+   * requests and never reads that header.
+   */
   port: number;
   log(message: string): void;
-  /**
-   * Public hosts (host[:port]) of the running tunnels. Only requests that
-   * carry one of these Host values may use `cf-connecting-ip`, because
-   * cloudflared sets it. Loopback hosts on the bound port are also accepted.
-   * Every other Host is refused.
-   */
-  tunnelHosts?(): readonly string[];
   /** Called once when a share locks after too many wrong codes. */
   onLockout?(shareId: string, lockedUntil: number): void;
 }
@@ -160,7 +178,10 @@ interface GuestServerOptions {
 interface RegisteredGuestShare extends GuestShareRegistration {
   accessCodeSalt: Buffer;
   accessCodeHash: Buffer;
+  /** Wrong codes confirmed by the hash check in this window. */
   failedAttempts: number;
+  /** Unlock checks still running. They count toward the burst limit only. */
+  pendingChecks: number;
   failuresResetAt: number;
   lockedUntil: number;
 }
@@ -180,18 +201,21 @@ interface AttemptBucket {
 }
 
 export interface GuestServerHandle {
+  /** Loopback listener for local use. It never trusts tunnel headers. */
   localUrl: string;
+  /** Tunnel listener. Point cloudflared here, and nothing else. */
+  tunnelUrl: string;
   addShare(
     registration: GuestShareRegistration,
   ): Promise<GuestAccessCredentials>;
   /**
-   * Replace a share's access code. Ends its guest sessions and clears any
-   * lockout. Returns null when the share is not registered.
+   * Replace a share's access credentials. Ends its guest sessions and clears
+   * any lockout. Returns false when the share is not registered.
    */
-  rotateAccessCode(
+  replaceAccessCredentials(
     shareId: string,
-    accessCode: string,
-  ): Promise<GuestAccessCredentials | null>;
+    credentials: GuestAccessCredentials,
+  ): boolean;
   removeShare(shareId: string): void;
   close(): Promise<void>;
 }
@@ -211,7 +235,7 @@ function scryptBuffer(accessCode: string, salt: Buffer): Promise<Buffer> {
   return scryptAsync(accessCode, salt, 32);
 }
 
-async function hashAccessCode(
+export async function hashAccessCode(
   accessCode: string,
 ): Promise<GuestAccessCredentials> {
   const salt = randomBytes(16);
@@ -324,39 +348,53 @@ async function readJson(request: IncomingMessage): Promise<unknown> {
 }
 
 interface RequestAccess {
+  /** The Host header, lowercased. */
+  host: string;
   /** The origin the browser used. Every write must send it as Origin. */
   origin: string;
   /** The address used for per-client attempt limits. */
   client: string;
 }
 
+type Listener = "tunnel" | "local";
+
 /**
- * Decide who sent a request from its Host header. `x-forwarded-*` is never
- * read. `cf-connecting-ip` is read only for a running tunnel's host, because
- * the Cloudflare edge sets it there.
+ * Decide who sent a request. `x-forwarded-*` is never read.
+ *
+ * The local listener accepts only its own loopback Host and uses the socket
+ * address. The tunnel listener accepts only a live share's public Host and
+ * reads `cf-connecting-ip`, which the Cloudflare edge sets.
+ *
+ * shortcut: the tunnel listener is a loopback TCP port, so a local process
+ * can also reach it and set `cf-connecting-ip`. cloudflared quick tunnels
+ * cannot target a Unix socket (`--url` is required and `--unix-socket` must
+ * be used alone). The share-wide lock does not depend on this header, so it
+ * still bounds guessing. Move to a 0600 Unix socket if cloudflared allows it.
  */
 function requestAccess(
   request: IncomingMessage,
+  listener: Listener,
   localPort: number,
-  tunnelHosts: readonly string[],
+  publicHosts: ReadonlySet<string>,
 ): RequestAccess | null {
   const host = request.headers.host?.toLowerCase();
   if (!host) return null;
   const socketAddress = request.socket.remoteAddress ?? "unknown";
-  if (tunnelHosts.includes(host)) {
-    const cloudflareAddress = request.headers["cf-connecting-ip"];
-    return {
-      origin: `https://${host}`,
-      client:
-        typeof cloudflareAddress === "string" && cloudflareAddress
-          ? cloudflareAddress
-          : socketAddress,
-    };
+  if (listener === "local") {
+    return host === `127.0.0.1:${localPort}` || host === `localhost:${localPort}`
+      ? { host, origin: `http://${host}`, client: socketAddress }
+      : null;
   }
-  if (host === `127.0.0.1:${localPort}` || host === `localhost:${localPort}`) {
-    return { origin: `http://${host}`, client: socketAddress };
-  }
-  return null;
+  if (!publicHosts.has(host)) return null;
+  const cloudflareAddress = request.headers["cf-connecting-ip"];
+  return {
+    host,
+    origin: `https://${host}`,
+    client:
+      typeof cloudflareAddress === "string" && cloudflareAddress
+        ? cloudflareAddress
+        : socketAddress,
+  };
 }
 
 /** Drop the oldest entries (Map insertion order) above the limit. */
@@ -379,8 +417,17 @@ export async function createGuestServer(
   const sessions = new Map<string, GuestSession>();
   const proxySessions = new Map<string, GuestSession>();
   const attempts = new Map<string, AttemptBucket>();
-  let localPort = options.port;
+  let localPort = 0;
   let openGraphImage: Promise<Buffer> | null = null;
+
+  function publicHosts(): Set<string> {
+    const hosts = new Set<string>();
+    for (const share of shares.values()) {
+      const host = share.publicHost?.()?.toLowerCase();
+      if (host) hosts.add(host);
+    }
+    return hosts;
+  }
 
   function dropSession(token: string, session: GuestSession): void {
     sessions.delete(token);
@@ -396,17 +443,13 @@ export async function createGuestServer(
     }
   }
 
-  const server = createServer(async (request, response) => {
+  const handle = (listener: Listener) => async (request: IncomingMessage, response: ServerResponse) => {
     try {
       const url = new URL(request.url ?? "/", "http://session-share.local");
       if (/^\/s\/[^/]+\/(?:sandbox|preview)\//.test(url.pathname)) {
         for (const [name, value] of Object.entries(PREVIEW_ERROR_HEADERS)) response.setHeader(name, value);
       }
-      const access = requestAccess(
-        request,
-        localPort,
-        options.tunnelHosts?.() ?? [],
-      );
+      const access = requestAccess(request, listener, localPort, publicHosts());
       if (!access) {
         sendJson(response, 421, { error: "Unknown host." });
         return;
@@ -446,6 +489,11 @@ export async function createGuestServer(
         }
         return;
       }
+      // A share answers on the tunnel listener only under its own public host.
+      if (listener === "tunnel" && share.publicHost?.()?.toLowerCase() !== access.host) {
+        sendJson(response, 421, { error: "Unknown host." });
+        return;
+      }
 
       const now = Date.now();
       if (share.expiresAt !== null && now >= share.expiresAt) {
@@ -479,7 +527,14 @@ export async function createGuestServer(
       } else if (token && !session) {
         sessions.delete(token);
       }
-
+      // Rotate and revoke can land while a request waits. Check again after
+      // every await, and right before every queued write.
+      const shareLive = (at: number) =>
+        shares.get(shareId) === share && (share.expiresAt === null || share.expiresAt > at);
+      const stillAllowed: StillAllowed = () => {
+        const at = Date.now();
+        return shareLive(at) && session !== undefined && sessions.get(token!) === session && session.expiresAt > at;
+      };
 
       if (isPublicRead(request) && route === "") {
         setCommonHeaders(response);
@@ -531,55 +586,63 @@ export async function createGuestServer(
           sendJson(response, 429, { error: "Too many attempts. Try again later." });
           return;
         }
-        bucket.count += 1;
-        if (!attempts.has(attemptKey)) {
-          for (const [key, expiredBucket] of attempts) {
-            if (expiredBucket.resetsAt <= now) attempts.delete(key);
-          }
-          attempts.set(attemptKey, bucket);
-          capMap(attempts, MAX_ATTEMPT_BUCKETS);
-        }
-        // Reserve a share-wide attempt before the slow hash check, so
-        // parallel guesses cannot pass the lock check together.
         if (share.failuresResetAt <= now) {
           share.failedAttempts = 0;
           share.failuresResetAt = now + ATTEMPT_WINDOW_MS;
         }
-        share.failedAttempts += 1;
-        if (share.failedAttempts >= SHARE_LOCK_THRESHOLD) {
-          share.failedAttempts = 0;
-          share.lockedUntil = now + SHARE_LOCK_MS;
-          options.log(`share ${shareId} locked after repeated wrong access codes`);
-          options.onLockout?.(shareId, share.lockedUntil);
+        // Burst limit: checks in flight plus confirmed failures. It refuses
+        // parallel guesses before the slow hash, but never locks the share.
+        if (share.failedAttempts + share.pendingChecks >= SHARE_LOCK_THRESHOLD) {
+          sendJson(response, 429, { error: "Too many attempts. Try again later." });
+          return;
         }
-        const body = unlockBodySchema.parse(await readJson(request));
-        const accessCode = body.accessCode;
+        bucket.count += 1;
+        // Always store the bucket. An expired one is replaced, not kept.
+        attempts.set(attemptKey, bucket);
+        for (const [key, expiredBucket] of attempts) {
+          if (expiredBucket.resetsAt <= now) attempts.delete(key);
+        }
+        capMap(attempts, MAX_ATTEMPT_BUCKETS);
+        share.pendingChecks += 1;
+        let correct = false;
         const credentials = { salt: share.accessCodeSalt, hash: share.accessCodeHash };
-        if (
-          !(await verifyAccessCode(
-            accessCode,
-            credentials.salt,
-            credentials.hash,
-          ))
-        ) {
+        try {
+          const body = unlockBodySchema.parse(await readJson(request));
+          correct = await verifyAccessCode(body.accessCode, credentials.salt, credentials.hash);
+        } finally {
+          share.pendingChecks -= 1;
+        }
+        // A rotate during the check makes the result stale. Count nothing.
+        const rotated = share.accessCodeHash !== credentials.hash;
+        if (!correct && !rotated && shares.get(shareId) === share) {
+          const checkedAt = Date.now();
+          if (share.failuresResetAt <= checkedAt) {
+            share.failedAttempts = 0;
+            share.failuresResetAt = checkedAt + ATTEMPT_WINDOW_MS;
+          }
+          share.failedAttempts += 1;
+          if (share.failedAttempts >= SHARE_LOCK_THRESHOLD && share.lockedUntil <= checkedAt) {
+            share.failedAttempts = 0;
+            share.lockedUntil = checkedAt + SHARE_LOCK_MS;
+            options.log(`share ${shareId} locked after repeated wrong access codes`);
+            options.onLockout?.(shareId, share.lockedUntil);
+          }
+        }
+        if (!correct || rotated) {
           sendJson(response, 401, { error: "Incorrect access code." });
           return;
         }
-        if (share.accessCodeHash !== credentials.hash) {
-          // The code was rotated while this attempt was checked.
-          sendJson(response, 401, { error: "Incorrect access code." });
+        if (share.lockedUntil > Date.now()) {
+          // The share locked while this check ran.
+          sendJson(response, 429, { error: LOCKED_MESSAGE });
           return;
         }
-        share.failedAttempts = Math.max(0, share.failedAttempts - 1);
-        if (shares.get(shareId) !== share || (share.expiresAt !== null && Date.now() >= share.expiresAt)) {
+        if (!shareLive(Date.now())) {
           sendJson(response, 410, { error: "This shared session is unavailable." });
           return;
         }
         for (const [expiredToken, expiredSession] of sessions) {
           if (expiredSession.expiresAt <= now) dropSession(expiredToken, expiredSession);
-        }
-        for (const [key, expiredBucket] of attempts) {
-          if (expiredBucket.resetsAt <= now) attempts.delete(key);
         }
         attempts.delete(attemptKey);
         const token = randomBytes(32).toString("base64url");
@@ -649,6 +712,11 @@ export async function createGuestServer(
           publicOrigin,
           publicProxyBase,
         });
+        const proxyAt = Date.now();
+        if (!shareLive(proxyAt) || proxySessions.get(proxyToken) !== proxySession || proxySession.expiresAt <= proxyAt) {
+          sendJson(response, 401, { error: "Shared preview access expired." });
+          return;
+        }
         if (proxyResponse.isolationVersion !== 1 || proxyResponse.body.length > PREVIEW_MAX_BYTES) {
           throw new Error("Pinpoint returned an incompatible preview isolation contract.");
         }
@@ -681,9 +749,10 @@ export async function createGuestServer(
           return;
         }
         const body = navigationBodySchema.parse(await readJson(request));
-        sendJson(response, 200, {
-          navigation: await share.navigate(body.url),
-        });
+        if (!stillAllowed()) throw new GuestAccessEndedError();
+        const navigation = await share.navigate(body.url, stillAllowed);
+        if (!stillAllowed()) throw new GuestAccessEndedError();
+        sendJson(response, 200, { navigation });
         return;
       }
       if (
@@ -697,14 +766,15 @@ export async function createGuestServer(
           sendJson(response, 400, { error: "Invalid screenshot request." });
           return;
         }
-        sendJson(response, 200, {
-          shot: await share.loadScreenshot({ id, kind }, session.participantRef),
-        });
+        const shot = await share.loadScreenshot({ id, kind }, session.participantRef);
+        if (!stillAllowed()) throw new GuestAccessEndedError();
+        sendJson(response, 200, { shot });
         return;
       }
 
       if (request.method === "GET" && route === "api/state") {
         const state = await share.getState(session.participantRef);
+        if (!stillAllowed()) throw new GuestAccessEndedError();
         sendJson(response, 200, {
           ...state,
           expiresIn: formatExpiryLabel(state.share.expiresAt, now),
@@ -724,7 +794,7 @@ export async function createGuestServer(
         if (receipt && receipt.expiresAt <= Date.now()) session.screenshotReceipts.delete(body.clientId);
         const pageUrl = new URL(body.url);
         pageUrl.hash = "";
-        if (session.expiresAt <= Date.now() || shares.get(shareId) !== share || !receipt || receipt.expiresAt <= Date.now() || receipt.pageUrl !== pageUrl.href) {
+        if (!stillAllowed() || !receipt || receipt.expiresAt <= Date.now() || receipt.pageUrl !== pageUrl.href) {
           sendJson(response, 403, { error: "Screenshot capture authorization expired or does not match this session and page." });
           return;
         }
@@ -768,7 +838,7 @@ export async function createGuestServer(
           });
           return;
         }
-        if (session.expiresAt <= Date.now() || shares.get(shareId) !== share) {
+        if (!stillAllowed()) {
           sendJson(response, 401, { error: "Guest access expired." });
           return;
         }
@@ -778,7 +848,8 @@ export async function createGuestServer(
           selectedText: body.selectedText?.slice(0, 4_000) ?? null,
           pinpointPayload,
           pinpointIntent: body.intent ?? null,
-        }, session.participantRef);
+        }, session.participantRef, stillAllowed);
+        if (!stillAllowed()) throw new GuestAccessEndedError();
         if (capture?.screenshotUpload) {
           for (const [id, receipt] of session.screenshotReceipts) {
             if (receipt.expiresAt <= Date.now()) session.screenshotReceipts.delete(id);
@@ -799,6 +870,10 @@ export async function createGuestServer(
 
       sendJson(response, 404, { error: "Not found." });
     } catch (error) {
+      if (error instanceof GuestAccessEndedError) {
+        sendJson(response, 401, { error: error.message });
+        return;
+      }
       if (error instanceof z.ZodError || error instanceof SyntaxError || error instanceof URIError) {
         sendJson(response, 400, { error: "Invalid guest request." });
         return;
@@ -810,24 +885,46 @@ export async function createGuestServer(
         error: "The shared session could not process that request.",
       });
     }
-  });
+  };
 
-  const { promise: listening, resolve, reject } = Promise.withResolvers<void>();
-  server.once("listening", resolve);
-  server.once("error", reject);
-  server.listen(options.port, "127.0.0.1");
-  await listening;
-
-  const address = server.address();
-  if (!address || typeof address === "string") {
-    server.close();
-    throw new Error("session viewer did not bind a TCP port");
+  const listen = async (server: Server, port: number) => {
+    const { promise: listening, resolve, reject } = Promise.withResolvers<void>();
+    server.once("listening", resolve);
+    server.once("error", reject);
+    server.listen(port, "127.0.0.1");
+    await listening;
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("session viewer did not bind a TCP port");
+    return address.port;
+  };
+  const stop = async (server: Server) => {
+    if (!server.listening) return;
+    server.closeAllConnections();
+    const { promise, resolve: closed } = Promise.withResolvers<void>();
+    server.close(() => closed());
+    await promise;
+  };
+  // The tunnel connector is the only client that should use the tunnel port.
+  // Loopback guests use their own random port, so a forged tunnel header on the
+  // local port is never trusted.
+  const tunnelServer = createServer(handle("tunnel"));
+  const localServer = createServer(handle("local"));
+  let tunnelPort: number;
+  try {
+    tunnelPort = await listen(tunnelServer, options.port);
+    localPort = await listen(localServer, 0);
+  } catch (error) {
+    await Promise.all([stop(tunnelServer), stop(localServer)]);
+    throw error;
   }
-  localPort = address.port;
 
   return {
-    localUrl: `http://127.0.0.1:${address.port}`,
+    localUrl: `http://127.0.0.1:${localPort}`,
+    tunnelUrl: `http://127.0.0.1:${tunnelPort}`,
     async addShare(registration) {
+      if (!shares.has(registration.id) && shares.size >= MAX_GUEST_SHARES) {
+        throw new Error("Too many live shared sessions.");
+      }
       const credentials =
         registration.accessCredentials ??
         (registration.accessCode
@@ -843,23 +940,22 @@ export async function createGuestServer(
         accessCodeSalt: credentials.salt,
         accessCodeHash: credentials.hash,
         failedAttempts: 0,
+        pendingChecks: 0,
         failuresResetAt: 0,
         lockedUntil: 0,
       });
       return credentials;
     },
-    async rotateAccessCode(shareId, accessCode) {
-      if (!shares.has(shareId)) return null;
-      const credentials = await hashAccessCode(accessCode);
+    replaceAccessCredentials(shareId, credentials) {
       const share = shares.get(shareId);
-      if (!share) return null;
+      if (!share) return false;
       share.accessCodeSalt = credentials.salt;
       share.accessCodeHash = credentials.hash;
       share.failedAttempts = 0;
       share.failuresResetAt = 0;
       share.lockedUntil = 0;
       dropShareAccess(shareId);
-      return credentials;
+      return true;
     },
     removeShare(shareId) {
       shares.delete(shareId);
@@ -870,10 +966,7 @@ export async function createGuestServer(
       sessions.clear();
       proxySessions.clear();
       attempts.clear();
-      server.closeAllConnections();
-      const { promise, resolve: closed } = Promise.withResolvers<void>();
-      server.close(() => closed());
-      await promise;
+      await Promise.all([stop(tunnelServer), stop(localServer)]);
     },
   };
 }

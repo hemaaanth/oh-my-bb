@@ -25,7 +25,35 @@ export const SHARE_MIGRATIONS = [
   // the plaintext code; this removes it from existing rows. The column stays
   // because SQLite cannot drop a NOT NULL column without a table rebuild.
   `UPDATE persistent_shares SET access_code = ''`,
+  // Clearing a column leaves the old bytes in free pages and the WAL file.
+  // This marker asks discardFreedPlaintext to rewrite the file once.
+  `CREATE TABLE session_share_scrub (pending INTEGER NOT NULL);
+   INSERT INTO session_share_scrub (pending) VALUES (1)`,
 ] as const;
+
+/**
+ * Remove freed plaintext from the database file and its WAL. Run after
+ * migrations, outside any transaction. Returns true when no scrub is pending.
+ * shortcut: copies the filesystem kept elsewhere (snapshots, backups, SSD
+ * remapping) are out of reach; document that for owners who need more.
+ */
+export function discardFreedPlaintext(database: Database.Database): boolean {
+  // Zero pages freed from now on, so later deletes do not leave codes behind.
+  database.pragma("secure_delete = ON");
+  const pending = database
+    .prepare("SELECT count(*) AS count FROM session_share_scrub")
+    .get() as { count: number };
+  if (pending.count === 0) return true;
+  database.exec("VACUUM");
+  if (!checkpointed(database)) return false;
+  database.exec("DELETE FROM session_share_scrub");
+  return checkpointed(database);
+}
+
+function checkpointed(database: Database.Database): boolean {
+  const [result] = database.pragma("wal_checkpoint(TRUNCATE)") as Array<{ busy: number }>;
+  return result?.busy === 0;
+}
 
 export interface PersistentShare {
   id: string;

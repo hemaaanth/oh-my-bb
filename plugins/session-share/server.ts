@@ -5,6 +5,8 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { rpcContract, type ShareMode, type ShareStatus, type TunnelMode } from "./contract.js";
 import {
   createGuestServer,
+  GuestAccessEndedError,
+  hashAccessCode,
   type GuestMessage,
   type GuestNavigation,
   type GuestServerHandle,
@@ -21,6 +23,7 @@ import { startCloudflareTunnel, type TunnelHandle } from "./tunnel.js";
 import {
   SHARE_MIGRATIONS,
   createShareStore,
+  discardFreedPlaintext,
   type PersistentShare,
 } from "./share-store.js";
 import { preparedPreviewSchema, PREVIEW_MAX_BYTES } from "./preview-contract.js";
@@ -235,10 +238,20 @@ export async function retryPreviewHostBusy<T>(
   }
 }
 
+// shortcut: a fixed cap on live shares; make it a setting if owners need more.
+const MAX_LIVE_SHARES = 100;
+
 export default async function plugin(bb: BbPluginApi) {
   const database = bb.storage.database();
   bb.storage.migrate(database, [...SHARE_MIGRATIONS]);
   const shareStore = createShareStore(database);
+  try {
+    if (!discardFreedPlaintext(database)) {
+      bb.log.warn("could not finish removing old access codes from disk; will retry at next start");
+    }
+  } catch (error) {
+    bb.log.warn(`could not remove old access codes from disk: ${String(error)}`);
+  }
   const settings = bb.settings.define({
     tunnelToken: {
       type: "string",
@@ -261,7 +274,7 @@ export default async function plugin(bb: BbPluginApi) {
     viewerPort: {
       type: "string",
       label: "Viewer port",
-      description: "Local-only port for shared viewers.",
+      description: "Local-only port the tunnel connects to.",
       default: "43127",
     },
   });
@@ -270,6 +283,8 @@ export default async function plugin(bb: BbPluginApi) {
   const shareIdByThread = new Map<string, string>();
   const hostClient = bb.hosts.experimental_client({ contract: hostContract });
   let guestServer: GuestServerHandle | null = null;
+  /** Background stops of tunnels and the guest server. Await before reuse. */
+  let teardown: Promise<void> = Promise.resolve();
   const tunnelState: Record<TunnelMode, TunnelState> = {
     quick: { handle: null, ready: false, retryCount: 0 },
     custom: { handle: null, ready: false, retryCount: 0 },
@@ -397,11 +412,6 @@ export default async function plugin(bb: BbPluginApi) {
     guestServer = await createGuestServer({
       port,
       log: (message) => bb.log.warn(message),
-      // Only running tunnels may claim cf-connecting-ip. Any other Host is refused.
-      tunnelHosts: () =>
-        Object.values(tunnelState).flatMap((state) =>
-          state.handle ? [new URL(state.handle.publicUrl).host] : [],
-        ),
       onLockout: (shareId, lockedUntil) => {
         const share = shares.get(shareId);
         if (!share) return;
@@ -497,7 +507,7 @@ export default async function plugin(bb: BbPluginApi) {
     const replacement = await ensureTunnel(
       "quick",
       normalizeTunnelConfiguration(await settings.get()),
-      guestServer.localUrl,
+      guestServer.tunnelUrl,
     );
     for (const share of quickShares) {
       share.status.publicUrl = `${replacement.publicUrl}${sharePath(share.status.id)}`;
@@ -543,7 +553,7 @@ export default async function plugin(bb: BbPluginApi) {
         await ensureTunnel(
           "custom",
           tunnelConfiguration,
-          guestServer.localUrl,
+          guestServer.tunnelUrl,
         );
       } catch (error) {
         bb.log.warn(`could not restart custom tunnel: ${String(error)}`);
@@ -555,7 +565,12 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
 
-  async function stopUnusedInfrastructure(mode: TunnelMode): Promise<void> {
+  /**
+   * Drop the handles no live share uses, at once, then stop them. Callers that
+   * do not wait still see the handles gone; `teardown` tracks the slow part.
+   */
+  function stopUnusedInfrastructure(mode: TunnelMode): Promise<void> {
+    const stops: Promise<unknown>[] = [];
     const modeStillUsed = Array.from(shares.values()).some(
       (share) => share.status.tunnelMode === mode,
     );
@@ -566,17 +581,22 @@ export default async function plugin(bb: BbPluginApi) {
       state.handle = null;
       state.ready = false;
       state.retryCount = 0;
-      await tunnel?.stop().catch((error) =>
-        bb.log.warn(`could not stop ${mode} tunnel: ${String(error)}`),
-      );
+      if (tunnel) {
+        stops.push(tunnel.stop().catch((error) =>
+          bb.log.warn(`could not stop ${mode} tunnel: ${String(error)}`),
+        ));
+      }
     }
     if (shares.size === 0 && guestServer) {
       const server = guestServer;
       guestServer = null;
-      await server.close().catch((error) =>
+      stops.push(server.close().catch((error) =>
         bb.log.warn(`could not stop guest server: ${String(error)}`),
-      );
+      ));
     }
+    const done = Promise.all(stops).then(() => undefined);
+    teardown = Promise.all([teardown, done]).then(() => undefined);
+    return done;
   }
 
   async function stopShare(shareId: string, reason: string): Promise<boolean> {
@@ -584,11 +604,12 @@ export default async function plugin(bb: BbPluginApi) {
     const persisted = shareStore.get(shareId);
     if (!current && !persisted) return false;
     const threadId = current?.status.threadId ?? persisted!.threadId;
+    // Cut access and persist the revoke first. Tunnel and server teardown can
+    // be slow, so it runs after the caller gets its answer.
     if (current) {
       shares.delete(shareId);
       clearTimeout(current.expiryTimer ?? undefined);
       guestServer?.removeShare(shareId);
-      await stopUnusedInfrastructure(current.status.tunnelMode);
     }
     if (shareIdByThread.get(threadId) === shareId) {
       shareIdByThread.delete(threadId);
@@ -600,6 +621,7 @@ export default async function plugin(bb: BbPluginApi) {
       threadId,
       state: "stopped",
     });
+    if (current) void stopUnusedInfrastructure(current.status.tunnelMode);
     return true;
   }
 
@@ -673,6 +695,9 @@ export default async function plugin(bb: BbPluginApi) {
       }
     }
 
+    if (!restored && shares.size >= MAX_LIVE_SHARES) {
+      throw new Error(`Stop a shared session first. At most ${MAX_LIVE_SHARES} can be live.`);
+    }
     const configuration = await settings.get();
     const port = parsePort(configuration.viewerPort);
     const tunnelConfiguration = normalizeTunnelConfiguration(configuration);
@@ -707,312 +732,320 @@ export default async function plugin(bb: BbPluginApi) {
     if (previewUrl && !hostId) {
       throw new Error("The Pinpoint target thread has no connected environment host.");
     }
+    // A stopped server may still hold the viewer port.
+    await teardown;
     const server = await ensureGuestServer(port);
-    const tunnel = await ensureTunnel(
-      input.tunnelMode,
-      tunnelConfiguration,
-      server.localUrl,
-    );
-
-    const startedAt = restored?.startedAt ?? Date.now();
-    const expiresAt = restored
-      ? restored.expiresAt
-      : input.durationMinutes === 0
-        ? null
-        : startedAt + input.durationMinutes * 60_000;
-    const reviewRef = restored?.reviewRef ?? (previewUrl ? `review_${randomBytes(32).toString("hex")}` : "");
+    let shareAdded = false;
     const shareId =
       restored?.id ?? `share_${randomBytes(18).toString("base64url")}`;
-    // A restored share keeps its stored hash. Its code is never shown again.
-    const accessCode = restored ? null : generateAccessCode();
-    const path = sharePath(shareId);
-    const status: ShareStatus = {
-      id: shareId,
-      threadId: input.threadId,
-      title: threadTitle(thread),
-      mode: input.mode,
-      tunnelMode: input.tunnelMode,
-      publicUrl: `${tunnel.publicUrl}${path}`,
-      localUrl: `${server.localUrl}${path}`,
-      previewUrl,
-      ready: tunnelState[input.tunnelMode].ready,
-      startedAt,
-      expiresAt,
-      lockedUntil: null,
-    };
-    const serializeGuest = createQueue();
-    let navigation: GuestNavigation | null = previewUrl
-      ? { url: previewUrl, revision: 0 }
-      : null;
-    let pendingGuestNavigation = false;
-    let proxyError: string | null = null;
-    let proxyErrorExpiresAt = 0;
-    const renderedMessageCache = new Map<
-      string,
-      { markdown: string; html: string }
-    >();
-    const renderMessage = async (
-      messageId: string,
-      markdown: string,
-    ): Promise<string> => {
-      const cached = renderedMessageCache.get(messageId);
-      if (cached?.markdown === markdown) return cached.html;
-      const html = renderSharedMarkdown(markdown);
-      renderedMessageCache.set(messageId, { markdown, html });
-      if (renderedMessageCache.size > 200) {
-        renderedMessageCache.delete(renderedMessageCache.keys().next().value!);
-      }
-      return html;
-    };
-    const moveOwnerToNavigation = async (): Promise<boolean> => {
-      if (!navigation) return false;
-      try {
-        const moved = await bb.sdk.plugins.callRpc({
-          pluginId: "pinpoint",
-          method: "navigateLiveTarget",
-          input: {
-            threadId: input.threadId,
-            url: navigation.url,
-            shareId,
-            revision: navigation.revision,
-          },
-          outputSchema: pinpointRemoveOutputSchema,
-        });
-        pendingGuestNavigation = !moved.ok;
-        return moved.ok;
-      } catch (error) {
-        pendingGuestNavigation = true;
-        bb.log.warn(`could not move the owner Pinpoint panel: ${String(error)}`);
-        return false;
-      }
-    };
-    const syncOwnerNavigation = async (): Promise<void> => {
-      if (!previewUrl) return;
-      try {
-        const liveTarget = await bb.sdk.plugins.callRpc({
-          pluginId: "pinpoint",
-          method: "liveTarget",
-          input: { threadId: input.threadId },
-          outputSchema: pinpointLiveTargetOutputSchema,
-        });
-        if (!liveTarget.url) return;
-        if (pendingGuestNavigation) {
-          await moveOwnerToNavigation();
-          return;
+    try {
+      const tunnel = await ensureTunnel(
+        input.tunnelMode,
+        tunnelConfiguration,
+        server.tunnelUrl,
+      );
+
+      const startedAt = restored?.startedAt ?? Date.now();
+      const expiresAt = restored
+        ? restored.expiresAt
+        : input.durationMinutes === 0
+          ? null
+          : startedAt + input.durationMinutes * 60_000;
+      const reviewRef = restored?.reviewRef ?? (previewUrl ? `review_${randomBytes(32).toString("hex")}` : "");
+      // A restored share keeps its stored hash. Its code is never shown again.
+      const accessCode = restored ? null : generateAccessCode();
+      const path = sharePath(shareId);
+      const status: ShareStatus = {
+        id: shareId,
+        threadId: input.threadId,
+        title: threadTitle(thread),
+        mode: input.mode,
+        tunnelMode: input.tunnelMode,
+        publicUrl: `${tunnel.publicUrl}${path}`,
+        localUrl: `${server.localUrl}${path}`,
+        previewUrl,
+        ready: tunnelState[input.tunnelMode].ready,
+        startedAt,
+        expiresAt,
+        lockedUntil: null,
+      };
+      const serializeGuest = createQueue();
+      let navigation: GuestNavigation | null = previewUrl
+        ? { url: previewUrl, revision: 0 }
+        : null;
+      let pendingGuestNavigation = false;
+      let proxyError: string | null = null;
+      let proxyErrorExpiresAt = 0;
+      const renderedMessageCache = new Map<
+        string,
+        { markdown: string; html: string }
+      >();
+      const renderMessage = async (
+        messageId: string,
+        markdown: string,
+      ): Promise<string> => {
+        const cached = renderedMessageCache.get(messageId);
+        if (cached?.markdown === markdown) return cached.html;
+        const html = renderSharedMarkdown(markdown);
+        renderedMessageCache.set(messageId, { markdown, html });
+        if (renderedMessageCache.size > 200) {
+          renderedMessageCache.delete(renderedMessageCache.keys().next().value!);
         }
-        const target = approvedNavigationUrl(previewUrl, liveTarget.url);
-        if (navigation?.url === target.href) return;
-        navigation = {
-          url: target.href,
-          revision: (navigation?.revision ?? 0) + 1,
-        };
-      } catch (error) {
-        bb.log.debug(`could not synchronize owner navigation: ${String(error)}`);
-      }
-    };
-    const guestScope = (participantRef: string) => {
-      if (!previewUrl || !navigation) throw new Error("This share has no live Pinpoint capture.");
-      if (!shares.has(shareId) || (status.expiresAt !== null && status.expiresAt <= Date.now())) throw new Error("This shared review is no longer active.");
-      const url = new URL(navigation.url);
-      url.hash = "";
-      return { isolationVersion: 1 as const, threadId: input.threadId, url: url.href, reviewRef, participantRef };
-    };
-    const loadGuestRows = async (participantRef: string) => {
-      if (!previewUrl) return [];
-      const scope = guestScope(participantRef);
-      const result = await bb.sdk.plugins.callRpc({
-        pluginId: "pinpoint", method: "listGuest", input: scope, outputSchema: guestListOutputSchema,
-      });
-      return result.rows.filter((row) => {
-        if (!row.annotation.url) return false;
-        let page: URL;
-        try { page = new URL(row.annotation.url); } catch { return false; }
-        page.hash = "";
-        if (page.href !== scope.url) return false;
-        row.guestCanDelete = row.guestCanDelete && row.authoredByGuest && row.guestPending;
-        return true;
-      });
-    };
-
-
-    const accessCredentials = await server.addShare({
-      id: shareId,
-      ...(restored
-        ? { accessCredentials: restored.accessCredentials }
-        : { accessCode: accessCode! }),
-      expiresAt,
-      reviewEnabled: input.mode === "review",
-      previewUrl,
-      getState(participantRef) {
-        return serializeGuest(async () => {
-          await syncOwnerNavigation();
-          const [latestThread, pinpointRows, conversationState] = await Promise.all([
-            bb.sdk.threads.get({ threadId: input.threadId }),
-            loadGuestRows(participantRef),
-            previewUrl
-              ? Promise.resolve({ messages: [], maxSeq: 0 })
-              : conversation(input.threadId, renderMessage),
-          ]);
-          const {
-            accessCode: _accessCode,
-            localUrl: _localUrl,
-            lockedUntil: _lockedUntil,
-            ...publicShare
-          } = status;
-          if (proxyErrorExpiresAt > 0 && Date.now() >= proxyErrorExpiresAt) {
-            proxyError = null;
-            proxyErrorExpiresAt = 0;
-          }
-          return {
-            share: publicShare,
-            thread: { status: latestThread.status },
-            ...conversationState,
-            pinpointRows,
-            navigation: navigation ? { ...navigation } : null,
-            proxyError,
-          };
-        });
-      },
-      navigate(url) {
-        return serializeGuest(async () => {
-          if (!shares.has(shareId)) {
-            throw new Error("This shared review is no longer active.");
-          }
-          if (!previewUrl || !navigation) {
-            throw new Error("This share has no live Pinpoint capture.");
-          }
-          const target = approvedNavigationUrl(previewUrl, url);
-          if (navigation.url === target.href) {
-            if (pendingGuestNavigation) await moveOwnerToNavigation();
-            return navigation;
-          }
-          proxyError = null;
-          proxyErrorExpiresAt = 0;
-          navigation = {
-            url: target.href,
-            revision: navigation.revision + 1,
-          };
+        return html;
+      };
+      const moveOwnerToNavigation = async (): Promise<boolean> => {
+        if (!navigation) return false;
+        try {
+          const moved = await bb.sdk.plugins.callRpc({
+            pluginId: "pinpoint",
+            method: "navigateLiveTarget",
+            input: {
+              threadId: input.threadId,
+              url: navigation.url,
+              shareId,
+              revision: navigation.revision,
+            },
+            outputSchema: pinpointRemoveOutputSchema,
+          });
+          pendingGuestNavigation = !moved.ok;
+          return moved.ok;
+        } catch (error) {
           pendingGuestNavigation = true;
-          await moveOwnerToNavigation();
-          return navigation;
-        });
-      },
-      loadScreenshot({ id, kind }, participantRef) {
-        return serializeGuest(async () => {
-          if (!(await loadGuestRows(participantRef)).some((row) => row.annotation.id === id)) {
-            throw new Error("This Pinpoint screenshot does not belong to the shared review page.");
-          }
-          return (
-            await bb.sdk.plugins.callRpc({
-              pluginId: "pinpoint",
-              method: "screenshotGuest",
-              input: { ...guestScope(participantRef), id, kind },
-              outputSchema: pinpointScreenshotOutputSchema,
-            })
-          ).shot;
-        });
-      },
-      submitFeedback(feedback, participantRef) {
-        return serializeGuest(async () => {
-          const scope = guestScope(participantRef);
-          if (feedback.pinpointIntent) {
-            const intent = feedback.pinpointIntent;
-            const row = (await loadGuestRows(participantRef)).find((candidate) => candidate.annotation.id === intent.id);
-            if (!row || (intent.action === "delete" && !row.guestCanDelete)) {
-              throw new Error("This guest cannot change that annotation.");
-            }
-            await bb.sdk.plugins.callRpc({
-              pluginId: "pinpoint",
-              method: intent.action === "delete" ? "deleteGuest" : "replyGuest",
-              input: { ...scope, id: intent.id, ...(intent.action === "reply" ? { text: intent.text ?? "" } : {}) },
-              outputSchema: z.object({ ok: z.literal(true) }),
-            });
+          bb.log.warn(`could not move the owner Pinpoint panel: ${String(error)}`);
+          return false;
+        }
+      };
+      const syncOwnerNavigation = async (): Promise<void> => {
+        if (!previewUrl) return;
+        try {
+          const liveTarget = await bb.sdk.plugins.callRpc({
+            pluginId: "pinpoint",
+            method: "liveTarget",
+            input: { threadId: input.threadId },
+            outputSchema: pinpointLiveTargetOutputSchema,
+          });
+          if (!liveTarget.url) return;
+          if (pendingGuestNavigation) {
+            await moveOwnerToNavigation();
             return;
           }
-          if (!feedback.pinpointPayload) throw new Error("Pinpoint capture payload is missing.");
-          const pick = pinpointPickPayloadSchema.parse(feedback.pinpointPayload);
-          const page = approvedNavigationUrl(previewUrl!, pick.url);
+          const target = approvedNavigationUrl(previewUrl, liveTarget.url);
+          if (navigation?.url === target.href) return;
+          navigation = {
+            url: target.href,
+            revision: (navigation?.revision ?? 0) + 1,
+          };
+        } catch (error) {
+          bb.log.debug(`could not synchronize owner navigation: ${String(error)}`);
+        }
+      };
+      const guestScope = (participantRef: string) => {
+        if (!previewUrl || !navigation) throw new Error("This share has no live Pinpoint capture.");
+        if (!shares.has(shareId) || (status.expiresAt !== null && status.expiresAt <= Date.now())) throw new Error("This shared review is no longer active.");
+        const url = new URL(navigation.url);
+        url.hash = "";
+        return { isolationVersion: 1 as const, threadId: input.threadId, url: url.href, reviewRef, participantRef };
+      };
+      const loadGuestRows = async (participantRef: string) => {
+        if (!previewUrl) return [];
+        const scope = guestScope(participantRef);
+        const result = await bb.sdk.plugins.callRpc({
+          pluginId: "pinpoint", method: "listGuest", input: scope, outputSchema: guestListOutputSchema,
+        });
+        return result.rows.filter((row) => {
+          if (!row.annotation.url) return false;
+          let page: URL;
+          try { page = new URL(row.annotation.url); } catch { return false; }
           page.hash = "";
-          if (page.href !== scope.url) throw new Error("Pinpoint capture left the shared review page.");
-          const capture = await bb.sdk.plugins.callRpc({
-            pluginId: "pinpoint",
-            method: "captureGuest",
-            input: {
-              ...scope,
-              comment: pick.comment ?? feedback.comment,
-              pathname: page.pathname,
-              title: pick.title ?? null,
-              selector: pick.selector ?? null,
-              elementPath: pick.elementPath ?? null,
-              element: pick.tag ?? null,
-              cssClasses: pick.cssClasses?.join(" ") ?? null,
-              reactComponents: pick.componentName ?? null,
-              nearbyText: pick.nearbyText ?? null,
-              selectedText: pick.selectedText ?? null,
-              x: pick.x ?? null,
-              y: pick.y ?? null,
-              anchorOffsetX: pick.anchorOffsetX ?? null,
-              anchorOffsetY: pick.anchorOffsetY ?? null,
-              screenshotExpected: pick.screenshotExpected ?? null,
-              boundingBox: pick.rect
-                ? {
-                    x: pick.rect.x,
-                    y: pick.rect.y,
-                    width: pick.rect.w,
-                    height: pick.rect.h,
-                  }
-                : null,
-              clientId: pick.clientId ?? null,
-              computedStyles: pick.computedStyles ?? null,
-              accessibility: pick.accessibility ?? null,
-              nearbyElements: pick.nearbyElements ?? null,
-              intent: pick.intent ?? null,
-              severity: pick.severity ?? null,
-              kind: pick.kind ?? null,
-              textOld: pick.textOld ?? null,
-              textNew: pick.textNew ?? null,
-            },
-            outputSchema: guestCaptureOutputSchema,
-          });
-          return { ...capture, pageUrl: scope.url };
+          if (page.href !== scope.url) return false;
+          row.guestCanDelete = row.guestCanDelete && row.authoredByGuest && row.guestPending;
+          return true;
         });
-      },
-      async uploadScreenshot(input) {
-        await bb.sdk.plugins.callRpc({
-          pluginId: "pinpoint", method: "uploadGuestScreenshot",
-          input: { isolationVersion: 1, ...input }, outputSchema: z.object({ ok: z.literal(true) }),
-        });
-      },
-      ...(previewUrl
-        ? {
-            proxyRequest: async (request: GuestProxyRequest) => {
-              if (!hostId) {
-                throw new Error("The Pinpoint target host is unavailable.");
-              }
-              try {
-                const proxyResponse = await proxyPinpointRequest(
-                  previewUrl,
-                  hostId,
-                  request,
-                );
-                proxyError = null;
-                proxyErrorExpiresAt = 0;
-                return proxyResponse;
-              } catch (error) {
-                proxyError = formatPublicProxyError(error, request.targetUrl);
-                proxyErrorExpiresAt = String(error).includes(
-                  "Shared preview host is busy",
-                )
-                  ? Date.now() + 6_000
-                  : 0;
-                throw error;
-              }
-            },
-          }
-        : {}),
-    });
+      };
 
-    try {
+
+      const accessCredentials = await server.addShare({
+        id: shareId,
+        publicHost: () => new URL(status.publicUrl).host,
+        ...(restored
+          ? { accessCredentials: restored.accessCredentials }
+          : { accessCode: accessCode! }),
+        expiresAt,
+        reviewEnabled: input.mode === "review",
+        previewUrl,
+        getState(participantRef) {
+          return serializeGuest(async () => {
+            await syncOwnerNavigation();
+            const [latestThread, pinpointRows, conversationState] = await Promise.all([
+              bb.sdk.threads.get({ threadId: input.threadId }),
+              loadGuestRows(participantRef),
+              previewUrl
+                ? Promise.resolve({ messages: [], maxSeq: 0 })
+                : conversation(input.threadId, renderMessage),
+            ]);
+            const {
+              accessCode: _accessCode,
+              localUrl: _localUrl,
+              lockedUntil: _lockedUntil,
+              ...publicShare
+            } = status;
+            if (proxyErrorExpiresAt > 0 && Date.now() >= proxyErrorExpiresAt) {
+              proxyError = null;
+              proxyErrorExpiresAt = 0;
+            }
+            return {
+              share: publicShare,
+              thread: { status: latestThread.status },
+              ...conversationState,
+              pinpointRows,
+              navigation: navigation ? { ...navigation } : null,
+              proxyError,
+            };
+          });
+        },
+        navigate(url, stillAllowed) {
+          return serializeGuest(async () => {
+            if (!shares.has(shareId)) {
+              throw new Error("This shared review is no longer active.");
+            }
+            if (!previewUrl || !navigation) {
+              throw new Error("This share has no live Pinpoint capture.");
+            }
+            const target = approvedNavigationUrl(previewUrl, url);
+            if (navigation.url === target.href) {
+              if (pendingGuestNavigation && stillAllowed()) await moveOwnerToNavigation();
+              return navigation;
+            }
+            // The wait in the queue may outlast the guest's access.
+            if (!stillAllowed()) throw new GuestAccessEndedError();
+            proxyError = null;
+            proxyErrorExpiresAt = 0;
+            navigation = {
+              url: target.href,
+              revision: navigation.revision + 1,
+            };
+            pendingGuestNavigation = true;
+            await moveOwnerToNavigation();
+            return navigation;
+          });
+        },
+        loadScreenshot({ id, kind }, participantRef) {
+          return serializeGuest(async () => {
+            if (!(await loadGuestRows(participantRef)).some((row) => row.annotation.id === id)) {
+              throw new Error("This Pinpoint screenshot does not belong to the shared review page.");
+            }
+            return (
+              await bb.sdk.plugins.callRpc({
+                pluginId: "pinpoint",
+                method: "screenshotGuest",
+                input: { ...guestScope(participantRef), id, kind },
+                outputSchema: pinpointScreenshotOutputSchema,
+              })
+            ).shot;
+          });
+        },
+        submitFeedback(feedback, participantRef, stillAllowed) {
+          return serializeGuest(async () => {
+            const scope = guestScope(participantRef);
+            if (feedback.pinpointIntent) {
+              const intent = feedback.pinpointIntent;
+              const row = (await loadGuestRows(participantRef)).find((candidate) => candidate.annotation.id === intent.id);
+              if (!row || (intent.action === "delete" && !row.guestCanDelete)) {
+                throw new Error("This guest cannot change that annotation.");
+              }
+              if (!stillAllowed()) throw new GuestAccessEndedError();
+              await bb.sdk.plugins.callRpc({
+                pluginId: "pinpoint",
+                method: intent.action === "delete" ? "deleteGuest" : "replyGuest",
+                input: { ...scope, id: intent.id, ...(intent.action === "reply" ? { text: intent.text ?? "" } : {}) },
+                outputSchema: z.object({ ok: z.literal(true) }),
+              });
+              return;
+            }
+            if (!feedback.pinpointPayload) throw new Error("Pinpoint capture payload is missing.");
+            const pick = pinpointPickPayloadSchema.parse(feedback.pinpointPayload);
+            const page = approvedNavigationUrl(previewUrl!, pick.url);
+            page.hash = "";
+            if (page.href !== scope.url) throw new Error("Pinpoint capture left the shared review page.");
+            if (!stillAllowed()) throw new GuestAccessEndedError();
+            const capture = await bb.sdk.plugins.callRpc({
+              pluginId: "pinpoint",
+              method: "captureGuest",
+              input: {
+                ...scope,
+                comment: pick.comment ?? feedback.comment,
+                pathname: page.pathname,
+                title: pick.title ?? null,
+                selector: pick.selector ?? null,
+                elementPath: pick.elementPath ?? null,
+                element: pick.tag ?? null,
+                cssClasses: pick.cssClasses?.join(" ") ?? null,
+                reactComponents: pick.componentName ?? null,
+                nearbyText: pick.nearbyText ?? null,
+                selectedText: pick.selectedText ?? null,
+                x: pick.x ?? null,
+                y: pick.y ?? null,
+                anchorOffsetX: pick.anchorOffsetX ?? null,
+                anchorOffsetY: pick.anchorOffsetY ?? null,
+                screenshotExpected: pick.screenshotExpected ?? null,
+                boundingBox: pick.rect
+                  ? {
+                      x: pick.rect.x,
+                      y: pick.rect.y,
+                      width: pick.rect.w,
+                      height: pick.rect.h,
+                    }
+                  : null,
+                clientId: pick.clientId ?? null,
+                computedStyles: pick.computedStyles ?? null,
+                accessibility: pick.accessibility ?? null,
+                nearbyElements: pick.nearbyElements ?? null,
+                intent: pick.intent ?? null,
+                severity: pick.severity ?? null,
+                kind: pick.kind ?? null,
+                textOld: pick.textOld ?? null,
+                textNew: pick.textNew ?? null,
+              },
+              outputSchema: guestCaptureOutputSchema,
+            });
+            return { ...capture, pageUrl: scope.url };
+          });
+        },
+        async uploadScreenshot(input) {
+          await bb.sdk.plugins.callRpc({
+            pluginId: "pinpoint", method: "uploadGuestScreenshot",
+            input: { isolationVersion: 1, ...input }, outputSchema: z.object({ ok: z.literal(true) }),
+          });
+        },
+        ...(previewUrl
+          ? {
+              proxyRequest: async (request: GuestProxyRequest) => {
+                if (!hostId) {
+                  throw new Error("The Pinpoint target host is unavailable.");
+                }
+                try {
+                  const proxyResponse = await proxyPinpointRequest(
+                    previewUrl,
+                    hostId,
+                    request,
+                  );
+                  proxyError = null;
+                  proxyErrorExpiresAt = 0;
+                  return proxyResponse;
+                } catch (error) {
+                  proxyError = formatPublicProxyError(error, request.targetUrl);
+                  proxyErrorExpiresAt = String(error).includes(
+                    "Shared preview host is busy",
+                  )
+                    ? Date.now() + 6_000
+                    : 0;
+                  throw error;
+                }
+              },
+            }
+          : {}),
+      });
+      shareAdded = true;
       shareStore.save({
         id: shareId,
         threadId: input.threadId,
@@ -1026,21 +1059,23 @@ export default async function plugin(bb: BbPluginApi) {
         expiresAt,
         reviewRef,
       });
+      const expiryTimer = expiresAt === null ? null : armExpiry(shareId, expiresAt);
+      shares.set(shareId, { status, expiryTimer });
+      shareIdByThread.set(input.threadId, shareId);
+      bb.log.info(`sharing thread ${status.threadId} at ${status.publicUrl}`);
+      bb.realtime.publish("session-share", {
+        shareId,
+        threadId: status.threadId,
+        state: "active",
+      });
+      // The plaintext code leaves the plugin only here, once, at creation.
+      return accessCode ? { ...status, accessCode } : status;
     } catch (error) {
-      server.removeShare(shareId);
+      // Do not leave a tunnel or viewer running for a share that never started.
+      if (shareAdded) server.removeShare(shareId);
+      await stopUnusedInfrastructure(input.tunnelMode);
       throw error;
     }
-    const expiryTimer = expiresAt === null ? null : armExpiry(shareId, expiresAt);
-    shares.set(shareId, { status, expiryTimer });
-    shareIdByThread.set(input.threadId, shareId);
-    bb.log.info(`sharing thread ${status.threadId} at ${status.publicUrl}`);
-    bb.realtime.publish("session-share", {
-      shareId,
-      threadId: status.threadId,
-      state: "active",
-    });
-    // The plaintext code leaves the plugin only here, once, at creation.
-    return accessCode ? { ...status, accessCode } : status;
   }
 
   async function rotateShareCode(shareId: string): Promise<ShareStatus> {
@@ -1048,12 +1083,17 @@ export default async function plugin(bb: BbPluginApi) {
     if (!active || !guestServer) {
       throw new Error("This share is not live. Start a new share to get a code.");
     }
+    const server = guestServer;
     const accessCode = generateAccessCode();
-    const credentials = await guestServer.rotateAccessCode(shareId, accessCode);
-    if (!credentials) {
+    const credentials = await hashAccessCode(accessCode);
+    if (shares.get(shareId) !== active || guestServer !== server) {
       throw new Error("This share is not live. Start a new share to get a code.");
     }
+    // Save first. If the save fails, the old code keeps working everywhere.
     shareStore.updateCredentials(shareId, credentials);
+    if (!server.replaceAccessCredentials(shareId, credentials)) {
+      throw new Error("This share is not live. Start a new share to get a code.");
+    }
     active.status.lockedUntil = null;
     bb.log.info(`rotated the access code for shared session ${shareId}`);
     bb.realtime.publish("session-share", {
@@ -1081,6 +1121,7 @@ export default async function plugin(bb: BbPluginApi) {
       state.retryCount = 0;
     }
     await Promise.allSettled([
+      teardown,
       ...tunnels.map((tunnel) => tunnel.stop()),
       ...(server ? [server.close()] : []),
     ]);

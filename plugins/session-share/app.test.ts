@@ -203,6 +203,49 @@ describe("Session Share modal", () => {
     expect(slot.getByText("SETTINGS-ROTATED")).toBeTruthy();
   });
 
+  it("forgets a shown code in the modal once its share is gone", async () => {
+    let share: ShareStatus | null = null;
+    const { app, slot } = await mount({
+      status: () => ({ ...configuration, share }),
+      reviewTarget: () => ({ url: null }),
+      start: () => { share = makeShare(); return { share: makeShare({ accessCode: "ABC123" }) }; },
+    });
+    await openSharing(app);
+    fireEvent.click(slot.getByRole("button", { name: "Start sharing" }));
+    await advance();
+    expect(slot.getByText("ABC123")).toBeTruthy();
+    share = null;
+    await slot.behavior.emitRealtime("session-share", { threadId: "thread-1" });
+    await advance();
+    // Even if the same share shows up again, its old code stays forgotten.
+    share = makeShare();
+    await slot.behavior.emitRealtime("session-share", { threadId: "thread-1" });
+    await advance();
+    expect(slot.getByRole("button", { name: "Rotate code" })).toBeTruthy();
+    expect(slot.queryByText("ABC123")).toBeNull();
+  });
+
+  it("forgets a shown code in settings once its share is gone", async () => {
+    const app = await loadPluginApp(() => import("./app"));
+    let shares = [makeShare()];
+    const slot = renderSlot(app.settingsSections.find(({ id }) => id === "more")!, {}, {
+      rpc: { list: () => ({ shares }), rotate: () => ({ share: makeShare({ accessCode: "SETTINGS-ROTATED" }) }) },
+    });
+    await advance();
+    fireEvent.click(slot.getByText("Shared sessions").closest("summary")!);
+    fireEvent.click(slot.getByRole("button", { name: "Rotate code" }));
+    await advance();
+    expect(slot.getByText("SETTINGS-ROTATED")).toBeTruthy();
+    shares = [];
+    await slot.behavior.emitRealtime("session-share", { threadId: "thread-1" });
+    await advance();
+    shares = [makeShare()];
+    await slot.behavior.emitRealtime("session-share", { threadId: "thread-1" });
+    await advance();
+    expect(slot.getByText("Hidden")).toBeTruthy();
+    expect(slot.queryByText("SETTINGS-ROTATED")).toBeNull();
+  });
+
   it.each([true, false])("returns focus after the menu unmounts (linked trigger: %s)", async linked => {
     const { app, slot } = await mount({ status: () => configuration, reviewTarget: () => ({ url: null }) });
     const action = app.threadActions[0]!;

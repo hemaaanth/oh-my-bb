@@ -17,6 +17,7 @@ import {
 import type { rpcContract, ShareStatus } from "./contract";
 import {
   expiryLabel,
+  keepLiveCodes,
   RevokeConfirmation,
   SETTINGS_REFRESH_MS,
   useShareSignals,
@@ -43,6 +44,8 @@ function SessionShareSettings() {
     return () => window.clearInterval(timer);
   }, []);
   useShareSignals(() => void refresh().catch(() => undefined));
+  // Forget a code as soon as its share is revoked or ends.
+  useEffect(() => setShownCodes((current) => keepLiveCodes(current, shares)), [shares]);
 
   async function revoke(shareId: string) {
     await rpc.call("revoke", { shareId });
