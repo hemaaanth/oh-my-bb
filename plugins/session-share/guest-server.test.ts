@@ -6,10 +6,13 @@ import {
   createGuestServer,
   formatExpiryLabel,
   hashAccessCode,
+  hashSecret,
   type GuestServerHandle,
   type GuestShareRegistration,
 } from "./guest-server.js";
 import type { ShareStatus } from "./contract.js";
+import Database from "better-sqlite3";
+import { SHARE_MIGRATIONS, createShareStore } from "./share-store.js";
 import { PREVIEW_ERROR_HEADERS, PREVIEW_SANDBOX, preparedPreviewSchema } from "./preview-contract.js";
 
 const tunnelHost = "guest-test.trycloudflare.com";
@@ -18,7 +21,7 @@ const handles: GuestServerHandle[] = [];
 const guestStateSchema = z.object({
   messages: z.array(z.object({ text: z.string() })),
   csrfToken: z.string(),
-  proxyToken: z.string(),
+  proxyToken: z.string().nullable(),
 });
 
 afterEach(async () => {
@@ -43,7 +46,18 @@ function shareStatus(
     startedAt: now,
     expiresAt: now + 60_000,
     lockedUntil: null,
+    access: "password",
   };
+}
+
+function testDatabase() {
+  const database = new Database(":memory:");
+  for (const migration of SHARE_MIGRATIONS) database.exec(migration);
+  return database;
+}
+
+function testStore() {
+  return createShareStore(testDatabase());
 }
 
 function codeFor(status: ShareStatus): string {
@@ -104,7 +118,7 @@ async function unlock(
 
 describe("guest server", () => {
   it("isolates concurrent shares by unguessable path, code, and cookie", async () => {
-    const server = await createGuestServer({ port: 0, log: vi.fn() });
+    const server = await createGuestServer({ port: 0, store: testStore(), log: vi.fn() });
     handles.push(server);
     const first = shareStatus("share_first", "view");
     const second = shareStatus("share_second", "view");
@@ -180,7 +194,7 @@ describe("guest server", () => {
   });
 
   it("serves a full unavailable page for an expired share", async () => {
-    const server = await createGuestServer({ port: 0, log: vi.fn() });
+    const server = await createGuestServer({ port: 0, store: testStore(), log: vi.fn() });
     handles.push(server);
     const expired = shareStatus("share_expired", "view");
     expired.expiresAt = Date.now() - 1;
@@ -203,20 +217,21 @@ describe("guest server", () => {
     expect(formatExpiryLabel(null, now)).toBe("Shared until revoked");
   });
 
-  it("accepts persisted access credentials after a viewer restart", async () => {
-    const firstServer = await createGuestServer({ port: 0, log: vi.fn() });
+  it("keeps guest sessions and accepts persisted credentials after a viewer restart", async () => {
+    const store = testStore();
+    const firstServer = await createGuestServer({ port: 0, store, log: vi.fn() });
     handles.push(firstServer);
     const status = shareStatus("share_persisted", "view");
     status.expiresAt = null;
     const firstRegistration = registration(status);
     const credentials = await firstServer.addShare(firstRegistration);
-    expect((await unlock(firstServer, status.id, codeFor(status))).status).toBe(
-      200,
-    );
+    const unlocked = await unlock(firstServer, status.id, codeFor(status));
+    expect(unlocked.status).toBe(200);
+    const cookie = unlocked.headers.get("set-cookie")!.split(";", 1)[0]!;
     await firstServer.close();
     handles.splice(handles.indexOf(firstServer), 1);
 
-    const restoredServer = await createGuestServer({ port: 0, log: vi.fn() });
+    const restoredServer = await createGuestServer({ port: 0, store, log: vi.fn() });
     handles.push(restoredServer);
     const { accessCode: _accessCode, ...restoredRegistration } =
       firstRegistration;
@@ -225,13 +240,190 @@ describe("guest server", () => {
       accessCredentials: credentials,
     });
 
+    // The guest who was signed in before the restart is still signed in.
+    const state = await fetch(`${shareUrl(restoredServer, status.id)}api/state`, { headers: { cookie } });
+    expect(state.status).toBe(200);
     expect(
       (await unlock(restoredServer, status.id, codeFor(status))).status,
     ).toBe(200);
   });
 
+  describe("invites", () => {
+    function inviteRegistration(status: ShareStatus, feedback = vi.fn(async () => undefined)) {
+      const { accessCode: _accessCode, ...rest } = registration(status, feedback);
+      return rest;
+    }
+
+    function addGuest(store: ReturnType<typeof testStore>, shareId: string, role: "viewer" | "reviewer") {
+      const secret = `${shareId}-${role}-secret-value-0123456789abcdef`;
+      const id = `guest-${role}-${shareId.replace(/_/g, "-")}`;
+      store.addGuest({ id, shareId, name: `Pat ${role}`, role, createdAt: 1, redeemedAt: null, inviteHash: hashSecret(secret) });
+      return { id, secret };
+    }
+
+    async function redeem(server: GuestServerHandle, shareId: string, invite: string) {
+      return fetch(`${shareUrl(server, shareId)}api/redeem`, {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: server.localUrl },
+        body: JSON.stringify({ invite }),
+      });
+    }
+
+    it("serves the page shell without spending the invite, then redeems it once", async () => {
+      const store = testStore();
+      const server = await createGuestServer({ port: 0, store, log: vi.fn() });
+      handles.push(server);
+      const status = shareStatus("share_invite", "review");
+      status.access = "invite";
+      await server.addShare(inviteRegistration(status));
+      const guest = addGuest(store, status.id, "reviewer");
+
+      // Opening the link is a plain GET. The secret is in the fragment, so the server never sees it.
+      const page = await fetch(shareUrl(server, status.id));
+      expect(page.status).toBe(200);
+      expect(page.headers.get("set-cookie")).toBeNull();
+      expect(store.listGuests(status.id)[0]!.redeemedAt).toBeNull();
+
+      const noSession = await fetch(`${shareUrl(server, status.id)}api/state`);
+      expect(noSession.status).toBe(401);
+      expect(await noSession.json()).toMatchObject({ access: "invite" });
+
+      const first = await redeem(server, status.id, guest.secret);
+      expect(first.status).toBe(200);
+      const setCookie = first.headers.get("set-cookie")!;
+      expect(setCookie).toContain(`Path=/s/${status.id}/`);
+      expect(setCookie).toMatch(/HttpOnly; Secure; SameSite=Strict/);
+      expect(store.listGuests(status.id)[0]!.redeemedAt).not.toBeNull();
+
+      const second = await redeem(server, status.id, guest.secret);
+      expect(second.status).toBe(401);
+      expect(second.headers.get("set-cookie")).toBeNull();
+      expect((await redeem(server, status.id, "not-a-real-invite")).status).toBe(401);
+
+      const cookie = setCookie.split(";", 1)[0]!;
+      const state = await fetch(`${shareUrl(server, status.id)}api/state`, { headers: { cookie } });
+      expect(state.status).toBe(200);
+      expect(await state.json()).toMatchObject({
+        guest: { name: "Pat reviewer", role: "reviewer", permissions: { capture: true, reply: true, delete: true } },
+      });
+      // Invite shares have no access code.
+      expect((await unlock(server, status.id, "anything")).status).toBe(403);
+    });
+
+    it("still sends the cookie when clearing old attempts fails after a redeem", async () => {
+      const store = testStore();
+      const server = await createGuestServer({ port: 0, store, log: vi.fn() });
+      handles.push(server);
+      const status = shareStatus("share_invite_clear", "view");
+      status.access = "invite";
+      await server.addShare(inviteRegistration(status));
+      const guest = addGuest(store, status.id, "viewer");
+      vi.spyOn(store, "clearAttempts").mockImplementation(() => {
+        throw new Error("database is locked");
+      });
+      const response = await redeem(server, status.id, guest.secret);
+      expect(response.status).toBe(200);
+      expect(response.headers.get("set-cookie")).toContain("bb_session_share=");
+    });
+
+    it("redeems a new invite while the browser still holds another guest's session", async () => {
+      const store = testStore();
+      const server = await createGuestServer({ port: 0, store, log: vi.fn() });
+      handles.push(server);
+      const status = shareStatus("share_invite_switch", "review");
+      status.access = "invite";
+      await server.addShare(inviteRegistration(status));
+      const viewer = addGuest(store, status.id, "viewer");
+      const reviewer = addGuest(store, status.id, "reviewer");
+      const oldCookie = (await redeem(server, status.id, viewer.secret)).headers.get("set-cookie")!.split(";", 1)[0]!;
+      const switched = await fetch(`${shareUrl(server, status.id)}api/redeem`, {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: server.localUrl, cookie: oldCookie },
+        body: JSON.stringify({ invite: reviewer.secret }),
+      });
+      expect(switched.status).toBe(200);
+      // Same cookie name and path, so the browser replaces the old session.
+      const newCookie = switched.headers.get("set-cookie")!;
+      expect(newCookie.split("=", 1)[0]).toBe(oldCookie.split("=", 1)[0]);
+      expect(newCookie).toContain(`Path=/s/${status.id}/`);
+      const state = await fetch(`${shareUrl(server, status.id)}api/state`, { headers: { cookie: newCookie.split(";", 1)[0]! } });
+      expect(await state.json()).toMatchObject({ guest: { name: "Pat reviewer", role: "reviewer" } });
+    });
+
+    it("does not redeem an invite on another share", async () => {
+      const store = testStore();
+      const server = await createGuestServer({ port: 0, store, log: vi.fn() });
+      handles.push(server);
+      const first = shareStatus("share_invite_a", "view");
+      const second = shareStatus("share_invite_b", "view");
+      await server.addShare(inviteRegistration(first));
+      await server.addShare(inviteRegistration(second));
+      const guest = addGuest(store, first.id, "viewer");
+      expect((await redeem(server, second.id, guest.secret)).status).toBe(401);
+      expect((await redeem(server, first.id, guest.secret)).status).toBe(200);
+    });
+
+    it("lets a viewer watch but not capture, and sends the guest id to feedback", async () => {
+      const store = testStore();
+      const server = await createGuestServer({ port: 0, store, log: vi.fn() });
+      handles.push(server);
+      const feedback = vi.fn(async () => undefined);
+      const status = shareStatus("share_roles", "review");
+      await server.addShare(inviteRegistration(status, feedback));
+      const viewer = addGuest(store, status.id, "viewer");
+      const reviewer = addGuest(store, status.id, "reviewer");
+
+      async function signIn(secret: string) {
+        const cookie = (await redeem(server, status.id, secret)).headers.get("set-cookie")!.split(";", 1)[0]!;
+        const state = await (await fetch(`${shareUrl(server, status.id)}api/state`, { headers: { cookie } })).json() as {
+          csrfToken: string; proxyToken: string | null; guest: { permissions: { capture: boolean } };
+        };
+        return { cookie, state };
+      }
+      async function capture(session: { cookie: string; state: { csrfToken: string } }) {
+        return fetch(`${shareUrl(server, status.id)}api/feedback`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            origin: server.localUrl,
+            cookie: session.cookie,
+            "x-share-csrf": session.state.csrfToken,
+          },
+          body: JSON.stringify({ comment: "Looks off", url: "http://127.0.0.1:3000/" }),
+        });
+      }
+
+      const viewerSession = await signIn(viewer.secret);
+      expect(viewerSession.state.guest.permissions.capture).toBe(false);
+      expect(viewerSession.state.proxyToken).toEqual(expect.any(String));
+      expect((await capture(viewerSession)).status).toBe(403);
+      expect(feedback).not.toHaveBeenCalled();
+
+      const reviewerSession = await signIn(reviewer.secret);
+      expect((await capture(reviewerSession)).status).toBe(200);
+      expect(feedback).toHaveBeenCalledWith(expect.anything(), reviewer.id, expect.any(Function));
+    });
+
+    it("ends only a removed guest's session", async () => {
+      const database = testDatabase();
+      const store = createShareStore(database);
+      const server = await createGuestServer({ port: 0, store, log: vi.fn() });
+      handles.push(server);
+      const status = shareStatus("share_remove", "view");
+      await server.addShare(inviteRegistration(status));
+      const kept = addGuest(store, status.id, "viewer");
+      const removed = addGuest(store, status.id, "reviewer");
+      const keptCookie = (await redeem(server, status.id, kept.secret)).headers.get("set-cookie")!.split(";", 1)[0]!;
+      const removedCookie = (await redeem(server, status.id, removed.secret)).headers.get("set-cookie")!.split(";", 1)[0]!;
+      // Unit 4 will add a remove call. Deleting the guest row is all it needs.
+      database.prepare("DELETE FROM share_guests WHERE id = ?").run(removed.id);
+      expect((await fetch(`${shareUrl(server, status.id)}api/state`, { headers: { cookie: removedCookie } })).status).toBe(401);
+      expect((await fetch(`${shareUrl(server, status.id)}api/state`, { headers: { cookie: keptCookie } })).status).toBe(200);
+    });
+  });
+
   it("requires a review share and CSRF-bound session for feedback", async () => {
-    const server = await createGuestServer({ port: 0, log: vi.fn() });
+    const server = await createGuestServer({ port: 0, store: testStore(), log: vi.fn() });
     handles.push(server);
     const feedback = vi.fn(async () => undefined);
     const navigate = vi.fn(async (url: string) => ({
@@ -391,14 +583,14 @@ describe("guest server", () => {
     expect(submitted.status).toBe(200);
   });
   it("denies owner-only actions, cross-origin writes and expired guest sessions", async () => {
-    const server = await createGuestServer({ port: 0, log: vi.fn() });
+    const server = await createGuestServer({ port: 0, store: testStore(), log: vi.fn() });
     handles.push(server);
     const feedback = vi.fn(async () => undefined);
     const status = { ...shareStatus("share_permissions", "review"), expiresAt: null };
     await server.addShare(registration(status, feedback));
     const response = await unlock(server, status.id, codeFor(status));
     const cookie = response.headers.get("set-cookie")!.split(";", 1)[0]!;
-    expect(response.headers.get("set-cookie")).toMatch(/HttpOnly; Secure; SameSite=Lax/);
+    expect(response.headers.get("set-cookie")).toMatch(/HttpOnly; Secure; SameSite=Strict/);
     const state = guestStateSchema.parse(await (await fetch(`${shareUrl(server, status.id)}api/state`, { headers: { cookie } })).json());
     const headers = { cookie, "content-type": "application/json", "x-share-csrf": state.csrfToken, origin: server.localUrl };
     for (const intent of [
@@ -428,8 +620,30 @@ describe("guest server", () => {
     }
   });
 
+  it("answers 403, not 500, when Pinpoint refuses a guest action", async () => {
+    const log = vi.fn();
+    const server = await createGuestServer({ port: 0, store: testStore(), log });
+    handles.push(server);
+    const feedback = vi.fn(async () => {
+      throw Object.assign(new Error("This guest cannot change that annotation."), { code: "forbidden" });
+    });
+    const status = shareStatus("share_forbidden", "review");
+    await server.addShare(registration(status, feedback));
+    const response = await unlock(server, status.id, codeFor(status));
+    const cookie = response.headers.get("set-cookie")!.split(";", 1)[0]!;
+    const state = guestStateSchema.parse(await (await fetch(`${shareUrl(server, status.id)}api/state`, { headers: { cookie } })).json());
+    const refused = await fetch(`${shareUrl(server, status.id)}api/feedback`, {
+      method: "POST",
+      headers: { cookie, "content-type": "application/json", "x-share-csrf": state.csrfToken, origin: server.localUrl },
+      body: JSON.stringify({ intent: { id: "pp_other", action: "reply", text: "Mine now" } }),
+    });
+    expect(refused.status).toBe(403);
+    expect(feedback).toHaveBeenCalledTimes(1);
+    expect(log).not.toHaveBeenCalled();
+  });
+
   it("reserves the attempt budget before concurrent password checks", async () => {
-    const server = await createGuestServer({ port: 0, log: vi.fn() });
+    const server = await createGuestServer({ port: 0, store: testStore(), log: vi.fn() });
     handles.push(server);
     const status = shareStatus("share_attempts", "view");
     await server.addShare(registration(status));
@@ -439,7 +653,7 @@ describe("guest server", () => {
     expect((await unlock(server, status.id, codeFor(status))).status).toBe(429);
   });
   it("enforces GET-only resource capabilities and fails closed on legacy or unsafe preparation", async () => {
-    const server = await createGuestServer({ port: 0, log: vi.fn() });
+    const server = await createGuestServer({ port: 0, store: testStore(), log: vi.fn() });
     handles.push(server);
     const status = shareStatus("share_resources", "review");
     let legacy = false;
@@ -488,7 +702,7 @@ describe("guest server", () => {
   });
 
   it("keeps screenshot receipts session-bound, page-bound, short-lived and write-once", async () => {
-    const server = await createGuestServer({ port: 0, log: vi.fn() });
+    const server = await createGuestServer({ port: 0, store: testStore(), log: vi.fn() });
     handles.push(server);
     const status = { ...shareStatus("share_receipts", "review"), expiresAt: null };
     let writes = 0;
@@ -530,7 +744,7 @@ describe("guest server", () => {
   });
 
   it("ends access when a share is rotated or revoked while a read waits", async () => {
-    const server = await createGuestServer({ port: 0, log: vi.fn() });
+    const server = await createGuestServer({ port: 0, store: testStore(), log: vi.fn() });
     handles.push(server);
     let hold: PromiseWithResolvers<void> | null = null;
     const held = async () => { if (hold) await hold.promise; };
@@ -593,7 +807,7 @@ describe("guest server", () => {
   });
 
   it("caps the live share registry", async () => {
-    const server = await createGuestServer({ port: 0, log: vi.fn() });
+    const server = await createGuestServer({ port: 0, store: testStore(), log: vi.fn() });
     handles.push(server);
     const accessCredentials = await hashAccessCode("capped-code-1234");
     const add = (index: number) => {
@@ -662,7 +876,7 @@ describe("guest server", () => {
     }
 
     it("ignores forged forwarding headers and refuses unknown hosts", async () => {
-      const server = await createGuestServer({ port: 0, log: vi.fn() });
+      const server = await createGuestServer({ port: 0, store: testStore(), log: vi.fn() });
       handles.push(server);
       const status = shareStatus("share_forged", "view");
       await server.addShare(registration(status));
@@ -715,7 +929,7 @@ describe("guest server", () => {
     });
 
     it("refuses every POST, including unlock, without a matching Origin", async () => {
-      const server = await createGuestServer({ port: 0, log: vi.fn() });
+      const server = await createGuestServer({ port: 0, store: testStore(), log: vi.fn() });
       handles.push(server);
       const status = shareStatus("share_origin", "view");
       await server.addShare(registration(status));
@@ -739,7 +953,7 @@ describe("guest server", () => {
 
     it("locks a share after repeated wrong codes, tells the owner, and unlocks on rotate", async () => {
       const onLockout = vi.fn();
-      const server = await createGuestServer({ port: 0, log: vi.fn(), onLockout });
+      const server = await createGuestServer({ port: 0, store: testStore(), log: vi.fn(), onLockout });
       handles.push(server);
       const status = { ...shareStatus("share_lockout", "view"), expiresAt: null };
       await server.addShare(registration(status));
@@ -770,7 +984,7 @@ describe("guest server", () => {
     });
 
     it("keeps counting a client's attempts after its window expires", async () => {
-      const server = await createGuestServer({ port: 0, log: vi.fn() });
+      const server = await createGuestServer({ port: 0, store: testStore(), log: vi.fn() });
       handles.push(server);
       const status = { ...shareStatus("share_window", "view"), expiresAt: null };
       await server.addShare(registration(status));
@@ -794,7 +1008,7 @@ describe("guest server", () => {
 
     it("counts only verified wrong codes toward the share lock", async () => {
       const onLockout = vi.fn();
-      const server = await createGuestServer({ port: 0, log: vi.fn(), onLockout });
+      const server = await createGuestServer({ port: 0, store: testStore(), log: vi.fn(), onLockout });
       handles.push(server);
       const status = { ...shareStatus("share_verified", "view"), expiresAt: null };
       await server.addShare(registration(status));
@@ -812,7 +1026,7 @@ describe("guest server", () => {
 
     it("does not lock when 30 guests send the right code at once", async () => {
       const onLockout = vi.fn();
-      const server = await createGuestServer({ port: 0, log: vi.fn(), onLockout });
+      const server = await createGuestServer({ port: 0, store: testStore(), log: vi.fn(), onLockout });
       handles.push(server);
       const status = { ...shareStatus("share_crowd", "view"), expiresAt: null };
       await server.addShare(registration(status));
@@ -826,7 +1040,7 @@ describe("guest server", () => {
 
     it("refuses parallel guesses above the burst limit", async () => {
       const onLockout = vi.fn();
-      const server = await createGuestServer({ port: 0, log: vi.fn(), onLockout });
+      const server = await createGuestServer({ port: 0, store: testStore(), log: vi.fn(), onLockout });
       handles.push(server);
       const status = { ...shareStatus("share_burst", "view"), expiresAt: null };
       await server.addShare(registration(status));
@@ -865,7 +1079,7 @@ describe("guest server", () => {
     }
 
     it("does not let stalled unlock bodies hold the burst limit", async () => {
-      const server = await createGuestServer({ port: 0, log: vi.fn() });
+      const server = await createGuestServer({ port: 0, store: testStore(), log: vi.fn() });
       handles.push(server);
       const status = { ...shareStatus("share_stalled", "view"), expiresAt: null };
       await server.addShare(registration(status));
@@ -883,7 +1097,7 @@ describe("guest server", () => {
     });
 
     it("ends an unlock whose body does not arrive in time", async () => {
-      const server = await createGuestServer({ port: 0, log: vi.fn(), unlockBodyTimeoutMs: 200 });
+      const server = await createGuestServer({ port: 0, store: testStore(), log: vi.fn(), unlockBodyTimeoutMs: 200 });
       handles.push(server);
       const status = { ...shareStatus("share_slow_body", "view"), expiresAt: null };
       await server.addShare(registration(status));
@@ -900,7 +1114,7 @@ describe("guest server", () => {
     });
 
     it("trusts cf-connecting-ip only on the tunnel listener, under the share's own host", async () => {
-      const server = await createGuestServer({ port: 0, log: vi.fn() });
+      const server = await createGuestServer({ port: 0, store: testStore(), log: vi.fn() });
       handles.push(server);
       const first = shareStatus("share_host_first", "view");
       const second = shareStatus("share_host_second", "view");
@@ -931,7 +1145,7 @@ describe("guest server", () => {
     });
 
     it("shows no share name before login", async () => {
-      const server = await createGuestServer({ port: 0, log: vi.fn() });
+      const server = await createGuestServer({ port: 0, store: testStore(), log: vi.fn() });
       handles.push(server);
       const first = shareStatus("share_name_one", "view");
       const second = shareStatus("share_name_two", "view");

@@ -1,19 +1,22 @@
 ---
 name: session-share
-description: Create, inspect, and revoke password-protected Session Share links for BB threads.
+description: Create, inspect, and revoke Session Share links for BB threads, and add named guests with one-time invite links.
 ---
 
 # Session Share
 
-Use `bb session-share` only when the owner intentionally asks to share or revoke a session. Creating a share starts a Cloudflare tunnel. Never use live public shares as a test fixture.
+Use `bb session-share` only when the owner intentionally asks to share or revoke a session, or to add a guest. Creating a share starts a Cloudflare tunnel. Never use live public shares as a test fixture.
 
 - `bb session-share start [<thread-id>] [--minutes N|0] [--mode view|review] [--tunnel quick|custom]`
 - `bb session-share list`
 - `bb session-share status [<thread-id>]`
+- `bb session-share guest [<thread-id>] --name <name> [--role viewer|reviewer]`
 - `bb session-share rotate [<thread-id>]`
 - `bb session-share stop [<thread-id>]`
 
-The thread defaults to the current thread. CLI defaults remain View, Quick and 60 minutes. Zero minutes means Until revoked. `start` and `rotate` print the access code once; it is stored only as a hash, so `list` and `status` cannot show it. Use `rotate` for a lost code or a locked link; it signs out current guests. Treat access codes as secrets and send them only to the intended recipient.
+The thread defaults to the current thread. CLI defaults remain View, Quick and 60 minutes. Zero minutes means Until revoked. `start` prints the public URL but no secret. Run `guest` once per person. It prints that person's invite link once. The secret is after `#` and is stored only as a hash, so `list` and `status` cannot show it. The link works once. Opening it spends nothing; the guest clicks Join to use it. `guest` refuses shares made before 0.5.0, which keep their access code. Role defaults to `viewer`. A `reviewer` can capture, reply and delete their own held captures in Review mode. Treat invite links as secrets and send each one only to the named guest.
+
+Shares made before 0.5.0 keep their access code until 1.0.0. For those shares only, `rotate` prints a new code once and signs out their guests. Invite shares refuse `rotate`.
 
 Set the existing `cloudflaredPath`, `viewerPort`, `customHostname` and secret `tunnelToken` in native Configuration. Session Share does not install cloudflared or change ingress. Never route a tunnel to the BB server.
 

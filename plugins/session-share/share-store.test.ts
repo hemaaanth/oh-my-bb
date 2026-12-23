@@ -7,8 +7,11 @@ import {
   SHARE_MIGRATIONS,
   createShareStore,
   discardFreedPlaintext,
+  MAX_GUESTS_PER_SHARE,
+  MAX_PASSWORD_SESSIONS_PER_SHARE,
   type PersistentShare,
 } from "./share-store.js";
+import { hashSecret } from "./guest-server.js";
 
 const databases: Database.Database[] = [];
 
@@ -178,5 +181,108 @@ describe("persistent share store", () => {
       for (const database of databases.splice(0)) database.close();
       rmSync(directory, { recursive: true, force: true });
     }
+  });
+
+  describe("guests and sessions", () => {
+    const now = 1_000_000;
+    function session(name: string, shareId = "share_one") {
+      return {
+        shareId,
+        tokenHash: hashSecret(`token:${name}`),
+        proxyHash: hashSecret(`proxy:${name}`),
+        expiresAt: now + 60_000,
+      };
+    }
+    function addGuest(store: ReturnType<typeof setup>, id: string, secret: string, shareId = "share_one") {
+      store.addGuest({ id, shareId, name: `Name ${id}`, role: "viewer", createdAt: now, redeemedAt: null, inviteHash: hashSecret(secret) });
+    }
+
+    it("stores an invite only as a hash and redeems it once", () => {
+      const database = new Database(":memory:");
+      databases.push(database);
+      for (const migration of SHARE_MIGRATIONS) database.exec(migration);
+      const store = createShareStore(database);
+      store.save(persistentShare({ accessCredentials: null }));
+      addGuest(store, "guest-a", "secret-a");
+      expect(JSON.stringify(database.prepare("SELECT * FROM share_guests").all())).not.toContain("secret-a");
+
+      expect(store.redeemInvite({ ...session("a"), inviteHash: hashSecret("secret-a") }, now)).toBe(true);
+      expect(store.redeemInvite({ ...session("b"), inviteHash: hashSecret("secret-a") }, now)).toBe(false);
+      expect(store.redeemInvite({ ...session("c"), inviteHash: hashSecret("secret-a"), shareId: "share_other" }, now)).toBe(false);
+      expect(store.listGuests("share_one")).toEqual([
+        { id: "guest-a", name: "Name guest-a", role: "viewer", createdAt: now, redeemedAt: now },
+      ]);
+      expect(store.findSession("token", hashSecret("token:a"), now)).toMatchObject({
+        guestId: "guest-a", participantRef: "guest-a", name: "Name guest-a", role: "viewer",
+      });
+      expect(store.findSession("token", hashSecret("token:b"), now)).toBeNull();
+      // An expired session is not found.
+      expect(store.findSession("token", hashSecret("token:a"), now + 60_000)).toBeNull();
+    });
+
+    it("round-trips an invite-only share with no credentials", () => {
+      const store = setup();
+      store.save(persistentShare({ accessCredentials: null }));
+      expect(store.get("share_one")?.accessCredentials).toBeNull();
+    });
+
+    it("caps guests per share", () => {
+      const store = setup();
+      for (let index = 0; index < MAX_GUESTS_PER_SHARE; index++) addGuest(store, `guest-${index}`, `secret-${index}`);
+      expect(() => addGuest(store, "guest-over", "secret-over")).toThrow(/at most/);
+    });
+
+    it("caps password sessions per share, dropping the oldest", () => {
+      const store = setup();
+      for (let index = 0; index <= MAX_PASSWORD_SESSIONS_PER_SHARE; index++) {
+        store.createSession({ ...session(`p${index}`), participantRef: `ref${index}` }, now + index);
+      }
+      expect(store.findSession("token", hashSecret("token:p0"), now)).toBeNull();
+      expect(store.findSession("token", hashSecret(`token:p${MAX_PASSWORD_SESSIONS_PER_SHARE}`), now)).not.toBeNull();
+    });
+
+    it("deletes guests, sessions and attempts with the share", () => {
+      const store = setup();
+      store.save(persistentShare({ accessCredentials: null }));
+      addGuest(store, "guest-a", "secret-a");
+      store.redeemInvite({ ...session("a"), inviteHash: hashSecret("secret-a") }, now);
+      store.saveAttempts("share_one", "client", { count: 2, resetsAt: now + 1000, lockedUntil: 0 }, now);
+      store.delete("share_one");
+      expect(store.findSession("token", hashSecret("token:a"), now)).toBeNull();
+      expect(store.listGuests("share_one")).toEqual([]);
+      expect(store.getAttempts("share_one", "client")).toBeNull();
+    });
+
+    it("ends one guest's session when that guest row is removed", () => {
+      const database = new Database(":memory:");
+      databases.push(database);
+      for (const migration of SHARE_MIGRATIONS) database.exec(migration);
+      const store = createShareStore(database);
+      addGuest(store, "guest-a", "secret-a");
+      addGuest(store, "guest-b", "secret-b");
+      store.redeemInvite({ ...session("a"), inviteHash: hashSecret("secret-a") }, now);
+      store.redeemInvite({ ...session("b"), inviteHash: hashSecret("secret-b") }, now);
+      database.prepare("DELETE FROM share_guests WHERE id = ?").run("guest-a");
+      expect(store.findSession("token", hashSecret("token:a"), now)).toBeNull();
+      expect(store.findSession("token", hashSecret("token:b"), now)).not.toBeNull();
+    });
+
+    it("keeps attempt counts and locks in the database", () => {
+      const store = setup();
+      store.saveAttempts("share_one", "client", { count: 3, resetsAt: now + 1000, lockedUntil: 0 }, now);
+      store.saveAttempts("share_one", "*", { count: 30, resetsAt: now + 1000, lockedUntil: now + 5000 }, now);
+      expect(store.getAttempts("share_one", "client")).toEqual({ count: 3, resetsAt: now + 1000, lockedUntil: 0 });
+      expect(store.getAttempts("share_one", "*")).toEqual({ count: 30, resetsAt: now + 1000, lockedUntil: now + 5000 });
+      store.clearAttempts("share_one", "client");
+      expect(store.getAttempts("share_one", "client")).toBeNull();
+    });
+
+    it("ends a password share's sessions when its code changes", () => {
+      const store = setup();
+      store.save(persistentShare());
+      store.createSession({ ...session("p"), participantRef: "ref" }, now);
+      store.updateCredentials("share_one", { salt: Buffer.from("new-salt"), hash: Buffer.from("new-hash") });
+      expect(store.findSession("token", hashSecret("token:p"), now)).toBeNull();
+    });
   });
 });
