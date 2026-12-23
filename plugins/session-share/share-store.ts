@@ -43,18 +43,16 @@ export function discardFreedPlaintext(database: Database.Database): boolean {
   if (!scrubPending(database)) return true;
   // Do not block the event loop behind another writer. A busy file returns
   // false, and the caller tries again later.
-  const busyTimeout = database.pragma("busy_timeout", { simple: true }) as number;
-  database.pragma("busy_timeout = 0");
   try {
-    database.exec("VACUUM");
-    if (!checkpointed(database)) return false;
-    database.exec("DELETE FROM session_share_scrub");
-    return checkpointed(database);
+    return withoutBusyWait(database, () => {
+      database.exec("VACUUM");
+      if (!checkpointed(database)) return false;
+      database.exec("DELETE FROM session_share_scrub");
+      return checkpointed(database);
+    });
   } catch (error) {
-    if ((error as { code?: string }).code?.startsWith("SQLITE_BUSY") || (error as { code?: string }).code?.startsWith("SQLITE_LOCKED")) return false;
+    if (isBusy(error)) return false;
     throw error;
-  } finally {
-    database.pragma(`busy_timeout = ${Number(busyTimeout) || 0}`);
   }
 }
 
@@ -64,6 +62,22 @@ export function scrubPending(database: Database.Database): boolean {
     .prepare("SELECT count(*) AS count FROM session_share_scrub")
     .get() as { count: number };
   return pending.count > 0;
+}
+
+function isBusy(error: unknown): boolean {
+  const code = (error as { code?: string }).code;
+  return Boolean(code?.startsWith("SQLITE_BUSY") || code?.startsWith("SQLITE_LOCKED"));
+}
+
+/** Run `work` with busy_timeout 0, so a busy file fails at once instead of blocking. */
+function withoutBusyWait<T>(database: Database.Database, work: () => T): T {
+  const busyTimeout = database.pragma("busy_timeout", { simple: true }) as number;
+  database.pragma("busy_timeout = 0");
+  try {
+    return work();
+  } finally {
+    database.pragma(`busy_timeout = ${Number(busyTimeout) || 0}`);
+  }
 }
 
 function checkpointed(database: Database.Database): boolean {
@@ -198,6 +212,16 @@ export function createShareStore(database: Database.Database) {
     },
     delete(id: string): boolean {
       return remove.run(id).changes > 0;
+    },
+    /**
+     * Delete these shares in one transaction. A busy database throws at once
+     * (busy_timeout 0), so a retry loop never blocks the event loop.
+     */
+    deleteShares(ids: readonly string[]): void {
+      if (ids.length === 0) return;
+      withoutBusyWait(database, () => database.transaction(() => {
+        for (const id of ids) remove.run(id);
+      })());
     },
     deleteExpired(now = Date.now()): number {
       return removeExpired.run(now).changes;

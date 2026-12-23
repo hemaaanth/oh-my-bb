@@ -428,6 +428,28 @@ describe("guest server", () => {
     }
   });
 
+  it("answers 403, not 500, when Pinpoint refuses a guest action", async () => {
+    const log = vi.fn();
+    const server = await createGuestServer({ port: 0, log });
+    handles.push(server);
+    const feedback = vi.fn(async () => {
+      throw Object.assign(new Error("This guest cannot change that annotation."), { code: "forbidden" });
+    });
+    const status = shareStatus("share_forbidden", "review");
+    await server.addShare(registration(status, feedback));
+    const response = await unlock(server, status.id, codeFor(status));
+    const cookie = response.headers.get("set-cookie")!.split(";", 1)[0]!;
+    const state = guestStateSchema.parse(await (await fetch(`${shareUrl(server, status.id)}api/state`, { headers: { cookie } })).json());
+    const refused = await fetch(`${shareUrl(server, status.id)}api/feedback`, {
+      method: "POST",
+      headers: { cookie, "content-type": "application/json", "x-share-csrf": state.csrfToken, origin: server.localUrl },
+      body: JSON.stringify({ intent: { id: "pp_other", action: "reply", text: "Mine now" } }),
+    });
+    expect(refused.status).toBe(403);
+    expect(feedback).toHaveBeenCalledTimes(1);
+    expect(log).not.toHaveBeenCalled();
+  });
+
   it("reserves the attempt budget before concurrent password checks", async () => {
     const server = await createGuestServer({ port: 0, log: vi.fn() });
     handles.push(server);

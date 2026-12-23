@@ -25,7 +25,7 @@ const tunnel = vi.hoisted(() => {
 vi.mock("./tunnel.js", () => ({ startCloudflareTunnel: tunnel.start }));
 
 // Lets a test make the row delete fail, as a busy or broken database would.
-const storeFaults = vi.hoisted(() => ({ failDelete: false }));
+const storeFaults = vi.hoisted(() => ({ failDelete: false, failRead: false }));
 vi.mock("./share-store.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./share-store.js")>();
   return {
@@ -34,9 +34,17 @@ vi.mock("./share-store.js", async (importOriginal) => {
       const store = actual.createShareStore(database);
       return {
         ...store,
-        delete(id: string) {
+        getByThread(threadId: string) {
+          if (storeFaults.failRead) throw new Error("SQLITE_IOERR: disk I/O error");
+          return store.getByThread(threadId);
+        },
+        get(id: string) {
+          if (storeFaults.failRead) throw new Error("SQLITE_IOERR: disk I/O error");
+          return store.get(id);
+        },
+        deleteShares(ids: readonly string[]) {
           if (storeFaults.failDelete) throw new Error("SQLITE_BUSY: database is locked");
-          return store.delete(id);
+          return store.deleteShares(ids);
         },
       };
     },
@@ -44,7 +52,10 @@ vi.mock("./share-store.js", async (importOriginal) => {
 });
 
 import { PREVIEW_ERROR_HEADERS } from "./preview-contract.js";
-import plugin, { MAX_PASS_REVOKES_IN_FLIGHT, PASS_ISSUE_DEADLINE_MS, PASS_REVOKE_MAX_AGE_MS, PINPOINT_PASS_TTL_MS } from "./server.js";
+import plugin, {
+  MAX_PASS_REVOKES_IN_FLIGHT, MAX_PENDING_PASS_REVOKES, PASS_ISSUE_DEADLINE_MS, PASS_REVOKE_MAX_AGE_MS, PASS_REVOKE_NOT_SAVED_WARNING,
+  PINPOINT_PASS_TTL_MS, REVOKE_NOT_SAVED_WARNING,
+} from "./server.js";
 import { SHARE_MIGRATIONS } from "./share-store.js";
 
 async function availablePort(): Promise<number> {
@@ -1136,9 +1147,10 @@ describe("persistent session shares", () => {
       const inFlight = issued().at(-1)!;
       const stopAt = Date.now();
       await instance.harness.behavior.callRpc("revoke", { shareId: share.id });
-      const [key] = await instance.bb.storage.kv.list("pass-revoke:");
-      expect(key).toBe(`pass-revoke:${inFlight.reviewRef}`);
-      const { queuedAt } = (await instance.bb.storage.kv.get(key!)) as { queuedAt: number };
+      const [key] = await instance.bb.storage.kv.list("revoked-share:");
+      expect(key).toBe(`revoked-share:${share.id}`);
+      const { revokedAt: queuedAt, reviewRef } = (await instance.bb.storage.kv.get(key!)) as { revokedAt: number; reviewRef: string };
+      expect(reviewRef).toBe(inFlight.reviewRef);
       // Pinpoint refuses the renewal after its deadline, and a pass it issues
       // by then lives one TTL. The revoke must outlive that pass.
       const { deadline } = inFlight;
@@ -1170,12 +1182,12 @@ describe("persistent session shares", () => {
       const { share } = await startReview(instance);
       const reviewRef = callsOf(instance.pinpoint, "issueGuestPass")[0]!.reviewRef!;
       await instance.harness.behavior.callRpc("revoke", { shareId: share.id });
-      await vi.waitFor(async () => expect(await instance.bb.storage.kv.list("pass-revoke:")).toEqual([`pass-revoke:${reviewRef}`]));
+      await vi.waitFor(async () => expect(await instance.bb.storage.kv.list("revoked-share:")).toEqual([`revoked-share:${share.id}`]));
       expect(callsOf(instance.pinpoint, "revokeGuestPass")).toHaveLength(1);
       pinpointDown = false;
       await vi.waitFor(async () => {
         expect(callsOf(instance.pinpoint, "revokeGuestPass")).toEqual([{ reviewRef }, { reviewRef }]);
-        expect(await instance.bb.storage.kv.list("pass-revoke:")).toEqual([]);
+        expect(await instance.bb.storage.kv.list("revoked-share:")).toEqual([]);
       }, { timeout: 5_000 });
     } finally {
       await instance.harness.lifecycle.dispose();
@@ -1196,29 +1208,30 @@ describe("persistent session shares", () => {
       const { share } = await startReview(instance);
       const reviewRef = callsOf(calls, "issueGuestPass")[0]!.reviewRef!;
       await instance.harness.behavior.callRpc("revoke", { shareId: share.id });
-      await vi.waitFor(async () => expect(await instance.bb.storage.kv.list("pass-revoke:")).toEqual([`pass-revoke:${reviewRef}`]));
+      await vi.waitFor(async () => expect(await instance.bb.storage.kv.list("revoked-share:")).toEqual([`revoked-share:${share.id}`]));
       instance = await instance.harness.lifecycle.reload(plugin);
       // The new runtime waits for its backoff before it retries.
       expect(callsOf(calls, "revokeGuestPass")).toHaveLength(1);
       pinpointDown = false;
       await vi.waitFor(async () => {
         expect(callsOf(calls, "revokeGuestPass")).toEqual([{ reviewRef }, { reviewRef }]);
-        expect(await instance.bb.storage.kv.list("pass-revoke:")).toEqual([]);
+        expect(await instance.bb.storage.kv.list("revoked-share:")).toEqual([]);
       }, { timeout: 5_000 });
     } finally {
       await instance.harness.lifecycle.dispose();
     }
   });
 
-  // Lets a test fail kv writes or reads for pass revokes, as a busy disk would.
+  // Lets a test fail kv writes or reads for revokes, as a busy disk would.
+  const isRevokeKey = (key: string) => key.startsWith("pass-revoke:") || key.startsWith("revoked-share:");
   function kvFaults(instance: FakePluginHost) {
     const faults = { failSet: false, failList: 0, holdSet: null as Promise<void> | null };
     const kv = instance.bb.storage.kv;
     const set = kv.set.bind(kv);
     const list = kv.list.bind(kv);
     kv.set = (async (key: string, value: unknown) => {
-      if (faults.holdSet && key.startsWith("pass-revoke:")) await faults.holdSet;
-      if (faults.failSet && key.startsWith("pass-revoke:")) throw new Error("SQLITE_BUSY: database is locked");
+      if (faults.holdSet && isRevokeKey(key)) await faults.holdSet;
+      if (faults.failSet && isRevokeKey(key)) throw new Error("SQLITE_BUSY: database is locked");
       return set(key, value as never);
     }) as typeof kv.set;
     kv.list = (async (prefix?: string) => {
@@ -1231,12 +1244,12 @@ describe("persistent session shares", () => {
     return faults;
   }
 
-  it("keeps every undelivered revoke until its pass has surely expired, with no count cap", async () => {
+  it("keeps every undelivered revoke until its pass has surely expired", async () => {
     const instance = await reviewHost(async () => ({ ok: true }), {
       revoke: async () => { throw new Error("Pinpoint is unavailable"); },
     });
     try {
-      // More revokes than the old cap of 256, all young enough that a pass may live.
+      // All young enough that a pass may live.
       const young = Array.from({ length: 300 }, (_, index) => `pass-revoke:review_${String(index).padStart(4, "0")}`);
       for (const key of young) await instance.bb.storage.kv.set(key, { queuedAt: Date.now() - 60 * 60_000 });
       await instance.bb.storage.kv.set("pass-revoke:review_stale", { queuedAt: Date.now() - PASS_REVOKE_MAX_AGE_MS - 1 });
@@ -1248,6 +1261,22 @@ describe("persistent session shares", () => {
       await instance.harness.lifecycle.dispose();
     }
   });
+
+  it("caps the pass revokes that wait, and drops the oldest first", async () => {
+    const instance = await reviewHost(async () => ({ ok: true }), {
+      revoke: async () => { throw new Error("Pinpoint is unavailable"); },
+    });
+    try {
+      const keys = Array.from({ length: MAX_PENDING_PASS_REVOKES + 3 }, (_, index) => `pass-revoke:review_${String(index).padStart(5, "0")}`);
+      for (const key of keys) await instance.bb.storage.kv.set(key, { queuedAt: Date.now() });
+      await plugin(instance.bb);
+      await vi.waitFor(async () => {
+        expect((await instance.bb.storage.kv.list("pass-revoke:")).sort()).toEqual(keys.slice(3));
+      });
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  }, 20_000);
 
   it("never starts a second revoke call for a review whose call is still in flight", async () => {
     const { promise: pinpointBack, resolve: answer } = Promise.withResolvers<void>();
@@ -1303,7 +1332,7 @@ describe("persistent session shares", () => {
     }
   }, 15_000);
 
-  it("gives each revoke its own backoff, so failing revokes at the front never block a healthy one", async () => {
+  it("moves a failing revoke to the back, so failing revokes at the front never block a healthy one", async () => {
     const instance = await reviewHost(async () => ({ ok: true }), {
       revoke: async (reviewRef) => {
         if (reviewRef.startsWith("review_bad")) throw new Error("Pinpoint refused");
@@ -1318,11 +1347,10 @@ describe("persistent session shares", () => {
         await instance.bb.storage.kv.set(`pass-revoke:${reviewRef}`, { queuedAt: Date.now() });
       }
       await plugin(instance.bb);
-      // The first cycle: each failure frees its slot for the healthy revoke.
-      await vi.waitFor(() => expect(revokes()).toContain("review_good"), { timeout: 2_000 });
-      expect(revokes().filter((reviewRef) => reviewRef !== "review_good")).toHaveLength(MAX_PASS_REVOKES_IN_FLIGHT);
-      expect(new Set(revokes()).size).toBe(MAX_PASS_REVOKES_IN_FLIGHT + 1);
-      // The healthy revoke leaves the queue. The failing ones stay, each on its own backoff.
+      // The first round fills every slot with failing revokes. The next round sends the healthy one first.
+      await vi.waitFor(() => expect(revokes()).toContain("review_good"), { timeout: 4_000 });
+      expect(revokes().indexOf("review_good")).toBe(MAX_PASS_REVOKES_IN_FLIGHT);
+      // The healthy revoke leaves the queue. The failing ones stay on the queue backoff.
       await vi.waitFor(async () => expect((await instance.bb.storage.kv.list("pass-revoke:")).sort())
         .toEqual(failing.map((reviewRef) => `pass-revoke:${reviewRef}`).sort()));
     } finally {
@@ -1346,14 +1374,14 @@ describe("persistent session shares", () => {
       faults.failSet = true;
       expect(await instance.harness.behavior.callRpc("revoke", { shareId: share.id })).toEqual({
         stopped: true,
-        warning: expect.stringContaining("Pinpoint guest pass revoke could not be saved"),
+        warning: PASS_REVOKE_NOT_SAVED_WARNING,
       });
-      expect(await instance.bb.storage.kv.list("pass-revoke:")).toEqual([]);
+      expect(await instance.bb.storage.kv.list("revoked-share:")).toEqual([]);
       faults.failSet = false;
       // The retry timer writes the record, so a restart now keeps the revoke.
-      await vi.waitFor(async () => expect(await instance.bb.storage.kv.list("pass-revoke:")).toEqual([`pass-revoke:${reviewRef}`]), { timeout: 5_000 });
+      await vi.waitFor(async () => expect(await instance.bb.storage.kv.list("revoked-share:")).toEqual([`revoked-share:${share.id}`]), { timeout: 5_000 });
       pinpointDown = false;
-      await vi.waitFor(async () => expect(await instance.bb.storage.kv.list("pass-revoke:")).toEqual([]), { timeout: 5_000 });
+      await vi.waitFor(async () => expect(await instance.bb.storage.kv.list("revoked-share:")).toEqual([]), { timeout: 5_000 });
       expect(callsOf(instance.pinpoint, "revokeGuestPass").at(-1)).toEqual({ reviewRef });
     } finally {
       await instance.harness.lifecycle.dispose();
@@ -1405,7 +1433,7 @@ describe("persistent session shares", () => {
       const startedAt = performance.now();
       const revoked = await instance.harness.behavior.callRpc("revoke", { shareId: share.id });
       const elapsed = performance.now() - startedAt;
-      expect(revoked).toEqual({ stopped: true, warning: expect.stringContaining("Pinpoint guest pass revoke could not be saved") });
+      expect(revoked).toEqual({ stopped: true, warning: PASS_REVOKE_NOT_SAVED_WARNING });
       // 5 s in total, not 2 s of stop plus 5 s of waiting.
       expect(elapsed).toBeGreaterThanOrEqual(4_900);
       expect(elapsed).toBeLessThan(5_600);
@@ -1569,7 +1597,7 @@ describe("persistent session shares", () => {
     }
   });
 
-  it("drops every guest position when the share locks", async () => {
+  it("keeps signed-in guests and their position when the share locks", async () => {
     const previewUrl = "http://preview.example.test/";
     const viewerPort = await availablePort();
     const instance = await reviewHost(async (method) => {
@@ -1582,13 +1610,14 @@ describe("persistent session shares", () => {
       const { share, cookie, csrfToken } = await startReview(instance);
       expect((await guestNavigate(share, cookie, csrfToken, `${previewUrl}next`)).status).toBe(200);
       await lockShare(instance, share, viewerPort);
-      expect(await guestPosition(share, cookie)).toBe(previewUrl);
+      // Lockout stops guessing only. A guesser must not sign everyone out.
+      expect(await guestPosition(share, cookie)).toBe(`${previewUrl}next`);
     } finally {
       await instance.harness.lifecycle.dispose();
     }
   });
 
-  for (const ending of ["rotate", "lockout"] as const) {
+  for (const ending of ["rotate"] as const) {
     it(`refuses a queued guest navigation that waits across a ${ending}`, async () => {
       const previewUrl = "http://preview.example.test/";
       const viewerPort = await availablePort();
@@ -1615,22 +1644,13 @@ describe("persistent session shares", () => {
         await started;
         const navigating = guestNavigate(share, cookie, csrfToken, `${previewUrl}next`).then((response) => response.status);
         await new Promise((resolve) => setTimeout(resolve, 50));
-        let nextCode = share.accessCode!;
-        if (ending === "rotate") {
-          nextCode = ((await instance.harness.behavior.callRpc("rotate", { shareId: share.id })) as { share: StartedShare }).share.accessCode!;
-        } else {
-          await lockShare(instance, share, viewerPort);
-        }
+        const nextCode = ((await instance.harness.behavior.callRpc("rotate", { shareId: share.id })) as { share: StartedShare }).share.accessCode!;
         lookupGate = null;
         release();
         await poll;
         expect(await navigating).toBe(401);
-        if (ending === "lockout") {
-          expect(await guestPosition(share, cookie)).toBe(previewUrl);
-        } else {
-          const fresh = await joinGuest(share, nextCode);
-          expect(await guestPosition(share, fresh.cookie)).toBe(previewUrl);
-        }
+        const fresh = await joinGuest(share, nextCode);
+        expect(await guestPosition(share, fresh.cookie)).toBe(previewUrl);
       } finally {
         await instance.harness.lifecycle.dispose();
       }
@@ -1654,7 +1674,7 @@ describe("persistent session shares", () => {
     return { status, finish: () => outgoing.end(payload.subarray(4)) };
   }
 
-  it("ends a guest request whose body arrives after a lockout", async () => {
+  it("lets a signed-in guest's request finish when the share locks during it", async () => {
     const previewUrl = "http://preview.example.test/";
     const viewerPort = await availablePort();
     const instance = await reviewHost(fullPinpoint(previewUrl), { port: viewerPort });
@@ -1667,7 +1687,6 @@ describe("persistent session shares", () => {
       })).status).toBe(200);
       const writesBefore = instance.pinpoint.filter((call) => call.method === "captureGuest" || call.method === "uploadGuestScreenshot").length;
 
-      const navigation = slowGuestPost(share, cookie, csrfToken, "api/navigation", { url: `${previewUrl}next` });
       const feedback = slowGuestPost(share, cookie, csrfToken, "api/feedback", {
         comment: "Late", pinpoint: { url: previewUrl, comment: "Late", clientId: "cap_2" },
       });
@@ -1677,16 +1696,14 @@ describe("persistent session shares", () => {
       // Let the server start each request and wait for its body.
       await new Promise((resolve) => setTimeout(resolve, 100));
       await lockShare(instance, share, viewerPort);
-      navigation.finish();
       feedback.finish();
       upload.finish();
 
-      expect(await navigation.status).toBe(401);
-      expect(await feedback.status).toBe(401);
-      expect(await upload.status).toBe(403);
-      // The guest session outlives the lockout. Its old requests do not.
-      expect(await guestPosition(share, cookie)).toBe(previewUrl);
-      expect(instance.pinpoint.filter((call) => call.method === "captureGuest" || call.method === "uploadGuestScreenshot")).toHaveLength(writesBefore);
+      expect(await feedback.status).toBe(200);
+      expect(await upload.status).toBe(200);
+      // Lockout stops guessing only. The guest and their requests carry on.
+      expect((await fetch(`${share.localUrl}api/state`, { headers: { cookie } })).status).toBe(200);
+      expect(instance.pinpoint.filter((call) => call.method === "captureGuest" || call.method === "uploadGuestScreenshot")).toHaveLength(writesBefore + 2);
     } finally {
       await instance.harness.lifecycle.dispose();
     }
@@ -1704,7 +1721,7 @@ describe("persistent session shares", () => {
     await service.done;
   }
 
-  it("closes access and keeps a revoke when the row delete fails", async () => {
+  it("closes access and keeps a saved revoke when the row delete fails", async () => {
     let instance = quickHost(await availablePort());
     try {
       await plugin(instance.bb);
@@ -1715,7 +1732,9 @@ describe("persistent session shares", () => {
       storeFaults.failDelete = true;
 
       const revoked = await instance.harness.behavior.callRpc("revoke", { shareId: share.id });
-      expect(revoked).toEqual({ stopped: true, warning: expect.stringMatching(/could not be saved/) });
+      // The kv marker is saved, so the revoke is durable without the row delete.
+      expect(revoked).toEqual({ stopped: true });
+      expect(await instance.bb.storage.kv.list("revoked-share:")).toEqual([`revoked-share:${share.id}`]);
       const state = await fetch(`${share.localUrl}api/state`, { headers: { cookie } }).then((response) => response.status, () => 0);
       expect([0, 401, 404]).toContain(state);
       await vi.waitFor(() => expect(tunnel.stop).toHaveBeenCalled());
@@ -1741,6 +1760,88 @@ describe("persistent session shares", () => {
       await instance.harness.lifecycle.dispose();
     }
   }, 15_000);
+
+  it("stops a live share by thread even when data.db reads fail", async () => {
+    const instance = quickHost(await availablePort());
+    try {
+      await plugin(instance.bb);
+      const share = await start(instance, "thr_read_fails");
+      const guest = await unlock(share, share.accessCode!);
+      const cookie = guest.headers.get("set-cookie")!.split(";", 1)[0]!;
+      storeFaults.failRead = true;
+      expect(await instance.harness.behavior.callRpc("stop", { threadId: "thr_read_fails" })).toEqual({ stopped: true });
+      const cli = await instance.harness.behavior.runCli(["stop", "thr_read_fails"], {} as never) as { stdout?: string };
+      expect(cli.stdout).toContain("No stored share");
+      const state = await fetch(`${share.localUrl}api/state`, { headers: { cookie } }).then((response) => response.status, () => 0);
+      expect([0, 401, 404]).toContain(state);
+    } finally {
+      storeFaults.failRead = false;
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
+  it("warns that access can come back when both the row delete and the marker write fail", async () => {
+    const instance = quickHost(await availablePort());
+    const faults = kvFaults(instance);
+    try {
+      await plugin(instance.bb);
+      const share = await start(instance, "thr_both_fail");
+      storeFaults.failDelete = true;
+      faults.failSet = true;
+      expect(await instance.harness.behavior.callRpc("revoke", { shareId: share.id })).toEqual({ stopped: true, warning: REVOKE_NOT_SAVED_WARNING });
+      // Access is closed now, and the retry finishes the revoke once the disk works.
+      expect(await instance.harness.behavior.callRpc("list", null)).toEqual({ shares: [] });
+      storeFaults.failDelete = false;
+      faults.failSet = false;
+      await vi.waitFor(async () => {
+        expect(storedIds(instance)).toEqual([]);
+        expect(await instance.bb.storage.kv.list("revoked-share:")).toEqual([]);
+      }, { timeout: 5_000, interval: 100 });
+    } finally {
+      storeFaults.failDelete = false;
+      await instance.harness.lifecycle.dispose();
+    }
+  }, 15_000);
+
+  it("keeps stored shares closed until the revoke markers can be read", async () => {
+    let instance = quickHost(await availablePort());
+    try {
+      await plugin(instance.bb);
+      const revoked = await start(instance, "thr_markers_revoked");
+      await start(instance, "thr_markers_live");
+      // The revoked row stays on disk. Only its kv marker keeps it closed.
+      storeFaults.failDelete = true;
+      await instance.harness.behavior.callRpc("revoke", { shareId: revoked.id });
+      tunnel.start.mockClear();
+      let failReads = 2;
+      instance = await instance.harness.lifecycle.reload((bb) => {
+        const list = bb.storage.kv.list.bind(bb.storage.kv);
+        bb.storage.kv.list = (async (prefix?: string) => {
+          if (failReads > 0) {
+            failReads -= 1;
+            throw new Error("SQLITE_BUSY: database is locked");
+          }
+          return list(prefix);
+        }) as typeof bb.storage.kv.list;
+        return plugin(bb);
+      });
+      // Fail closed: nothing is listed or restored while the markers are unread.
+      await expect(instance.harness.behavior.callRpc("list", null)).rejects.toThrow(/still reading its revoked shares/);
+      await runRestoreOnce(instance);
+      expect(tunnel.start).not.toHaveBeenCalled();
+      // The retry reads the markers. Then only the live share comes back.
+      await vi.waitFor(async () => expect(failReads).toBe(0), { timeout: 5_000 });
+      await vi.waitFor(async () => {
+        const { shares } = await instance.harness.behavior.callRpc("list", null) as { shares: Array<{ threadId: string }> };
+        expect(shares.map((share) => share.threadId)).toEqual(["thr_markers_live"]);
+      }, { timeout: 5_000 });
+      await runRestoreOnce(instance);
+      expect(tunnel.start).toHaveBeenCalledTimes(1);
+    } finally {
+      storeFaults.failDelete = false;
+      await instance.harness.lifecycle.dispose();
+    }
+  }, 20_000);
 
   it("expires a share without throwing from the timer when the row delete fails", async () => {
     const port = await availablePort();

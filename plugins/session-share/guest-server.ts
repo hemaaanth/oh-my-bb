@@ -930,6 +930,11 @@ export async function createGuestServer(
         sendJson(response, 400, { error: "Invalid guest request." });
         return;
       }
+      // Pinpoint refused the action, for example a reply on another guest's annotation.
+      if ((error as { code?: unknown } | null)?.code === "forbidden") {
+        sendJson(response, 403, { error: "This guest cannot do that." });
+        return;
+      }
       options.log(
         `guest request failed: ${error instanceof Error ? error.message : String(error)}`,
       );

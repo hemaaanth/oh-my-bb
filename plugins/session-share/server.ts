@@ -270,13 +270,13 @@ const SCRUB_RETRY_MAX_MS = 5 * 60_000;
 const DELETE_RETRY_FIRST_MS = 1_000;
 const DELETE_RETRY_MAX_MS = 5 * 60_000;
 const REVOKE_MARKER_PREFIX = "revoked-share:";
-/** A Pinpoint pass revoke that has not reached Pinpoint yet. Key suffix: the reviewRef. */
+/** A Pinpoint pass revoke with no stored row. Key suffix: the reviewRef. */
 const PASS_REVOKE_PREFIX = "pass-revoke:";
-const PASS_REVOKE_RETRY_FIRST_MS = 1_000;
-const PASS_REVOKE_RETRY_MAX_MS = 5 * 60_000;
 const PASS_REVOKE_TIMEOUT_MS = 15_000;
-/** At most this many revoke calls wait for Pinpoint at once. The queue itself has no cap. */
+/** At most this many revoke calls wait for Pinpoint at once. */
 export const MAX_PASS_REVOKES_IN_FLIGHT = 8;
+/** At most this many pass revokes wait in the queue. The oldest is dropped first. */
+export const MAX_PENDING_PASS_REVOKES = 1_000;
 /**
  * Each pass issue or renewal carries this deadline. Pinpoint refuses the
  * request after it, and refuses a deadline more than its
@@ -294,16 +294,16 @@ export const PINPOINT_PASS_TTL_MS = 60 * 60_000;
  * margin for clock skew.
  */
 export const PASS_REVOKE_MAX_AGE_MS = PASS_ISSUE_DEADLINE_MS + PINPOINT_PASS_TTL_MS + 60 * 60_000;
-/** A revoke result waits at most this long for the pass revoke to reach disk. */
-const PASS_REVOKE_SAVE_WAIT_MS = 5_000;
-const REVOKE_UNSAVED_WARNING =
-  "Guest access is closed, but the revoke could not be saved to disk yet. The plugin keeps retrying.";
-const PASS_REVOKE_UNSAVED_WARNING =
-  "The Pinpoint guest pass revoke could not be saved to disk yet. The plugin keeps retrying. If BB restarts first, the pass stays valid until it expires within the hour.";
+/** A revoke result waits at most this long for the revoke to reach disk. */
+const REVOKE_SAVE_WAIT_MS = 5_000;
+export const REVOKE_NOT_SAVED_WARNING =
+  "Guest access is closed now, but the revoke is not saved yet. The plugin keeps retrying. If BB restarts before a retry succeeds, guest access can come back.";
+export const PASS_REVOKE_NOT_SAVED_WARNING =
+  "Guest access is closed. The Pinpoint guest pass revoke is not saved yet. The plugin keeps retrying. If BB restarts first, the pass stays valid until it expires within the hour.";
 type StopResult = {
   state: "not-found" | "stopped" | "stopped-unsaved";
-  /** Resolves true once the pass revoke is on disk or delivered. Absent when the share held no pass. */
-  passRevokeSaved?: Promise<boolean>;
+  /** Resolves true once the revoke is on disk or finished. Absent when nothing is left to do. */
+  durable?: Promise<boolean>;
 };
 
 export default async function plugin(bb: BbPluginApi) {
@@ -332,255 +332,280 @@ export default async function plugin(bb: BbPluginApi) {
   };
   scrubOldCodes(0);
 
-  // A revoke or expiry whose row delete failed. The id maps to its revoke
-  // marker write. Access is already closed. Reads and restores skip these
-  // rows, and a timer retries the delete with backoff.
-  // The marker lives in kv (bb.db), not in data.db, so it survives a busy or
-  // failing plugin database and a restart.
-  // shortcut: a marker write that also fails leaves only the in-memory record;
-  // a restart before the retry succeeds could then restore the row. Add a
-  // third store if that ever matters.
-  const pendingDeletes = new Map<string, Promise<void>>();
-  let deleteTimer: NodeJS.Timeout | null = null;
-  let deleteAttempt = 0;
+  // ---- Revokes ---------------------------------------------------------------
+  // One queue for what a stop leaves behind: the stored row and the Pinpoint
+  // pass. Access is already closed when an entry is added. Each entry is also
+  // saved in kv (bb.db, not data.db), so a busy or failing plugin database
+  // and a restart cannot bring a revoked share back.
+  // kv keys: `revoked-share:<shareId>` -> { revokedAt, reviewRef } for a
+  // stopped share; `pass-revoke:<reviewRef>` -> { queuedAt } for a pass with
+  // no stored row. One timer retries all entries in batches with backoff.
+  type Revoke = {
+    key: string;
+    /** Null for a pass with no stored row. */
+    shareId: string | null;
+    /** "" when there is no pass to revoke. */
+    reviewRef: string;
+    revokedAt: number;
+    saved: boolean;
+    saving: Promise<boolean> | null;
+    rowGone: boolean;
+    passGone: boolean;
+    sending: boolean;
+    /** True once the entry is on disk or finished. False when a full try did neither. */
+    durable: PromiseWithResolvers<boolean>;
+  };
+  const revokes = new Map<string, Revoke>();
+  let revokeTimer: NodeJS.Timeout | null = null;
+  let revokeTimerAt = Number.POSITIVE_INFINITY;
+  let revokeAttempt = 0;
+  // Fail closed: no stored share is read, shown or restored until the
+  // revoke markers of the last runtime are read.
+  let markersRead = false;
   let disposed = false;
   const markerKey = (shareId: string) => `${REVOKE_MARKER_PREFIX}${shareId}`;
+  const assertMarkersRead = (): void => {
+    if (!markersRead) throw new Error("Session Share is still reading its revoked shares. Try again shortly.");
+  };
+  const finishRevoke = (entry: Revoke): void => {
+    if (!entry.rowGone || !entry.passGone || revokes.get(entry.key) !== entry) return;
+    revokes.delete(entry.key);
+    entry.durable.resolve(true);
+    // Clear the key after any write in progress. Deleting a key that was
+    // never written is harmless.
+    void Promise.resolve(entry.saving)
+      .then(() => bb.storage.kv.delete(entry.key))
+      .catch((error) => bb.log.warn(`could not clear a finished revoke: ${String(error)}`));
+  };
   const deleteStoredRow = (shareId: string): boolean => {
     try {
-      shareStore.delete(shareId);
+      shareStore.deleteShares([shareId]);
     } catch (error) {
       bb.log.warn(`could not remove shared session ${shareId} from disk: ${String(error)}`);
       return false;
     }
-    const marker = pendingDeletes.get(shareId);
-    if (marker) {
-      pendingDeletes.delete(shareId);
-      void marker
-        .then(() => bb.storage.kv.delete(markerKey(shareId)))
-        .catch((error) => bb.log.warn(`could not clear the revoke marker for ${shareId}: ${String(error)}`));
+    const entry = revokes.get(markerKey(shareId));
+    if (entry) {
+      entry.rowGone = true;
+      finishRevoke(entry);
     }
     return true;
   };
-  const scheduleDeleteRetry = (): void => {
-    if (deleteTimer || disposed || pendingDeletes.size === 0) return;
-    const wait = Math.min(DELETE_RETRY_MAX_MS, DELETE_RETRY_FIRST_MS * 2 ** deleteAttempt);
-    deleteTimer = setTimeout(() => {
-      deleteTimer = null;
-      for (const shareId of [...pendingDeletes.keys()]) deleteStoredRow(shareId);
-      if (pendingDeletes.size === 0) {
-        deleteAttempt = 0;
-        bb.log.info("removed revoked shared sessions from disk");
-        return;
-      }
-      deleteAttempt += 1;
-      scheduleDeleteRetry();
-    }, wait);
-    deleteTimer.unref?.();
+  const retryDelay = () => Math.min(DELETE_RETRY_MAX_MS, DELETE_RETRY_FIRST_MS * 2 ** Math.max(0, revokeAttempt - 1));
+  /** Any failure moves the whole queue to the next backoff step. */
+  const revokeFailed = (): void => {
+    // Several failures in one round count as one step.
+    if (revokeTimer) return;
+    revokeAttempt += 1;
+    scheduleRevokes(retryDelay());
   };
-  const markDeletePending = (shareId: string): void => {
-    if (!pendingDeletes.has(shareId)) {
-      pendingDeletes.set(
-        shareId,
-        bb.storage.kv
-          .set(markerKey(shareId), { revokedAt: Date.now() })
-          .catch((error) => bb.log.warn(`could not record the revoke of ${shareId}: ${String(error)}`)),
-      );
-    }
-    scheduleDeleteRetry();
-  };
-  // Finish deletes that a previous runtime could not complete.
-  try {
-    for (const key of await bb.storage.kv.list(REVOKE_MARKER_PREFIX)) {
-      const shareId = key.slice(REVOKE_MARKER_PREFIX.length);
-      pendingDeletes.set(shareId, Promise.resolve());
-      deleteStoredRow(shareId);
-    }
-  } catch (error) {
-    bb.log.warn(`could not read revoke markers: ${String(error)}`);
-  }
-  scheduleDeleteRetry();
-  // Stored rows without the revoked ones. Use these for every read that can
-  // show, restore, or reuse a share.
-  const storedShare = (shareId: string) => {
-    const share = shareStore.get(shareId);
-    return share && !pendingDeletes.has(share.id) ? share : null;
-  };
-  const storedShareByThread = (threadId: string) => {
-    const share = shareStore.getByThread(threadId);
-    return share && !pendingDeletes.has(share.id) ? share : null;
-  };
-  const storedShares = () => shareStore.list().filter((share) => !pendingDeletes.has(share.id));
-
-  // Pinpoint pass revokes that have not reached Pinpoint yet. Each is also in
-  // kv, so a restart retries it. No count cap: an entry is dropped only when
-  // it is delivered or older than PASS_REVOKE_MAX_AGE_MS, so no live pass
-  // loses its revoke. `durable` is true once the kv write succeeded; `saving`
-  // is the kv write in progress. Each entry keeps its own backoff for sends
-  // (`sendAt`) and for kv writes (`saveAt`), so a failing entry never blocks
-  // a healthy one. `delivered` resolves when Pinpoint accepts the revoke.
-  type PassRevoke = {
-    queuedAt: number;
-    durable: boolean;
-    saving: Promise<boolean> | null;
-    saveFailures: number;
-    saveAt: number;
-    sendFailures: number;
-    sendAt: number;
-    delivered: PromiseWithResolvers<true>;
-  };
-  const newPassRevoke = (queuedAt: number, durable: boolean, sendAt: number): PassRevoke =>
-    ({ queuedAt, durable, saving: null, saveFailures: 0, saveAt: 0, sendFailures: 0, sendAt, delivered: Promise.withResolvers<true>() });
-  const passRevokeBackoff = (failures: number) =>
-    Math.min(PASS_REVOKE_RETRY_MAX_MS, PASS_REVOKE_RETRY_FIRST_MS * 2 ** Math.max(0, failures - 1));
-  const pendingPassRevokes = new Map<string, PassRevoke>();
-  // Revokes waiting for Pinpoint now. Bounded by MAX_PASS_REVOKES_IN_FLIGHT.
-  const passRevokesInFlight = new Set<string>();
-  let passRevokeTimer: NodeJS.Timeout | null = null;
-  let passRevokeTimerAt = Number.POSITIVE_INFINITY;
-  // True while the startup read of stored revokes has not succeeded yet.
-  let storedPassRevokesUnread = true;
-  let storedPassRevokeReadFailures = 0;
-  let storedPassRevokeReadAt = 0;
-  const passRevokeKey = (reviewRef: string) => `${PASS_REVOKE_PREFIX}${reviewRef}`;
-  const savePassRevoke = (reviewRef: string, entry: PassRevoke): Promise<boolean> => {
-    if (entry.durable) return Promise.resolve(true);
+  const saveRevoke = (entry: Revoke): Promise<boolean> => {
+    if (entry.saved) return Promise.resolve(true);
     if (entry.saving) return entry.saving;
-    const saving = bb.storage.kv.set(passRevokeKey(reviewRef), { queuedAt: entry.queuedAt }).then(
+    const value = entry.shareId
+      ? { revokedAt: entry.revokedAt, reviewRef: entry.reviewRef }
+      : { queuedAt: entry.revokedAt };
+    const saving = bb.storage.kv.set(entry.key, value).then(
       () => {
-        entry.durable = true;
+        entry.saved = true;
+        entry.durable.resolve(true);
         return true;
       },
       (error: unknown) => {
-        bb.log.warn(`could not save a pending Pinpoint pass revoke; retrying: ${String(error)}`);
-        entry.saveFailures += 1;
-        entry.saveAt = Date.now() + passRevokeBackoff(entry.saveFailures);
+        bb.log.warn(`could not save a revoke to disk; retrying: ${String(error)}`);
+        // A send in flight can still finish the entry. Let it decide.
+        if (!entry.sending) entry.durable.resolve(false);
+        revokeFailed();
         return false;
       },
     );
     entry.saving = saving;
     void saving.then(() => {
       if (entry.saving === saving) entry.saving = null;
-      armPassRevokeTimer();
     });
     return saving;
   };
-  const dropPassRevoke = (reviewRef: string): void => {
-    const entry = pendingPassRevokes.get(reviewRef);
-    if (!entry) return;
-    pendingPassRevokes.delete(reviewRef);
-    // Clear the key after any write in progress. Deleting a key that was
-    // never written is harmless.
-    void Promise.resolve(entry.saving)
-      .then(() => bb.storage.kv.delete(passRevokeKey(reviewRef)))
-      .catch((error) => bb.log.warn(`could not clear a delivered Pinpoint pass revoke: ${String(error)}`));
-  };
-  const trimPassRevokes = (now = Date.now()): void => {
-    for (const [reviewRef, entry] of pendingPassRevokes) {
-      if (now - entry.queuedAt < PASS_REVOKE_MAX_AGE_MS || passRevokesInFlight.has(reviewRef)) continue;
-      bb.log.warn("dropped an undelivered Pinpoint pass revoke; its pass has expired");
-      dropPassRevoke(reviewRef);
-    }
-  };
-  /** The next time a send, a kv write or the stored read is due. */
-  const nextPassRevokeWake = (): number => {
-    let at = storedPassRevokesUnread ? storedPassRevokeReadAt : Number.POSITIVE_INFINITY;
-    // With every slot busy, a finished call pumps again. No timer is needed.
-    const slotFree = passRevokesInFlight.size < MAX_PASS_REVOKES_IN_FLIGHT;
-    for (const [reviewRef, entry] of pendingPassRevokes) {
-      if (slotFree && !passRevokesInFlight.has(reviewRef)) at = Math.min(at, entry.sendAt);
-      if (!entry.durable && !entry.saving) at = Math.min(at, entry.saveAt);
-    }
-    return at;
-  };
-  const armPassRevokeTimer = (): void => {
-    if (disposed) return;
-    const at = nextPassRevokeWake();
-    if (passRevokeTimer && passRevokeTimerAt <= at) return;
-    if (passRevokeTimer) clearTimeout(passRevokeTimer);
-    passRevokeTimer = null;
-    passRevokeTimerAt = Number.POSITIVE_INFINITY;
-    if (at === Number.POSITIVE_INFINITY) return;
-    passRevokeTimerAt = at;
-    passRevokeTimer = setTimeout(() => {
-      passRevokeTimer = null;
-      passRevokeTimerAt = Number.POSITIVE_INFINITY;
-      void tickPassRevokes();
-    }, Math.max(0, at - Date.now()));
-    passRevokeTimer.unref?.();
-  };
-  async function tickPassRevokes(): Promise<void> {
-    if (disposed) return;
-    if (storedPassRevokesUnread && storedPassRevokeReadAt <= Date.now()) await readStoredPassRevokes();
-    trimPassRevokes();
-    const now = Date.now();
-    for (const [reviewRef, entry] of pendingPassRevokes) {
-      if (!entry.durable && !entry.saving && entry.saveAt <= now) void savePassRevoke(reviewRef, entry);
-    }
-    pumpPassRevokes();
-  }
-  /** Fill free slots with any due revoke, up to MAX_PASS_REVOKES_IN_FLIGHT at once. */
-  const pumpPassRevokes = (): void => {
-    const now = Date.now();
-    for (const [reviewRef, entry] of pendingPassRevokes) {
-      if (passRevokesInFlight.size >= MAX_PASS_REVOKES_IN_FLIGHT) break;
-      if (passRevokesInFlight.has(reviewRef) || entry.sendAt > now) continue;
-      void attemptPassRevoke(reviewRef);
-    }
-    armPassRevokeTimer();
-  };
-  async function attemptPassRevoke(reviewRef: string): Promise<void> {
-    const entry = pendingPassRevokes.get(reviewRef);
-    // One attempt per review at a time, and a bounded number in total.
-    if (disposed || !entry || passRevokesInFlight.has(reviewRef)) return;
-    if (passRevokesInFlight.size >= MAX_PASS_REVOKES_IN_FLIGHT) {
-      // It runs when a slot frees.
-      armPassRevokeTimer();
-      return;
-    }
-    passRevokesInFlight.add(reviewRef);
+  const sendPassRevoke = async (entry: Revoke): Promise<void> => {
+    entry.sending = true;
     try {
       await bb.sdk.plugins.callRpc({
-        pluginId: "pinpoint", method: "revokeGuestPass", input: { reviewRef }, outputSchema: pinpointOkOutputSchema,
+        pluginId: "pinpoint", method: "revokeGuestPass", input: { reviewRef: entry.reviewRef }, outputSchema: pinpointOkOutputSchema,
         // A hanging Pinpoint counts as a failure, so the revoke is retried.
         signal: AbortSignal.timeout(PASS_REVOKE_TIMEOUT_MS),
       });
-      dropPassRevoke(reviewRef);
-      entry.delivered.resolve(true);
+      entry.sending = false;
+      entry.passGone = true;
+      finishRevoke(entry);
+      // A slot is free. Send the next waiting revoke now.
+      if ([...revokes.values()].some((other) => !other.passGone && !other.sending)) scheduleRevokes(0);
     } catch (error) {
+      entry.sending = false;
       bb.log.warn(`could not revoke the Pinpoint guest pass; retrying: ${String(error)}`);
-      entry.sendFailures += 1;
-      entry.sendAt = Date.now() + passRevokeBackoff(entry.sendFailures);
-    } finally {
-      passRevokesInFlight.delete(reviewRef);
+      if (!entry.saved && !entry.saving) entry.durable.resolve(false);
+      // Move to the back, so the next batch tries other entries first.
+      if (revokes.get(entry.key) === entry) {
+        revokes.delete(entry.key);
+        revokes.set(entry.key, entry);
+      }
+      revokeFailed();
     }
-    // The freed slot goes to any due revoke, not only the first in line.
-    pumpPassRevokes();
-  }
-  /** Load revokes that a previous runtime could not deliver. A failed read is retried. */
-  async function readStoredPassRevokes(): Promise<void> {
+  };
+  const scheduleRevokes = (wait: number): void => {
+    if (disposed) return;
+    const at = Date.now() + wait;
+    if (revokeTimer && revokeTimerAt <= at) return;
+    if (revokeTimer) clearTimeout(revokeTimer);
+    revokeTimerAt = at;
+    revokeTimer = setTimeout(() => {
+      revokeTimer = null;
+      revokeTimerAt = Number.POSITIVE_INFINITY;
+      void runRevokes();
+    }, wait);
+    revokeTimer.unref?.();
+  };
+  /**
+   * Add a revoke and start its work at once. `rowGone` is true when the
+   * stored row is already deleted. Returns null when nothing is left to do.
+   */
+  const queueRevoke = (shareId: string | null, reviewRef: string, rowGone: boolean): Revoke | null => {
+    if (rowGone && !reviewRef) return null;
+    const key = shareId ? markerKey(shareId) : `${PASS_REVOKE_PREFIX}${reviewRef}`;
+    let entry = revokes.get(key);
+    if (!entry) {
+      entry = {
+        key, shareId, reviewRef, revokedAt: Date.now(), saved: false, saving: null,
+        rowGone, passGone: !reviewRef, sending: false, durable: Promise.withResolvers<boolean>(),
+      };
+      revokes.set(key, entry);
+      capPassRevokes();
+    }
+    void saveRevoke(entry);
+    if (!entry.rowGone) scheduleRevokes(retryDelay());
+    if (!entry.passGone && !entry.sending && sendingCount() < MAX_PASS_REVOKES_IN_FLIGHT) void sendPassRevoke(entry);
+    return entry;
+  };
+  const sendingCount = () => [...revokes.values()].filter((entry) => entry.sending).length;
+  // Row entries are bounded by the stored rows. Entries with only a pass
+  // left are capped here; a dropped pass still dies within its hour, and
+  // guests never hold it.
+  const capPassRevokes = (): void => {
+    let passOnly = 0;
+    for (const entry of revokes.values()) if (entry.rowGone) passOnly += 1;
+    for (const entry of revokes.values()) {
+      if (passOnly <= MAX_PENDING_PASS_REVOKES) return;
+      if (!entry.rowGone || entry.sending) continue;
+      bb.log.warn("dropped the oldest pending Pinpoint pass revoke; too many are pending");
+      entry.passGone = true;
+      finishRevoke(entry);
+      passOnly -= 1;
+    }
+  };
+  /** Load revokes that the last runtime could not finish. */
+  async function readMarkers(): Promise<boolean> {
     try {
-      const stored: Array<{ reviewRef: string; queuedAt: number }> = [];
-      for (const key of await bb.storage.kv.list(PASS_REVOKE_PREFIX)) {
-        const value = await bb.storage.kv.get<{ queuedAt?: unknown } | null>(key);
-        // A bad timestamp counts as new, so it is kept for the full age.
-        const queuedAt = typeof value?.queuedAt === "number" && value.queuedAt <= Date.now() ? value.queuedAt : Date.now();
-        stored.push({ reviewRef: key.slice(PASS_REVOKE_PREFIX.length), queuedAt });
+      const keys = [
+        ...await bb.storage.kv.list(REVOKE_MARKER_PREFIX),
+        ...await bb.storage.kv.list(PASS_REVOKE_PREFIX),
+      ];
+      for (const key of keys) {
+        if (revokes.has(key)) continue;
+        const value = await bb.storage.kv.get<{ revokedAt?: unknown; queuedAt?: unknown; reviewRef?: unknown } | null>(key);
+        const isShare = key.startsWith(REVOKE_MARKER_PREFIX);
+        const stamp = isShare ? value?.revokedAt : value?.queuedAt;
+        // A bad timestamp counts as new, so a pass revoke is kept for the full age.
+        const revokedAt = typeof stamp === "number" && stamp <= Date.now() ? stamp : Date.now();
+        const reviewRef = isShare
+          ? (typeof value?.reviewRef === "string" ? value.reviewRef : "")
+          : key.slice(PASS_REVOKE_PREFIX.length);
+        revokes.set(key, {
+          key, shareId: isShare ? key.slice(REVOKE_MARKER_PREFIX.length) : null, reviewRef, revokedAt,
+          saved: true, saving: null, rowGone: !isShare, passGone: !reviewRef, sending: false,
+          durable: Promise.withResolvers<boolean>(),
+        });
       }
-      // The first send waits one backoff step, not during startup.
-      const sendAt = Date.now() + PASS_REVOKE_RETRY_FIRST_MS;
-      for (const { reviewRef, queuedAt } of stored) {
-        if (!pendingPassRevokes.has(reviewRef)) pendingPassRevokes.set(reviewRef, newPassRevoke(queuedAt, true, sendAt));
-      }
-      storedPassRevokesUnread = false;
+      markersRead = true;
+      dropExpiredPassRevokes();
+      capPassRevokes();
+      return true;
     } catch (error) {
-      bb.log.warn(`could not read pending Pinpoint pass revokes; retrying: ${String(error)}`);
-      storedPassRevokeReadFailures += 1;
-      storedPassRevokeReadAt = Date.now() + passRevokeBackoff(storedPassRevokeReadFailures);
+      bb.log.warn(`could not read revoke markers; stored shares stay closed until they are read: ${String(error)}`);
+      return false;
     }
   }
-  await readStoredPassRevokes();
-  trimPassRevokes();
-  armPassRevokeTimer();
+  /** A pass revoke older than PASS_REVOKE_MAX_AGE_MS has nothing left to end. */
+  const dropExpiredPassRevokes = (): void => {
+    const now = Date.now();
+    for (const entry of revokes.values()) {
+      if (entry.passGone || entry.sending || now - entry.revokedAt < PASS_REVOKE_MAX_AGE_MS) continue;
+      bb.log.warn("dropped an undelivered Pinpoint pass revoke; its pass has expired");
+      entry.passGone = true;
+      finishRevoke(entry);
+    }
+  };
+  /** One pass over the queue: read markers, save markers, delete rows in one batch, send a batch of pass revokes. */
+  async function runRevokes(): Promise<void> {
+    if (disposed) return;
+    if (!markersRead && !(await readMarkers())) {
+      revokeFailed();
+      return;
+    }
+    dropExpiredPassRevokes();
+    const entries = [...revokes.values()];
+    for (const entry of entries) if (!entry.saved) void saveRevoke(entry);
+    const rows = entries.filter((entry) => !entry.rowGone);
+    if (rows.length > 0) {
+      try {
+        shareStore.deleteShares(rows.map((entry) => entry.shareId!));
+        for (const entry of rows) {
+          entry.rowGone = true;
+          finishRevoke(entry);
+        }
+      } catch (error) {
+        bb.log.warn(`could not remove revoked shared sessions from disk; retrying: ${String(error)}`);
+        revokeFailed();
+      }
+    }
+    let slots = MAX_PASS_REVOKES_IN_FLIGHT - sendingCount();
+    for (const entry of entries) {
+      if (slots <= 0) break;
+      if (entry.passGone || entry.sending || revokes.get(entry.key) !== entry) continue;
+      slots -= 1;
+      void sendPassRevoke(entry);
+    }
+    if (revokes.size === 0) revokeAttempt = 0;
+  }
+  // Finish revokes that a previous runtime could not complete. A restart
+  // waits one retry step before it sends, so startup stays quick.
+  await readMarkers();
+  if (!markersRead || revokes.size > 0) scheduleRevokes(DELETE_RETRY_FIRST_MS);
+  // Stored rows without the revoked ones. Use these for every read that can
+  // show, restore, or reuse a share.
+  const isRevoked = (shareId: string) => revokes.has(markerKey(shareId));
+  const storedShare = (shareId: string) => {
+    assertMarkersRead();
+    const share = shareStore.get(shareId);
+    return share && !isRevoked(share.id) ? share : null;
+  };
+  const storedShareByThread = (threadId: string) => {
+    assertMarkersRead();
+    const share = shareStore.getByThread(threadId);
+    return share && !isRevoked(share.id) ? share : null;
+  };
+  const storedShares = () => {
+    assertMarkersRead();
+    return shareStore.list().filter((share) => !isRevoked(share.id));
+  };
+  /** The share for a thread. The live map first, so a failing data.db cannot block a stop. */
+  const shareIdForThread = (threadId: string): string | null => {
+    const live = shareIdByThread.get(threadId);
+    if (live) return live;
+    try {
+      return storedShareByThread(threadId)?.id ?? null;
+    } catch (error) {
+      bb.log.warn(`could not read the stored share for thread ${threadId}: ${String(error)}`);
+      return null;
+    }
+  };
 
   const settings = bb.settings.define({
     tunnelToken: {
@@ -761,7 +786,7 @@ export default async function plugin(bb: BbPluginApi) {
         const share = shares.get(shareId);
         if (!share) return;
         share.status.lockedUntil = lockedUntil;
-        share.endGuestActions();
+        // Lockout stops guessing only. Guests already signed in keep access.
         bb.log.warn(`shared session ${shareId} locked after repeated wrong access codes`);
         bb.realtime.publish("session-share", {
           shareId,
@@ -946,39 +971,11 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   /**
-   * Ends a review's Pinpoint guest pass and tombstones the review. Runs after
-   * guest access is already cut, and never waits: a slow or missing Pinpoint
-   * must not delay the cut-off. A failed revoke stays queued in kv and is
-   * retried with backoff, also after a restart.
-   *
-   * Resolves true once the revoke is on disk or delivered. False means a
-   * restart now would lose it; the caller reports that to the owner.
-   */
-  function revokeGuestPass(reviewRef: string): Promise<boolean> {
-    let entry = pendingPassRevokes.get(reviewRef);
-    if (!entry) {
-      entry = newPassRevoke(Date.now(), false, 0);
-      pendingPassRevokes.set(reviewRef, entry);
-    }
-    const saving = savePassRevoke(reviewRef, entry);
-    const sending = attemptPassRevoke(reviewRef);
-    const { delivered } = entry;
-    return new Promise<boolean>((resolve) => {
-      // Delivery settles the wait, even while the kv write is still pending.
-      void delivered.promise.then(resolve);
-      void saving.then((saved) => {
-        if (saved) resolve(true);
-        // Not on disk. A delivery in this first send has resolved true above.
-        else void sending.then(() => resolve(false));
-      });
-    });
-  }
-
-  /**
-   * Revoke a share. It cuts access and persists the revoke at once, without
-   * the owner queue, so a slow start never delays it. Dropping the unused
-   * tunnel and server handles runs in queue order, so it cannot race a start
-   * for the port; the slow stop itself is tracked by `teardown`.
+   * Revoke a share. It cuts access at once, then deletes the stored row and
+   * queues what is left (row delete, Pinpoint pass revoke) in `revokes`.
+   * Dropping the unused tunnel and server handles runs in queue order, so it
+   * cannot race a start for the port; the slow stop itself is tracked by
+   * `teardown`.
    */
   function stopShare(shareId: string, reason: string): StopResult {
     const current = shares.get(shareId);
@@ -1002,14 +999,14 @@ export default async function plugin(bb: BbPluginApi) {
       shareIdByThread.delete(threadId);
     }
     // Access is closed above. A failed delete must not skip the teardown.
-    const saved = deleteStoredRow(shareId);
-    if (!saved) markDeletePending(shareId);
-    bb.log.info(`stopped shared session ${shareId}: ${reason}`);
-    // Access is already cut. Only review shares hold a Pinpoint pass.
+    const rowGone = deleteStoredRow(shareId);
+    // Only review shares hold a Pinpoint pass.
     // `||`, not `??`: an older row stores "" for its reviewRef.
-    const reviewRef = persisted?.reviewRef || current?.reviewRef || "";
-    const passRevokeSaved =
-      (current?.status.previewUrl ?? persisted?.previewUrl) && reviewRef ? revokeGuestPass(reviewRef) : undefined;
+    const reviewRef = (current?.status.previewUrl ?? persisted?.previewUrl)
+      ? persisted?.reviewRef || current?.reviewRef || ""
+      : "";
+    const entry = queueRevoke(shareId, reviewRef, rowGone);
+    bb.log.info(`stopped shared session ${shareId}: ${reason}`);
     bb.realtime.publish("session-share", {
       shareId,
       threadId,
@@ -1023,33 +1020,31 @@ export default async function plugin(bb: BbPluginApi) {
         void stopUnusedInfrastructure(mode);
       });
     }
-    return { state: saved ? "stopped" : "stopped-unsaved", ...(passRevokeSaved ? { passRevokeSaved } : {}) };
+    return { state: rowGone ? "stopped" : "stopped-unsaved", ...(entry ? { durable: entry.durable.promise } : {}) };
   }
 
   /**
    * Owner-facing revoke. Access closes before this waits. It then waits
-   * briefly for the pass revoke to reach disk and reports any revoke that is
-   * not yet durable.
+   * briefly for the revoke to reach disk, and warns when it is not durable.
    */
   async function revokeShare(shareId: string, reason: string): Promise<{ stopped: boolean; warning?: string }> {
     // The wait limit counts from here, so the synchronous stop is inside it.
-    const deadline = Date.now() + PASS_REVOKE_SAVE_WAIT_MS;
-    const { state, passRevokeSaved } = stopShare(shareId, reason);
+    const deadline = Date.now() + REVOKE_SAVE_WAIT_MS;
+    const { state, durable } = stopShare(shareId, reason);
     if (state === "not-found") return { stopped: false };
-    const warnings = state === "stopped-unsaved" ? [REVOKE_UNSAVED_WARNING] : [];
-    if (passRevokeSaved) {
-      let timer: NodeJS.Timeout | undefined;
-      const passSaved = await Promise.race([
-        passRevokeSaved,
-        new Promise<boolean>((resolve) => {
-          timer = setTimeout(() => resolve(false), Math.max(0, deadline - Date.now()));
-          timer.unref?.();
-        }),
-      ]);
-      clearTimeout(timer);
-      if (!passSaved) warnings.push(PASS_REVOKE_UNSAVED_WARNING);
-    }
-    return warnings.length > 0 ? { stopped: true, warning: warnings.join(" ") } : { stopped: true };
+    if (!durable) return { stopped: true };
+    let timer: NodeJS.Timeout | undefined;
+    const saved = await Promise.race([
+      durable,
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), Math.max(0, deadline - Date.now()));
+        timer.unref?.();
+      }),
+    ]);
+    clearTimeout(timer);
+    if (saved) return { stopped: true };
+    // Only a stored row can bring access back. A pass alone just runs out.
+    return { stopped: true, warning: state === "stopped-unsaved" ? REVOKE_NOT_SAVED_WARNING : PASS_REVOKE_NOT_SAVED_WARNING };
   }
 
   function armExpiry(shareId: string, expiresAt: number): NodeJS.Timeout {
@@ -1123,7 +1118,7 @@ export default async function plugin(bb: BbPluginApi) {
       const previousShare = shareStore.getByThread(input.threadId);
       // A revoked row still holds the thread's slot on disk until it is gone.
       const removed = !previousShare
-        || (pendingDeletes.has(previousShare.id)
+        || (isRevoked(previousShare.id)
           ? deleteStoredRow(previousShare.id)
           : stopShare(previousShare.id, "replaced for thread").state !== "stopped-unsaved");
       if (!removed) {
@@ -1459,7 +1454,7 @@ export default async function plugin(bb: BbPluginApi) {
               // Loading rows can renew the pass, so read the scope after it.
               const row = (await loadGuestRows(participantRef, allowed)).find((candidate) => candidate.annotation.id === intent.id);
               if (!row || (intent.action === "delete" && !row.guestCanDelete)) {
-                throw new Error("This guest cannot change that annotation.");
+                throw Object.assign(new Error("This guest cannot change that annotation."), { code: "forbidden" });
               }
               const scope = await guestScope(participantRef, allowed);
               await withPass((pass) => bb.sdk.plugins.callRpc({
@@ -1611,7 +1606,7 @@ export default async function plugin(bb: BbPluginApi) {
       // A new review that never started must not keep its pass. A restored
       // share keeps its review while its row is stored, so a later restore works.
       try {
-        if (reviewRef && (!restored || !storedShare(restored.id))) void revokeGuestPass(reviewRef);
+        if (reviewRef && (!restored || !storedShare(restored.id))) queueRevoke(null, reviewRef, true);
       } catch (revokeError) {
         // A failed row read must not skip the teardown below.
         bb.log.warn(`could not check the restored share ${restored?.id ?? shareId}: ${String(revokeError)}`);
@@ -1719,7 +1714,7 @@ export default async function plugin(bb: BbPluginApi) {
       return revokeShare(shareId, "owner revoked");
     },
     stop({ threadId }) {
-      const shareId = storedShareByThread(threadId)?.id;
+      const shareId = shareIdForThread(threadId);
       return shareId ? revokeShare(shareId, "owner stopped") : { stopped: false };
     },
   });
@@ -1831,7 +1826,7 @@ export default async function plugin(bb: BbPluginApi) {
         if (command === "rotate") {
           const threadId = positionals[0] ?? ctx.threadId;
           if (!threadId) return { exitCode: 1, stderr: "No thread id." };
-          const shareId = storedShareByThread(threadId)?.id;
+          const shareId = shareIdForThread(threadId);
           if (!shareId) return { exitCode: 1, stderr: "No stored share for that thread." };
           const share = await serialize(() => rotateShareCode(shareId));
           return { exitCode: 0, stdout: `Access code rotated. Guests must use the new code.\n${describeShare(share)}` };
@@ -1839,7 +1834,7 @@ export default async function plugin(bb: BbPluginApi) {
         if (command === "stop") {
           const threadId = positionals[0] ?? ctx.threadId;
           if (!threadId) return { exitCode: 1, stderr: "No thread id." };
-          const shareId = storedShareByThread(threadId)?.id;
+          const shareId = shareIdForThread(threadId);
           const result = shareId ? await revokeShare(shareId, "stopped via CLI") : { stopped: false };
           if (result.warning) return { exitCode: 1, stdout: "Share revoked.", stderr: result.warning };
           return { exitCode: 0, stdout: result.stopped ? "Share revoked." : "No stored share for that thread." };
@@ -1896,10 +1891,9 @@ export default async function plugin(bb: BbPluginApi) {
   bb.onDispose(async () => {
     if (scrubTimer) clearTimeout(scrubTimer);
     disposed = true;
-    if (deleteTimer) clearTimeout(deleteTimer);
-    deleteTimer = null;
-    if (passRevokeTimer) clearTimeout(passRevokeTimer);
-    passRevokeTimer = null;
+    disposed = true;
+    if (revokeTimer) clearTimeout(revokeTimer);
+    revokeTimer = null;
     await serialize(async () => stopAll("plugin disposed"));
   });
 }
