@@ -2,7 +2,7 @@ import { randomBytes, randomInt } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { createServer, request as httpRequest } from "node:http";
 import {
-  createFakePluginHost,
+  createFakePluginHost as createRawFakePluginHost,
   makeThreadResponse,
   type FakePluginHost,
 } from "@get-bb/plugin-sdk/testing";
@@ -76,6 +76,73 @@ async function availablePort(): Promise<number> {
   const port = address.port;
   await new Promise<void>((closed) => server.close(() => closed()));
   return port;
+}
+
+/** Answer `start`'s public confirm as the owner would. `answer: null` leaves it open. */
+async function answerConfirm<T>(instance: FakePluginHost, run: Promise<T>, answer: unknown = { approve: true }): Promise<T> {
+  let settled = false;
+  void run.then(() => { settled = true; }, () => { settled = true; });
+  // Microtasks only, so tests with fake timers still see the form.
+  for (let turn = 0; turn < 10_000 && !settled && answer !== null; turn += 1) {
+    const form = instance.harness.inspection.pendingInteractions.find((item) => item.rendererId === "public-share-confirm");
+    if (form) {
+      instance.harness.behavior.submitInteraction(form.id, answer as never);
+      break;
+    }
+    await Promise.resolve();
+  }
+  return run;
+}
+
+/** A fake host whose owner approves every public start. */
+function createFakePluginHost(...args: Parameters<typeof createRawFakePluginHost>): FakePluginHost {
+  return ownerApproves(createRawFakePluginHost(...args));
+}
+
+function ownerApproves(instance: FakePluginHost): FakePluginHost {
+  const { behavior, lifecycle } = instance.harness;
+  const reload = lifecycle.reload.bind(lifecycle);
+  lifecycle.reload = (async (...args: Parameters<typeof reload>) => ownerApproves(await reload(...args))) as typeof reload;
+  const callRpc = behavior.callRpc.bind(behavior);
+  const runCli = behavior.runCli.bind(behavior);
+  // The UI `start` returns at once with a pending confirm. The background
+  // start publishes "pending" once more when it ends; wait for that.
+  const waiters = new Set<(threadId: string) => void>();
+  const publish = instance.bb.realtime.publish.bind(instance.bb.realtime);
+  instance.bb.realtime.publish = ((channel: string, payload: { threadId?: string; state?: string }) => {
+    const sent = publish(channel, payload as never);
+    if (payload?.state === "pending" && payload.threadId) for (const waiter of waiters) waiter(payload.threadId);
+    return sent;
+  }) as typeof instance.bb.realtime.publish;
+  const startAndApprove = async (input: { threadId: string }) => {
+    let seen = 0;
+    const { promise: ended, resolve } = Promise.withResolvers<void>();
+    const waiter = (threadId: string) => { if (threadId === input.threadId && ++seen === 2) resolve(); };
+    waiters.add(waiter);
+    try {
+      const result = await callRpc("start", input as never) as { share: unknown; pending: unknown };
+      if (!result.pending) return result;
+      await answerConfirm(instance, ended);
+      const { share } = await callRpc("share", { threadId: input.threadId }) as { share: unknown };
+      if (share) return { share, pending: null };
+      const status = await callRpc("status", { threadId: input.threadId } as never) as { pending: { error: string | null } | null };
+      throw new Error(status.pending?.error ?? "The owner did not approve a public link.");
+    } finally {
+      waiters.delete(waiter);
+    }
+  };
+  behavior.callRpc = ((method: string, input: unknown) =>
+    method === "start" ? startAndApprove(input as { threadId: string }) : callRpc(method, input)) as typeof behavior.callRpc;
+  behavior.runCli = ((argv: string[], ctx: never) =>
+    argv[0] === "start" ? answerConfirm(instance, runCli(argv, ctx)) : runCli(argv, ctx)) as typeof behavior.runCli;
+  return instance;
+}
+
+/** The quick way in's own listener: the address the last tunnel started with. */
+function quickPort(): number {
+  const options = (tunnel.start.mock.lastCall as unknown[] | undefined)?.[0] as { localUrl?: string } | undefined;
+  if (!options?.localUrl) throw new Error("No tunnel started yet.");
+  return Number(new URL(options.localUrl).port);
 }
 
 describe("persistent session shares", () => {
@@ -437,7 +504,7 @@ describe("persistent session shares", () => {
       // The tunnel listener is the viewer port. It trusts cf-connecting-ip.
       const attempts = Array.from({ length: 30 }, (_, index) => new Promise<number>((resolve, reject) => {
         const outgoing = httpRequest({
-          host: "127.0.0.1", port: viewerPort, method: "POST", path: `/s/${share.id}/api/unlock`,
+          host: "127.0.0.1", port: quickPort(), method: "POST", path: `/s/${share.id}/api/unlock`,
           headers: {
             host: "share.example.test",
             origin: "https://share.example.test",
@@ -628,10 +695,10 @@ describe("persistent session shares", () => {
   }
 
   // Thirty wrong codes from different clients lock the share.
-  async function lockShare(instance: FakePluginHost, share: StartedShare, viewerPort: number) {
+  async function lockShare(instance: FakePluginHost, share: StartedShare) {
     const attempts = Array.from({ length: 30 }, (_, index) => new Promise<number>((resolve, reject) => {
       const outgoing = httpRequest({
-        host: "127.0.0.1", port: viewerPort, method: "POST", path: `/s/${share.id}/api/unlock`,
+        host: "127.0.0.1", port: quickPort(), method: "POST", path: `/s/${share.id}/api/unlock`,
         headers: {
           host: "share.example.test",
           origin: "https://share.example.test",
@@ -1718,7 +1785,7 @@ describe("persistent session shares", () => {
       await plugin(instance.bb);
       const { share, cookie, csrfToken } = await startPasswordReview(instance);
       expect((await guestNavigate(share, cookie, csrfToken, `${previewUrl}next`)).status).toBe(200);
-      await lockShare(instance, share, viewerPort);
+      await lockShare(instance, share);
       // Lockout stops guessing only. A guesser must not sign everyone out.
       expect(await guestPosition(share, cookie)).toBe(`${previewUrl}next`);
     } finally {
@@ -1804,7 +1871,7 @@ describe("persistent session shares", () => {
       });
       // Let the server start each request and wait for its body.
       await new Promise((resolve) => setTimeout(resolve, 100));
-      await lockShare(instance, share, viewerPort);
+      await lockShare(instance, share);
       feedback.finish();
       upload.finish();
 
@@ -2630,7 +2697,7 @@ describe("persistent session shares", () => {
     try {
       await plugin(instance.bb);
       const share = await startPassword(instance, "thr_audit_code");
-      await lockShare(instance, share, viewerPort);
+      await lockShare(instance, share);
       const rotated = (await instance.harness.behavior.callRpc("rotate", { shareId: share.id })) as { share: StartedShare };
       const rows = await auditOf(instance, "thr_audit_code");
       const events = rows.map((row) => row.event);

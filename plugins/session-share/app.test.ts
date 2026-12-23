@@ -21,7 +21,9 @@ function makeShare(overrides: Partial<ShareStatus> = {}): ShareStatus {
     previewUrl: null, ready: true, startedAt: Date.now(), expiresAt: null, lockedUntil: null, access: "invite", ...overrides,
   };
 }
-const configuration = { share: null, customHostname: "share.example.test", customConfigured: true, cloudflaredAvailable: true, pinpointTargetUrl: null };
+const available = { available: true, reason: null };
+const waysIn = { quick: available, custom: available, funnel: available, serve: available };
+const configuration = { share: null, customHostname: "share.example.test", customConfigured: true, cloudflaredAvailable: true, waysIn, pinpointTargetUrl: null };
 async function advance(ms = 0) { await act(async () => { await vi.advanceTimersByTimeAsync(ms); }); }
 async function openSharing(app: CapturedPluginApp, threadId = "thread-1") {
   const action = app.threadActions.find(({ id }) => id === "session-share")!;
@@ -45,27 +47,81 @@ describe("Session Share modal", () => {
 
   it("waits for settings and defaults to the active thread's Pinpoint review", async () => {
     const settings = Promise.withResolvers<typeof configuration>();
-    const start = vi.fn(() => ({ share: makeShare({ mode: "review", tunnelMode: "custom" }) }));
-    const { app, slot } = await mount({ status: () => settings.promise, reviewTarget: () => ({ url: "https://app.example.test/" }), start, guests: () => ({ guests: [] }) });
+    let share: ShareStatus | null = null;
+    let pending: { tunnelMode: "custom"; expiresAt: number; error: string | null } | null = null;
+    // A public start returns at once: the owner's OK comes later, in the composer.
+    const start = vi.fn(() => ({ share: null, pending: pending = { tunnelMode: "custom" as const, expiresAt: Date.now() + 300_000, error: null } }));
+    const cancelStart = vi.fn(() => { pending = null; return { cancelled: true }; });
+    const status = () => share || pending ? { ...configuration, share, pending } : settings.promise;
+    const { app, slot } = await mount({ status, reviewTarget: () => ({ url: "https://app.example.test/" }), start, cancelStart, guests: () => ({ guests: [] }) });
     await openSharing(app);
     expect(slot.queryByRole("button", { name: "Start sharing" })).toBeNull();
     settings.resolve(configuration);
     await advance();
     expect(slot.getByRole("button", { name: "Pinpoint review" }).getAttribute("aria-pressed")).toBe("true");
+    expect(slot.getByRole("button", { name: "Cloudflare" }).getAttribute("aria-pressed")).toBe("true");
+    expect(slot.getByText(/Cloudflare can read this traffic/)).toBeTruthy();
     fireEvent.click(slot.getByRole("button", { name: "Start sharing" }));
     await advance();
     expect(start.mock.calls).toHaveLength(1);
     expect(slot.inspection.rpcCalls.find(call => call.method === "start")?.input).toMatchObject({ threadId: "thread-1", mode: "review", tunnelMode: "custom" });
+    // The confirm is in the composer, which the dialog covers, so the dialog steps aside.
+    expect(slot.queryByRole("dialog")).toBeNull();
+
+    // Opened again, the dialog shows the wait, with Cancel.
+    await openSharing(app);
+    expect(slot.getByText("Waiting for your OK")).toBeTruthy();
+    expect(slot.getByText(/Nothing opens until you do/)).toBeTruthy();
+    fireEvent.click(slot.getByRole("button", { name: "Cancel" }));
+    await advance();
+    expect(cancelStart).toHaveBeenCalledTimes(1);
+    expect(slot.queryByText("Waiting for your OK")).toBeNull();
+    expect(slot.getByRole("button", { name: "Start sharing" })).toBeTruthy();
+
+    // After an approve, the share is there.
+    fireEvent.keyDown(slot.getByRole("dialog"), { key: "Escape" });
+    await advance();
+    expect(slot.queryByRole("dialog")).toBeNull();
+    share = makeShare({ mode: "review", tunnelMode: "custom" });
+    await openSharing(app);
     // New shares have no access code. The owner adds guests instead.
     expect(slot.getByRole("textbox", { name: "Guest name" })).toBeTruthy();
     expect(slot.queryByRole("button", { name: "Rotate code" })).toBeNull();
   });
 
+  it("shows a failed cancel cleanup in full in the body, with a next step, and keeps the footer to buttons", async () => {
+    const warning = "The start was cancelled, but Funnel is still on for port 8443: refused by test.";
+    let pending: { tunnelMode: "funnel"; expiresAt: number; error: null } | null = { tunnelMode: "funnel", expiresAt: Date.now() + 300_000, error: null };
+    const cancelStart = vi.fn(() => { pending = null; return { cancelled: true, warning }; });
+    const { app, slot } = await mount({ status: () => ({ ...configuration, pending }), reviewTarget: () => ({ url: null }), cancelStart });
+    await openSharing(app);
+    fireEvent.click(slot.getByRole("button", { name: "Cancel" }));
+    await advance();
+    const callout = slot.getAllByRole("alert").find((node) => node.textContent?.includes(warning))!;
+    expect(callout.textContent).toContain("Run tailscale serve status to see what is still on.");
+    expect(callout.querySelector("button")?.textContent).toBe("Open setup guide");
+    expect(slot.getByRole("status").textContent).toBe("");
+  });
+
+  it("names tailscale serve status once when the cleanup warning already names it", async () => {
+    const warning = 'The start was cancelled, but Funnel is still on for port 8443. Run "tailscale serve status --json" to see it.';
+    let pending: { tunnelMode: "funnel"; expiresAt: number; error: null } | null = { tunnelMode: "funnel", expiresAt: Date.now() + 300_000, error: null };
+    const cancelStart = vi.fn(() => { pending = null; return { cancelled: true, warning }; });
+    const { app, slot } = await mount({ status: () => ({ ...configuration, pending }), reviewTarget: () => ({ url: null }), cancelStart });
+    await openSharing(app);
+    fireEvent.click(slot.getByRole("button", { name: "Cancel" }));
+    await advance();
+    const callout = slot.getAllByRole("alert").find((node) => node.textContent?.includes(warning))!;
+    expect(callout.textContent!.split("tailscale serve status").length - 1).toBe(1);
+    expect(callout.querySelector("button")?.textContent).toBe("Open setup guide");
+  });
+
   it("keeps conversation sharing usable without Pinpoint or a custom domain", async () => {
+    let share: ShareStatus | null = null;
     const { app, slot } = await mount({
-      status: () => ({ ...configuration, customHostname: "", customConfigured: false }),
+      status: () => ({ ...configuration, customHostname: "", customConfigured: false, share }),
       reviewTarget: () => { throw new Error("Plugin not installed"); },
-      start: () => ({ share: makeShare() }),
+      start: () => ({ share: share = makeShare() }),
       guests: () => ({ guests: [] }),
     });
     await openSharing(app);
@@ -77,16 +133,22 @@ describe("Session Share modal", () => {
   });
 
   it("never falls back to a temporary URL when a configured domain lacks its token", async () => {
-    const { app, slot } = await mount({ status: () => ({ ...configuration, customConfigured: false }), reviewTarget: () => ({ url: null }) });
+    const custom = { available: false, reason: "Add a custom hostname and tunnel token in settings." };
+    const funnel = { available: false, reason: "Funnel is not allowed for this node in the tailnet policy." };
+    const { app, slot } = await mount({ status: () => ({ ...configuration, customConfigured: false, waysIn: { ...waysIn, custom, funnel } }), reviewTarget: () => ({ url: null }) });
     await openSharing(app);
+    fireEvent.click(slot.getByRole("button", { name: "Cloudflare" }));
     expect(slot.getByRole("button", { name: "Start sharing" }).hasAttribute("disabled")).toBe(true);
-    expect(slot.getByText(/Set the custom hostname and named tunnel token/)).toBeTruthy();
+    expect(slot.getByText(/Cloudflare is not available\. Add a custom hostname and tunnel token/)).toBeTruthy();
+    fireEvent.click(slot.getByRole("button", { name: "Open setup guide" }));
+    expect(slot.inspection.navigateCalls).toContainEqual(expect.objectContaining({ method: "toPluginPanel", path: "setup" }));
     expect(slot.inspection.rpcCalls.some(call => call.method === "start")).toBe(false);
   });
 
   it("preserves an explicit conversation choice while Pinpoint finishes loading", async () => {
     const target = Promise.withResolvers<{ url: string | null }>();
-    const { app, slot } = await mount({ status: () => configuration, reviewTarget: () => target.promise, start: () => ({ share: makeShare() }), guests: () => ({ guests: [] }) });
+    let share: ShareStatus | null = null;
+    const { app, slot } = await mount({ status: () => ({ ...configuration, share }), reviewTarget: () => target.promise, start: () => ({ share: share = makeShare() }), guests: () => ({ guests: [] }) });
     await openSharing(app);
     fireEvent.click(slot.getByRole("button", { name: "Conversation" }));
     expect(slot.getByRole("button", { name: "Start sharing" }).hasAttribute("disabled")).toBe(false);
@@ -128,14 +190,16 @@ describe("Session Share modal", () => {
     const { app, slot } = await mount({ status: () => ++reads === 1 ? configuration : stale.promise, reviewTarget: () => ({ url: null }), start: () => started.promise, guests: () => ({ guests: [] }) });
     await openSharing(app);
     await slot.behavior.emitRealtime("session-share", { threadId: "thread-1" });
+    // Tailnet needs no approval, so the dialog stays open through the start.
+    fireEvent.click(slot.getByRole("button", { name: "Tailnet" }));
     const button = slot.getByRole("button", { name: "Start sharing" });
     fireEvent.click(button);
     fireEvent.click(button);
-    started.resolve({ share: makeShare() });
+    started.resolve({ share: makeShare({ tunnelMode: "serve" }) });
     await advance();
     stale.resolve(configuration);
     await advance();
-    expect(slot.getByRole("textbox", { name: "Guest name" })).toBeTruthy();
+    expect(slot.getByRole("textbox", { name: "Tailscale login" })).toBeTruthy();
     expect(slot.queryByRole("button", { name: "Start sharing" })).toBeNull();
     expect(slot.inspection.rpcCalls.filter(call => call.method === "start")).toHaveLength(1);
   });
@@ -459,5 +523,69 @@ describe("Session Share modal", () => {
     } finally {
       window.removeEventListener("session-share:open", onOpen);
     }
+  });
+
+  it("asks the owner to approve or deny a public way in", async () => {
+    const app = await loadPluginApp(() => import("./app"));
+    const confirm = app.pendingInteractions.find(({ id }) => id === "public-share-confirm")!;
+    const answers: unknown[] = [];
+    const props = (tunnelMode: string) => ({
+      interaction: { id: "i-1", threadId: "thread-1", title: "Open a public share link", payload: { tunnelMode }, createdAt: 0, expiresAt: 300_000 },
+      submit: async (value: unknown) => { answers.push(value); },
+      cancel: async () => {},
+    });
+    const cloudflare = renderSlot(confirm, props("quick") as never);
+    expect(cloudflare.getByText(/Cloudflare can read this traffic/)).toBeTruthy();
+    fireEvent.click(cloudflare.getByRole("button", { name: "Deny" }));
+    await advance();
+    cloudflare.unmount();
+    const funnel = renderSlot(confirm, props("funnel") as never);
+    expect(funnel.queryByText(/Cloudflare can read/)).toBeNull();
+    expect(funnel.getByText(/Tailscale Funnel/)).toBeTruthy();
+    fireEvent.click(funnel.getByRole("button", { name: "Approve" }));
+    await advance();
+    expect(answers).toEqual([{ approve: false }, { approve: true }]);
+  });
+
+  it("adds a tailnet guest by login and shows no link", async () => {
+    let guests: Array<{ id: string; name: string; role: "viewer" | "reviewer"; createdAt: number; redeemedAt: number | null; login: string | null; watching: boolean }> = [];
+    const addGuest = vi.fn((input: unknown) => {
+      const parsed = rpcContract.addGuest.input.parse(input);
+      const guest = { id: "guest-a1", name: parsed.name, role: parsed.role, createdAt: 1, redeemedAt: null, login: parsed.login ?? null, watching: false };
+      guests = [guest];
+      return { guest, link: null };
+    });
+    const share = makeShare({ tunnelMode: "serve", mode: "review", publicUrl: "https://node.example.ts.net/s/share-1/" });
+    const { app, slot } = await mount({ status: () => ({ ...configuration, share }), addGuest, guests: () => ({ guests, watchingWithCode: 0 }) });
+    await openSharing(app);
+    expect(slot.getByText(/Add a Tailscale login/)).toBeTruthy();
+    expect(slot.queryByText(/Cloudflare can read/)).toBeNull();
+    fireEvent.change(slot.getByRole("textbox", { name: "Tailscale login" }), { target: { value: "Pat@Example.com" } });
+    fireEvent.click(slot.getByRole("button", { name: "Reviewer" }));
+    fireEvent.click(slot.getByRole("button", { name: "Add" }));
+    await advance();
+    expect(addGuest.mock.calls[0]![0]).toMatchObject({ shareId: "share-1", login: "Pat@Example.com", role: "reviewer" });
+    expect(slot.getByText("pat@example.com")).toBeTruthy();
+    // A login row has no guest tag, and the link says it is tailnet-only.
+    expect(slot.queryByText("a1")).toBeNull();
+    expect(slot.getByText("Tailnet link")).toBeTruthy();
+    expect(slot.queryByText("Public link")).toBeNull();
+    expect(slot.getByText("Not seen yet")).toBeTruthy();
+    expect(slot.queryByText(/Link for/)).toBeNull();
+  });
+
+  it("tells the owner to resend links after a quick tunnel address change", async () => {
+    const share = makeShare({ addressChanged: true, publicUrl: "https://second.example.test/s/share-1/" });
+    const { app, slot } = await mount({ status: () => ({ ...configuration, share }), guests: () => ({ guests: [], watchingWithCode: 0 }) });
+    await openSharing(app);
+    expect(slot.getByRole("alert").textContent).toMatch(/address changed after a restart.*resend them/);
+    expect(slot.getByText(share.publicUrl)).toBeTruthy();
+  });
+
+  it("registers the setup guide as a hidden page", async () => {
+    const app = await loadPluginApp(() => import("./app"));
+    const panel = app.navPanels.find(({ id }) => id === "setup")! as { path: string; experimental_hideFromNavigation?: boolean };
+    expect(panel.path).toBe("setup");
+    expect(panel.experimental_hideFromNavigation).toBe(true);
   });
 });

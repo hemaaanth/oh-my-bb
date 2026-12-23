@@ -12,6 +12,8 @@ export const OPEN_SHARE = "session-share:open";
 export const PANEL_REFRESH_MS = 30_000;
 export const SETTINGS_REFRESH_MS = 60_000;
 export const PREPARING_REFRESH_MS = 15_000;
+/** The hidden nav panel that holds the setup guide. */
+export const SETUP_PANEL_PATH = "setup";
 
 export interface OpenShareRequest {
   threadId: string;
