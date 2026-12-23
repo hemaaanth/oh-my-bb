@@ -1906,10 +1906,14 @@ export default async function plugin(bb: BbPluginApi) {
       }
       // Another app changed a Tailscale port mid-start. The owner sees why.
       if (error instanceof TailscalePortChanged) writeAudit(shareId, input.threadId, "start_failed", { reason: error.message });
+      // A failed undo of that start already says what may still be on. A cancel reports it.
+      const undo = error instanceof TailscalePortChanged ? error.cleanup : undefined;
       const problem = await stopUnusedInfrastructure(input.tunnelMode);
       if (problem) {
         writeAudit(shareId, input.threadId, "stop_failed", { reason: problem });
-        throw Object.assign(new Error(`${error instanceof Error ? error.message : String(error)} ${problem}`), { cleanup: problem });
+        throw Object.assign(new Error(`${error instanceof Error ? error.message : String(error)} ${problem}`), {
+          cleanup: undo ? `${undo} ${problem}` : problem,
+        });
       }
       throw error;
     }
@@ -2346,7 +2350,7 @@ export default async function plugin(bb: BbPluginApi) {
           }
           // The CLI may wait: its timeout is far longer than the confirm.
           // Like the dialog, a later start or stop for the thread supersedes it.
-          const pending = PUBLIC_WAYS_IN.has(tunnelMode.data)
+          const pending: { controller: AbortController; running?: Promise<string | null> } = PUBLIC_WAYS_IN.has(tunnelMode.data)
             ? addPending(threadId, tunnelMode.data)
             : (supersedePending(threadId), { controller: new AbortController() });
           const abort = () => pending.controller.abort();
@@ -2354,10 +2358,13 @@ export default async function plugin(bb: BbPluginApi) {
           if (ctx.signal?.aborted) abort();
           try {
             await confirmPublicStart(threadId, tunnelMode.data, pending.controller.signal);
-            const share = await serialize(() =>
+            const share = await serialize(() => {
               // The caller gave up while the owner answered: open nothing.
-              startShare({ threadId, durationMinutes, mode, tunnelMode: tunnelMode.data }, undefined, pending.controller.signal),
-            );
+              const run = startShare({ threadId, durationMinutes, mode, tunnelMode: tunnelMode.data }, undefined, pending.controller.signal);
+              // A UI Cancel of this start reports a failed cleanup, as for a dialog start.
+              pending.running = run.then(() => null, (error: { cleanup?: string }) => error?.cleanup ?? null);
+              return run;
+            });
             return { exitCode: 0, stdout: `Share started.\n${describeShare(share)}` };
           } finally {
             ctx.signal?.removeEventListener("abort", abort);

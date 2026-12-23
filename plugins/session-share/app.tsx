@@ -79,9 +79,15 @@ function tunnelModeFor(choice: WayInChoice, configuration: ConfigurationState): 
   return configuration.customHostname.trim() ? "custom" : "quick";
 }
 
-function Warning({ children, role }: { children: React.ReactNode; role?: "alert" }) {
+function Warning({ children, role, tone = "warning" }: { children: React.ReactNode; role?: "alert"; tone?: "warning" | "error" }) {
   return (
-    <div className="flex gap-2 rounded-lg border border-warning/30 bg-warning/10 p-3 text-xs text-warning-text" role={role}>
+    <div
+      className={cn(
+        "flex gap-2 rounded-lg border p-3 text-xs",
+        tone === "error" ? "border-destructive/30 bg-destructive/10 text-destructive-text" : "border-warning/30 bg-warning/10 text-warning-text",
+      )}
+      role={role}
+    >
       <Icon name="Info" className="mt-0.5 size-3.5 shrink-0" />
       <div className="min-w-0">{children}</div>
     </div>
@@ -541,6 +547,9 @@ function SessionSharePanel({ threadId, onClose }: { threadId: string; onClose():
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const [messageIsError, setMessageIsError] = useState(false);
+  // A cancel or revoke whose cleanup failed, such as Funnel still on. It is
+  // the most important thing to read, so it gets the body, not the footer.
+  const [cleanupWarning, setCleanupWarning] = useState<string | null>(null);
   // The server stores only a hash, so the code lives here until the dialog closes.
   const [shownCode, setShownCode] = useState<{ shareId: string; code: string } | null>(null);
 
@@ -626,6 +635,7 @@ function SessionSharePanel({ threadId, onClose }: { threadId: string; onClose():
     const tunnelMode = tunnelModeFor(wayIn, configuration);
     setBusy(true);
     announce("");
+    setCleanupWarning(null);
     try {
       const result = await rpc.call("start", {
         threadId,
@@ -659,7 +669,8 @@ function SessionSharePanel({ threadId, onClose }: { threadId: string; onClose():
       const result = await rpc.call("cancelStart", { threadId });
       setPending(null);
       // A cleanup that failed, such as Funnel still on, is never a clean cancel.
-      announce(result.warning ?? "", Boolean(result.warning));
+      setCleanupWarning(result.warning ?? null);
+      announce("");
     } catch (error) {
       announce(error instanceof Error ? error.message : String(error), true);
     } finally {
@@ -698,7 +709,8 @@ function SessionSharePanel({ threadId, onClose }: { threadId: string; onClose():
     try {
       const result = await rpc.call("revoke", { shareId });
       setShare((current) => current?.id === shareId ? null : current);
-      announce(result.warning ?? "Share revoked.", Boolean(result.warning));
+      setCleanupWarning(result.warning ?? null);
+      announce(result.warning ? "" : "Share revoked.");
     } catch (error) {
       announce(error instanceof Error ? error.message : String(error), true);
       throw error;
@@ -892,6 +904,20 @@ function SessionSharePanel({ threadId, onClose }: { threadId: string; onClose():
       }}
     >
       <div className="min-h-0 space-y-4 overflow-y-auto p-4">
+
+      {cleanupWarning && (
+        <Warning role="alert" tone="error">
+          <p>
+            {cleanupWarning}
+            {/Funnel|Tailnet|Tailscale/i.test(cleanupWarning) && (
+              <>
+                {" "}Run <code>tailscale serve status</code> to see what is still on.{" "}
+                <SetupLink onNavigate={onClose} />
+              </>
+            )}
+          </p>
+        </Warning>
+      )}
 
       <div className="space-y-2">
         <span className="text-xs font-medium text-muted-foreground">Access</span>

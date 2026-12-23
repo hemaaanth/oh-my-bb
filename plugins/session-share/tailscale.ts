@@ -178,21 +178,48 @@ async function portProblem(
   const read = await serveConfig(tailscalePath);
   if ("reason" in read) return read.reason;
   if (portUse(read.config, port, wayIn, ownTarget) === "busy") {
-    return `Port ${port} already serves something else. Pick another port in Configuration.`;
+    // A crash can leave this plugin's handler behind. It counts as busy, so say how to clear it.
+    return `Port ${port} already serves something else. Pick another port in Configuration. If it is a stale Session Share handler from a crash, check with "tailscale serve status" and remove it with "tailscale serve --https=${port} --set-path=/ off".`;
   }
   return null;
 }
 
-/** The root handler's proxy target on the port, in the background config. */
-function rootProxy(config: unknown, port: number): unknown {
+/** The root handler on the port in the background config, or undefined when there is none. */
+function rootHandler(config: unknown, port: number): unknown {
   const web = isRecord(config) && isRecord(config.Web) ? config.Web : {};
   for (const [hostPort, entry] of Object.entries(web)) {
     if (!hostPort.endsWith(`:${port}`) || !isRecord(entry) || !isRecord(entry.Handlers)) continue;
-    const root = entry.Handlers["/"];
-    if (isRecord(root)) return root.Proxy ?? null;
-    if (root !== undefined) return null;
+    if (entry.Handlers["/"] !== undefined) return entry.Handlers["/"];
   }
   return undefined;
+}
+
+/** The root handler's proxy target on the port, in the background config. */
+function rootProxy(config: unknown, port: number): unknown {
+  const root = rootHandler(config, port);
+  return root === undefined ? undefined : isRecord(root) ? root.Proxy ?? null : null;
+}
+
+/**
+ * Whether `tailscale serve --bg --yes --https=PORT --set-path=/ <Proxy>` writes
+ * another app's root back exactly as it is, with Funnel off. Tailscale v1.104.7:
+ * - cmd/tailscale/cli/serve_v2.go:1250-1297 applyWebServe builds a new handler
+ *   that holds only Proxy (plus AcceptAppCaps, which we never pass), from
+ *   ipn/serve.go:763-841 ExpandProxyTargetValue. A `unix:` target comes back
+ *   unchanged (:777-788). A local `http://127.0.0.1:N` comes back unchanged.
+ * - ipn/serve.go:426-468 SetWebHandler replaces only the `/` mount. It also
+ *   sets TCP[PORT] to {HTTPS: true}, so that entry must already be exactly that.
+ * - serve_v2.go:1029-1031 then calls applyFunnel(..., false), and :1356-1369
+ *   with ipn/serve.go:516-533 SetFunnel deletes AllowFunnel for the port.
+ * Any other shape (Path, Text, Redirect, app caps, a remote host) is not
+ * written back exactly, so the caller fails loudly instead.
+ */
+function servesBackExactly(config: unknown, port: number, root: unknown): root is { Proxy: string } {
+  if (!isRecord(root) || !hasOnlyKeys(root, ["Proxy"]) || typeof root.Proxy !== "string") return false;
+  const local = /^(https?|https\+insecure):\/\/(127\.0\.0\.1|localhost):([1-9]\d{0,4})(\/[A-Za-z0-9._~/-]*)?$/.exec(root.Proxy);
+  if (!/^unix:[^\n]+$/.test(root.Proxy) && !(local && Number(local[3]) <= 65535)) return false;
+  const tcp = isRecord(config) && isRecord(config.TCP) ? config.TCP[String(port)] : undefined;
+  return isRecord(tcp) && tcp.HTTPS === true && hasOnlyKeys(tcp, ["HTTPS"]);
 }
 
 /** Whether any AllowFunnel flag for the port is still on, in the background config. */
@@ -221,7 +248,10 @@ function stopConfirmed(config: unknown, port: number, wayIn: TailscaleWayIn, tar
 }
 
 /** The start failed because another app changed the port while it ran. */
-export class TailscalePortChanged extends Error {}
+export class TailscalePortChanged extends Error {
+  /** Set when the undo failed too: what may still be on. */
+  cleanup?: string;
+}
 
 /** Whether this Tailscale way in can start now. `ownTarget` is the open socket, if any. */
 export async function tailscaleAvailability(
@@ -274,9 +304,10 @@ export async function startTailscaleWayIn(options: {
     try {
       await stopTailscaleWayIn(tailscalePath, wayIn, port, target);
     } catch (error) {
-      throw new TailscalePortChanged(`${changed} ${error instanceof Error ? error.message : String(error)}`);
+      const problem = error instanceof Error ? error.message : String(error);
+      throw Object.assign(new TailscalePortChanged(`${changed} ${problem}`), { cleanup: problem });
     }
-    throw new TailscalePortChanged(`${changed} Session Share removed only its own handler${wayIn === "funnel" ? " and turned Funnel off for the port" : ""}.`);
+    throw new TailscalePortChanged(`${changed}${wayIn === "funnel" ? " Funnel is off for the port." : ""} No other handler changed.`);
   }
   let stopped: Promise<void> | null = null;
   return {
@@ -295,11 +326,22 @@ export async function startTailscaleWayIn(options: {
 }
 
 /**
- * Take this way in off the port and prove it. Tailscale clears AllowFunnel
- * only when the port's last handler goes, so another app's handler on the
- * same port would keep it public. A `serve` set on our own root clears the
- * flag, then `off` removes our root. Each step re-reads the status first and
- * touches `/` only while it is exactly our socket.
+ * Take this way in off the port and prove it. We turned Funnel on, so we turn
+ * it off, even when another app now holds the port. Tailscale v1.104.7 has no
+ * "Funnel off only" command:
+ * - `tailscale funnel|serve --https=PORT off` runs unsetServe
+ *   (cmd/tailscale/cli/serve_v2.go:1374-1398, "TODO remove funnel" at :1395)
+ *   and removeWebServe (:1535-1592), which deletes handlers: every mount on
+ *   the port without --set-path. AllowFunnel goes only with the last handler
+ *   (ipn/serve.go:538-563 RemoveWebHandler, :549).
+ * - A `serve` set (not funnel) clears AllowFunnel for the port
+ *   (serve_v2.go:1029-1031 and :1356-1369; ipn/serve.go:516-533 SetFunnel)
+ *   and replaces only the mount it names (ipn/serve.go:426-468).
+ * So: when `/` is ours or gone, a `serve` set of our own socket at `/` clears
+ * the flag, then `off` removes our `/`. When another app holds `/`, a `serve`
+ * set of its exact target writes it back unchanged with Funnel off (see
+ * servesBackExactly). For any other `/`, it fails with the command to run.
+ * Other mounts are never touched. Each step re-reads the status first.
  * shortcut: another app can still change `/` in the milliseconds between a
  * read and the next command; the CLI has no compare-and-set. Use the LocalAPI
  * with ETags if that window matters.
@@ -311,12 +353,18 @@ async function stopTailscaleWayIn(tailscalePath: string, wayIn: TailscaleWayIn, 
     return result.config;
   };
   if (wayIn === "funnel" && funnelOnPort(await read(), port)) {
-    // Read again right before the set, so a root another app took meanwhile is left alone.
-    if (rootProxy(await read(), port) !== target) {
-      throw new Error(`Funnel is still on for port ${port}: its root is not this share's socket, so Session Share left it alone. Run "tailscale funnel status" and turn it off.`);
+    // Read again right before the set, so a root another app took meanwhile is written back as it is.
+    const config = await read();
+    const root = rootHandler(config, port);
+    let setTarget = target;
+    if (root !== undefined && rootProxy(config, port) !== target) {
+      if (!servesBackExactly(config, port, root)) {
+        throw new Error(`Funnel is still on for port ${port}. Another app's handler holds its root, and Session Share cannot turn Funnel off without changing it. Run "tailscale serve status --json" to see it. "tailscale funnel --https=${port} off" turns Funnel off, but it also removes every handler on port ${port}.`);
+      }
+      setTarget = root.Proxy;
     }
     try {
-      await runTailscale(tailscalePath, ["serve", "--bg", "--yes", `--https=${port}`, "--set-path=/", target]);
+      await runTailscale(tailscalePath, ["serve", "--bg", "--yes", `--https=${port}`, "--set-path=/", setTarget]);
     } catch (error) {
       throw new Error(`Funnel is still on for port ${port}: ${shortError(error)}`);
     }

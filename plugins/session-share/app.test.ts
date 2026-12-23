@@ -89,6 +89,20 @@ describe("Session Share modal", () => {
     expect(slot.queryByRole("button", { name: "Rotate code" })).toBeNull();
   });
 
+  it("shows a failed cancel cleanup in full in the body, with a next step, and keeps the footer to buttons", async () => {
+    const warning = "The start was cancelled, but Funnel is still on for port 8443: refused by test.";
+    let pending: { tunnelMode: "funnel"; expiresAt: number; error: null } | null = { tunnelMode: "funnel", expiresAt: Date.now() + 300_000, error: null };
+    const cancelStart = vi.fn(() => { pending = null; return { cancelled: true, warning }; });
+    const { app, slot } = await mount({ status: () => ({ ...configuration, pending }), reviewTarget: () => ({ url: null }), cancelStart });
+    await openSharing(app);
+    fireEvent.click(slot.getByRole("button", { name: "Cancel" }));
+    await advance();
+    const callout = slot.getAllByRole("alert").find((node) => node.textContent?.includes(warning))!;
+    expect(callout.textContent).toContain("Run tailscale serve status to see what is still on.");
+    expect(callout.querySelector("button")?.textContent).toBe("Open setup guide");
+    expect(slot.getByRole("status").textContent).toBe("");
+  });
+
   it("keeps conversation sharing usable without Pinpoint or a custom domain", async () => {
     let share: ShareStatus | null = null;
     const { app, slot } = await mount({
