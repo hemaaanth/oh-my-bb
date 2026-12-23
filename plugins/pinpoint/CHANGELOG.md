@@ -1,11 +1,17 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
+
+- Breaking: every guest RPC needs a pass. Passless calls are refused; legacy mode is gone. Use Session Share 0.4.0 or later.
+- Breaking: remove `navigateLiveTarget`. Guests can no longer move the owner's Pinpoint panel. `setLiveTarget` ignores the old `observedShareId` and `observedRevision` fields.
+- `issueGuestPass` also refuses loopback aliases of a loopback BB port, such as `localhost`, `127.0.0.2`, `0.0.0.0`, `[::1]`, `[::]` and BB Connect shares of that port.
+
+## 0.2.2 and earlier
 
 - Accept guest RPCs only from Session Share. The app, CLI, agents and other plugins get `forbidden`; owner RPCs are unchanged.
-- Add `issueGuestPass` and `revokeGuestPass`. A pass is random, stored hashed, lasts one hour and is bound to its thread, preview origin and review. Guest RPCs accept an optional `pass` and refuse a wrong, expired or revoked one. Passless Session Share calls still work in legacy mode.
-- Keep each review's guest rows, and its guest replies on owner rows, away from other reviews. Limit `navigateLiveTarget`, which moves the owner's panel, to legacy Session Share calls.
-- Store guest reviews and passes in the Pinpoint database. A review stays bound to its thread and preview origin, a revoked review cannot be renewed, and a review that had a pass cannot fall back to passless calls. Refuse BB origins, cap active passes at 256, and end screenshot receipts with the pass that issued them.
+- Add `issueGuestPass` and `revokeGuestPass`. A pass is random, stored hashed, lasts one hour and is bound to its thread, preview origin and review. Guest RPCs refuse a wrong, expired or revoked pass.
+- Keep each review's guest rows, and its guest replies on owner rows, away from other reviews.
+- Store guest reviews and passes in the Pinpoint database. A review stays bound to its thread and preview origin, and a revoked review cannot be renewed. Refuse BB origins, cap active passes at 256, and end screenshot receipts with the pass that issued them.
 - Accept the guest page resource RPCs only from Session Share.
 
 - Remove the sidebar rail page. Open the setup guide in a dialog from settings or the thread panel.

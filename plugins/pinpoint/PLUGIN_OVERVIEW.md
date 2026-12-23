@@ -16,7 +16,7 @@ Clasi learning requires both the global opt-in and approval of the exact text on
 
 ## Private feedback
 
-Source distribution does not publish comments, screenshots, settings, or approvals. Shared-review consumers own guest authentication, scope, expiry, CSRF, and allowed actions. Guest learning approval is not accepted by the standalone client.
+Source distribution does not publish comments, screenshots, settings, or approvals. Shared-review consumers own guest authentication, scope, expiry, CSRF, and allowed actions. Guest calls must come from Session Share 0.4.0 or later and carry a pass for that review. Guests cannot move the owner's Pinpoint panel. Guest learning approval is not accepted by the standalone client.
 
 Guest comments wait in a separate Guest feedback view. The owner can edit the pending text before approving it for agent processing with the checkmark. Later guest comments wait for fresh owner approval. Agent feedback counts only finished agent work awaiting review. Sharing and global immediate dispatch do not grant guest agent, completion, or learning authority. Guest controls are limited to capture, reply, and deletion of their own feedback before owner adoption.
 

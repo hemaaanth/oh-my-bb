@@ -13,8 +13,8 @@ export interface GuestPermissions {
 
 export const guestActorSchema = guestReviewSchema.omit({ pendingOwnerDispatch: true });
 export type GuestActor = z.infer<typeof guestActorSchema>;
-// Secret from `issueGuestPass`. Optional only while legacy passless calls are allowed.
-const guestPassSchema = z.string().min(1).max(256).optional();
+// Secret from `issueGuestPass`. Every guest call needs one.
+const guestPassSchema = z.string().min(1).max(256);
 export const guestReviewScopeSchema = guestActorSchema.extend({
   isolationVersion: z.literal(GUEST_PREVIEW_ISOLATION_VERSION),
   threadId: z.string().min(1), url: z.string().url(), pass: guestPassSchema,

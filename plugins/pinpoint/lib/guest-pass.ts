@@ -13,14 +13,6 @@ export const GUEST_PASS_TTL_MS = 60 * 60_000;
 /** Most passes that may be active at once. Renewing a review's pass does not count again. */
 export const MAX_ACTIVE_GUEST_PASSES = 256;
 /**
- * Legacy mode lets Session Share call guest RPCs without a pass for a review
- * that was never issued one, and lets a guest move the owner's panel through
- * `navigateLiveTarget`. Turn it off once Session Share sends a pass on every
- * guest call.
- */
-export const guestPassPolicy = { allowMissingPass: true };
-
-/**
  * Appended to lib/store.ts `migrations`. A review keeps its thread, preview
  * origin and revoked marker after its pass expires or is revoked, so the
  * review can never be rebound. The current pass is a separate row.
@@ -42,11 +34,11 @@ export const guestPassMigrations = [
   `CREATE INDEX IF NOT EXISTS idx_guest_pass_expiry ON guest_passes(expires_at)`,
 ] as const;
 
-/** What a guest call was allowed with. `passId` is null for a legacy passless call. */
-export interface GuestPassTicket { reviewRef: string; passId: string | null }
+/** The pass a guest call was allowed with. */
+export interface GuestPassTicket { reviewRef: string; passId: string }
 interface ReviewRow { thread_id: string; preview_origin: string; revoked_at: number | null }
 interface PassRow { pass_id: string; pass_hash: string; expires_at: number }
-interface PassScope { threadId: string; url: string; reviewRef: string; pass?: string | undefined }
+interface PassScope { threadId: string; url: string; reviewRef: string; pass: string }
 
 const digest = (pass: string) => createHash("sha256").update(pass).digest();
 /** An expected refusal. Callers receive `code: "forbidden"`. */
@@ -60,9 +52,67 @@ export function requireGuestCaller(context: ExperimentalPluginRpcHandlerContext 
   }
 }
 
-export function requireLegacyGuestCaller(context: ExperimentalPluginRpcHandlerContext | undefined): void {
-  requireGuestCaller(context);
-  if (!guestPassPolicy.allowMissingPass) throw forbidden("Guests cannot move the owner's Pinpoint panel.");
+/** IPv6 text (no brackets) as eight 16-bit groups, or null. */
+function ipv6Groups(text: string): number[] | null {
+  const [head, tail, extra] = text.split("::");
+  if (extra !== undefined) return null;
+  const parse = (part: string | undefined) => (part ? part.split(":") : []).map((group) => {
+    if (!/^[0-9a-f]{1,4}$/i.test(group)) return Number.NaN;
+    return Number.parseInt(group, 16);
+  });
+  const left = parse(head);
+  const right = parse(tail);
+  const missing = 8 - left.length - right.length;
+  if (tail === undefined ? missing !== 0 : missing < 1) return null;
+  const groups = [...left, ...Array<number>(tail === undefined ? 0 : missing).fill(0), ...right];
+  return groups.some(Number.isNaN) ? null : groups;
+}
+
+/**
+ * True for every name of this machine: localhost, *.localhost, 127.0.0.0/8,
+ * 0.0.0.0/8, [::], [::1], and IPv4-mapped, -compatible or NAT64 forms of those.
+ * Takes a WHATWG URL hostname, which already folds decimal, octal and hex IPv4.
+ */
+export function isLoopbackHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/\.$/, "");
+  if (host === "localhost" || host.endsWith(".localhost")) return true;
+  const ipv4 = host.match(/^(\d+)\.\d+\.\d+\.\d+$/);
+  if (ipv4) return ipv4[1] === "127" || ipv4[1] === "0";
+  if (!host.startsWith("[") || !host.endsWith("]")) return false;
+  const groups = ipv6Groups(host.slice(1, -1));
+  if (!groups) return false;
+  const [a, b, c, d, e, f, g, h] = groups as [number, number, number, number, number, number, number, number];
+  const firstOctet = g >> 8;
+  const zeroPrefix = a === 0 && b === 0 && c === 0 && d === 0 && e === 0;
+  if (zeroPrefix && f === 0 && g === 0 && (h === 0 || h === 1)) return true;
+  const embeds = (zeroPrefix && (f === 0 || f === 0xffff)) ||
+    (a === 0x64 && b === 0xff9b && c === 0 && d === 0 && e === 0 && f === 0);
+  return embeds && (firstOctet === 127 || firstOctet === 0);
+}
+
+/** The local port a URL reaches on this machine, or null when it is not a loopback name. */
+function localPort(url: URL): string | null {
+  const connectPort = url.hostname.match(/^[a-z0-9-]+--([1-9]\d{0,4})\.getbb\.app$/i)?.[1];
+  if (connectPort) return connectPort;
+  if (!isLoopbackHost(url.hostname)) return null;
+  return url.port || (url.protocol === "https:" ? "443" : "80");
+}
+
+/**
+ * Refuses a preview origin that is one of BB's own servers: the same origin,
+ * or any loopback alias (or BB Connect share) of a loopback BB port.
+ */
+export function assertNotBbServer(previewOrigin: string, bbUrls: readonly string[]): void {
+  const preview = new URL(previewOrigin);
+  const previewPort = localPort(preview);
+  for (const value of bbUrls) {
+    const server = new URL(value);
+    if (server.origin === preview.origin) throw forbidden("A guest preview cannot use a BB origin.");
+    const serverPort = localPort(server);
+    if (previewPort !== null && serverPort !== null && previewPort === serverPort) {
+      throw forbidden("A guest preview cannot use BB's own port.");
+    }
+  }
 }
 
 /** Every method is synchronous, so a check and the write that follows it cannot interleave with a revoke. */
@@ -72,10 +122,9 @@ export function guestPasses(db: Database) {
   const currentPass = (reviewRef: string, now: number) =>
     db.prepare(`SELECT pass_id, pass_hash, expires_at FROM guest_passes WHERE review_ref=? AND expires_at>?`).get(reviewRef, now) as PassRow | undefined;
 
-  /** True while the pass (or passless legacy access) behind `ticket` still holds. */
+  /** True while the pass behind `ticket` still holds. */
   function holds(ticket: GuestPassTicket, now = Date.now()): boolean {
     const bound = review(ticket.reviewRef);
-    if (ticket.passId === null) return !bound && guestPassPolicy.allowMissingPass;
     return Boolean(bound && bound.revoked_at === null && currentPass(ticket.reviewRef, now)?.pass_id === ticket.passId);
   }
 
@@ -104,7 +153,7 @@ export function guestPasses(db: Database) {
         return { reviewRef, pass, expiresAt };
       })();
     },
-    /** Ends the pass and leaves a tombstone, so the review cannot be renewed or used without a pass. */
+    /** Ends the pass and leaves a tombstone, so the review can never be renewed. */
     revoke(reviewRef: string, now = Date.now()): void {
       db.transaction(() => {
         db.prepare(`DELETE FROM guest_passes WHERE review_ref=?`).run(reviewRef);
@@ -117,13 +166,9 @@ export function guestPasses(db: Database) {
     /** Refuses callers other than Session Share, and any wrong, expired, revoked or out-of-scope pass. */
     check(context: ExperimentalPluginRpcHandlerContext | undefined, scope: PassScope, now = Date.now()): GuestPassTicket {
       requireGuestCaller(context);
+      // Every guest call needs a pass. There is no passless mode.
+      if (typeof scope.pass !== "string" || !scope.pass) throw forbidden("A guest pass is required.");
       const bound = review(scope.reviewRef);
-      if (scope.pass === undefined) {
-        // A review that has, or had, a pass never falls back to passless access.
-        if (bound) throw forbidden("A guest pass is required for this review.");
-        if (!guestPassPolicy.allowMissingPass) throw forbidden("A guest pass is required.");
-        return { reviewRef: scope.reviewRef, passId: null };
-      }
       const stored = currentPass(scope.reviewRef, now);
       const expected = stored ? Buffer.from(stored.pass_hash, "hex") : null;
       const given = digest(scope.pass);

@@ -29,7 +29,7 @@ import {
   type GuestActor, type GuestReviewScope, type GuestRow,
 } from "./lib/guest-review";
 import { GuestScreenshotGrants } from "./lib/guest-screenshots";
-import { forbidden, guestPasses, requireGuestCaller, requireLegacyGuestCaller } from "./lib/guest-pass";
+import { assertNotBbServer, forbidden, guestPasses, requireGuestCaller } from "./lib/guest-pass";
 
 import {
   AFS_VERSION,
@@ -419,8 +419,9 @@ export const rpcContract = defineRpcContract({
         threadId: z.string(),
         url: z.string().url(),
         registrationId: z.string(),
-        observedShareId: z.string().nullable(),
-        observedRevision: z.number().int().nonnegative().nullable(),
+        // Ignored. Older panels send these; guests no longer move the panel.
+        observedShareId: z.string().nullable().optional(),
+        observedRevision: z.number().int().nonnegative().nullable().optional(),
       })
       .strict(),
     output: z.object({ ok: z.literal(true) }),
@@ -430,17 +431,6 @@ export const rpcContract = defineRpcContract({
       .object({ threadId: z.string(), registrationId: z.string() })
       .strict(),
     output: z.object({ ok: z.literal(true) }),
-  },
-  navigateLiveTarget: {
-    input: z
-      .object({
-        threadId: z.string(),
-        url: z.string().url(),
-        shareId: z.string(),
-        revision: z.number().int().nonnegative(),
-      })
-      .strict(),
-    output: z.object({ ok: z.boolean() }),
   },
   capture: {
     input: captureSchema,
@@ -2283,8 +2273,6 @@ export default async function plugin(bb: BbPluginApi) {
     expiresAt: number;
     registrationId: string;
     url: string;
-    shareId?: string;
-    revision?: number;
   } | null> {
     const key = `live-target:${threadId}`;
     const value = await bb.storage.kv.get<unknown>(key);
@@ -2306,15 +2294,6 @@ export default async function plugin(bb: BbPluginApi) {
       expiresAt: value.expiresAt,
       registrationId: value.registrationId,
       url: value.url,
-      ...("shareId" in value && typeof value.shareId === "string"
-        ? { shareId: value.shareId }
-        : {}),
-      ...("revision" in value &&
-      typeof value.revision === "number" &&
-      Number.isInteger(value.revision) &&
-      value.revision >= 0
-        ? { revision: value.revision }
-        : {}),
     };
   }
 
@@ -2408,9 +2387,8 @@ export default async function plugin(bb: BbPluginApi) {
     issueGuestPass(input, context) {
       requireGuestCaller(context);
       assertPreviewUrl(new URL(input.previewOrigin), input.previewOrigin);
-      if (bbOrigins().has(input.previewOrigin)) {
-        throw forbidden("A guest preview cannot use a BB origin.");
-      }
+      // Also refuses loopback aliases of BB's port, such as localhost, 127.0.0.2 or [::1].
+      assertNotBbServer(input.previewOrigin, [...bbOrigins()]);
       return passes.issue(input);
     },
     revokeGuestPass({ reviewRef }, context) {
@@ -2584,37 +2562,18 @@ export default async function plugin(bb: BbPluginApi) {
         url: (await readLiveTarget(threadId))?.url ?? null,
       }));
     },
-    setLiveTarget({
-      threadId,
-      url,
-      registrationId,
-      observedShareId,
-      observedRevision,
-    }) {
+    setLiveTarget({ threadId, url, registrationId }) {
       return serializeLiveTarget(async () => {
         const target = new URL(url);
         if (target.protocol !== "http:" && target.protocol !== "https:") {
           throw new Error("Pinpoint live target must use HTTP or HTTPS.");
         }
         previews.renew(threadId, target.origin);
-        const current = await readLiveTarget(threadId);
-        if (
-          current?.shareId !== undefined &&
-          current.revision !== undefined &&
-          (observedShareId !== current.shareId ||
-            observedRevision !== current.revision)
-        ) {
-          return { ok: true as const };
-        }
+        // Only the owner's panel writes this key. Guests never move it.
         await bb.storage.kv.set(`live-target:${threadId}`, {
           expiresAt: Date.now() + LIVE_TARGET_TTL_MS,
           registrationId,
           url: target.href,
-          ...(current?.registrationId === registrationId &&
-          current.shareId !== undefined &&
-          current.revision !== undefined
-            ? { shareId: current.shareId, revision: current.revision }
-            : {}),
         });
         return { ok: true as const };
       });
@@ -2631,38 +2590,6 @@ export default async function plugin(bb: BbPluginApi) {
           await bb.storage.kv.delete(key);
         }
         return { ok: true as const };
-      });
-    },
-    navigateLiveTarget({ threadId, url, shareId, revision }, context) {
-      requireLegacyGuestCaller(context);
-      return serializeLiveTarget(async () => {
-        const key = `live-target:${threadId}`;
-        const value = await readLiveTarget(threadId);
-        if (!value) return { ok: false };
-        const current = new URL(value.url);
-        const target = new URL(url);
-        if (target.origin !== current.origin) {
-          throw new Error("Guest navigation left the approved origin.");
-        }
-        if (
-          value.shareId === shareId &&
-          value.revision !== undefined &&
-          revision <= value.revision
-        ) {
-          return { ok: true };
-        }
-        await bb.storage.kv.set(key, {
-          ...value,
-          expiresAt: Date.now() + LIVE_TARGET_TTL_MS,
-          url: target.href,
-          shareId,
-          revision,
-        });
-        bb.realtime.publish("pinpoint", {
-          threadId,
-          navigation: { url: target.href, shareId, revision },
-        });
-        return { ok: true };
       });
     },
     prepareGuestProxy(input, context) {
