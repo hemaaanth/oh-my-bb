@@ -646,6 +646,8 @@ export async function createGuestServer(
   }
 
   const handle = (listener: Listener) => async (request: IncomingMessage, response: ServerResponse) => {
+    // The signed-in guest, so a refusal caught below can name them.
+    let actor: { guestId: string | null; guestName: string } | null = null;
     try {
       const url = new URL(request.url ?? "/", "http://session-share.local");
       if (/^\/s\/[^/]+\/(?:sandbox|preview)\//.test(url.pathname)) {
@@ -730,6 +732,7 @@ export async function createGuestServer(
       const session: GuestSession | undefined = found && found.shareId === shareId
         ? { ...found, csrfToken: keys!.csrfToken, proxyToken: keys!.proxyToken }
         : undefined;
+      if (session) actor = { guestId: session.guestId, guestName: session.name };
       const can = (action: GuestAction) =>
         session !== undefined && guestCan(session.role, action, share.reviewEnabled);
       const refused = (reason: string) => audit(shareId, {
@@ -1167,7 +1170,7 @@ export async function createGuestServer(
       // Pinpoint refused the action, for example a reply on another guest's annotation.
       if ((error as { code?: unknown } | null)?.code === "forbidden") {
         const refusedShare = new URL(request.url ?? "/", "http://session-share.local").pathname.match(SHARE_PATH_PATTERN)?.[1];
-        if (refusedShare && shares.has(safeDecode(refusedShare))) audit(safeDecode(refusedShare), { event: "refused", guestId: null, guestName: null, reason: "Pinpoint refused" });
+        if (refusedShare && shares.has(safeDecode(refusedShare))) audit(safeDecode(refusedShare), { event: "refused", guestId: actor?.guestId ?? null, guestName: actor?.guestName ?? null, reason: "Pinpoint refused" });
         sendJson(response, 403, { error: "This guest cannot do that." });
         return;
       }

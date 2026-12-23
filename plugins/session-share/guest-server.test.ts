@@ -622,7 +622,8 @@ describe("guest server", () => {
 
   it("answers 403, not 500, when Pinpoint refuses a guest action", async () => {
     const log = vi.fn();
-    const server = await createGuestServer({ port: 0, store: testStore(), log });
+    const onAudit = vi.fn();
+    const server = await createGuestServer({ port: 0, store: testStore(), log, onAudit });
     handles.push(server);
     const feedback = vi.fn(async () => {
       throw Object.assign(new Error("This guest cannot change that annotation."), { code: "forbidden" });
@@ -640,6 +641,10 @@ describe("guest server", () => {
     expect(refused.status).toBe(403);
     expect(feedback).toHaveBeenCalledTimes(1);
     expect(log).not.toHaveBeenCalled();
+    // The audit row names the guest that was refused.
+    expect(onAudit).toHaveBeenCalledWith(status.id, expect.objectContaining({
+      event: "refused", reason: "Pinpoint refused", guestName: expect.any(String),
+    }));
   });
 
   it("reserves the attempt budget before concurrent password checks", async () => {
