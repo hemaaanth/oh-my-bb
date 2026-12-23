@@ -12,7 +12,7 @@ const lookup = vi.fn(async (hostname: string) => {
 vi.mock("node:dns/promises", () => ({ lookup, default: { lookup } }));
 
 const { default: plugin, rpcContract } = await import("./server");
-const { assertResolvesAwayFromBb } = await import("./lib/guest-pass");
+const { assertResolvesAwayFromBb, GUEST_PASS_ISSUE_MAX_WAIT_MS, GUEST_PASS_TTL_MS } = await import("./lib/guest-pass");
 
 const sessionShare = { experimental_caller: { kind: "plugin", pluginId: "session-share" } } as const;
 const disposals: Array<() => Promise<void>> = [];
@@ -29,7 +29,7 @@ async function issue(previewOrigin: string) {
   });
   await plugin(bb);
   disposals.push(() => harness.lifecycle.dispose());
-  return harness.behavior.callRpc("issueGuestPass", { threadId: "thread-dns", previewOrigin }, sessionShare);
+  return harness.behavior.callRpc("issueGuestPass", { threadId: "thread-dns", previewOrigin, deadline: Date.now() + 30_000 }, sessionShare);
 }
 
 describe("guest pass DNS boundary", () => {
@@ -89,5 +89,76 @@ describe("guest pass DNS boundary", () => {
     }
     await expect(issue("http://bb.example.test:8080")).resolves.toMatchObject({ reviewRef: expect.any(String) });
     expect(lookup).not.toHaveBeenCalled();
+  });
+});
+
+describe("guest pass deadline", () => {
+  async function pinpointHost() {
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "pinpoint", appUrl: "https://bb.example.test", settings: { autoDispatch: false, relayMode: "thread" },
+      sdk: { threads: { get: async () => ({ projectId: "project-test", environmentId: null }), send: async () => ({}) } },
+    });
+    await plugin(bb);
+    disposals.push(() => harness.lifecycle.dispose());
+    return (method: string, input: unknown) => harness.behavior.callRpc(method, input, sessionShare);
+  }
+  // Holds the next DNS lookup until `release` runs.
+  function holdLookup() {
+    const { promise: gate, resolve: release } = Promise.withResolvers<void>();
+    const { promise: started, resolve: markStarted } = Promise.withResolvers<void>();
+    lookup.mockImplementationOnce(async (hostname: string) => {
+      markStarted();
+      await gate;
+      return (answers.get(hostname) as string[]).map((address) => ({ address, family: 4 }));
+    });
+    return { started, release };
+  }
+
+  it("refuses a request after its deadline or with a deadline too far ahead, and caps the expiry", async () => {
+    const call = await pinpointHost();
+    const origin = "http://dev.example.test:5173";
+    await expect(call("issueGuestPass", { threadId: "thread-deadline", previewOrigin: origin }), "no deadline").rejects.toThrow();
+    await expect(call("issueGuestPass", { threadId: "thread-deadline", previewOrigin: origin, deadline: Date.now() - 1 }))
+      .rejects.toMatchObject({ code: "forbidden", message: expect.stringContaining("after its deadline") });
+    await expect(call("issueGuestPass", { threadId: "thread-deadline", previewOrigin: origin, deadline: Date.now() + GUEST_PASS_ISSUE_MAX_WAIT_MS + 5_000 }))
+      .rejects.toMatchObject({ code: "forbidden", message: expect.stringContaining("too far ahead") });
+    const deadline = Date.now() + 30_000;
+    const issued = rpcContract.issueGuestPass.output.parse(await call("issueGuestPass", { threadId: "thread-deadline", previewOrigin: origin, deadline }));
+    expect(issued.expiresAt).toBeLessThanOrEqual(deadline + GUEST_PASS_TTL_MS);
+  });
+
+  it("refuses a renewal whose deadline passes while it waits for DNS", async () => {
+    const call = await pinpointHost();
+    const origin = "http://slow.example.test:38886";
+    answers.set("slow.example.test", ["203.0.113.9"]);
+    const first = rpcContract.issueGuestPass.output.parse(await call("issueGuestPass", { threadId: "thread-deadline", previewOrigin: origin, deadline: Date.now() + 30_000 }));
+    const { started, release } = holdLookup();
+    const renewal = call("issueGuestPass", { threadId: "thread-deadline", previewOrigin: origin, reviewRef: first.reviewRef, deadline: Date.now() + 100 });
+    await started;
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    release();
+    await expect(renewal).rejects.toMatchObject({ code: "forbidden", message: expect.stringContaining("after its deadline") });
+  });
+
+  it("refuses a renewal that was in flight when the review was revoked", async () => {
+    const call = await pinpointHost();
+    const origin = "http://slow.example.test:38886";
+    answers.set("slow.example.test", ["203.0.113.9"]);
+    const first = rpcContract.issueGuestPass.output.parse(await call("issueGuestPass", { threadId: "thread-deadline", previewOrigin: origin, deadline: Date.now() + 30_000 }));
+    const { started, release } = holdLookup();
+    // Session Share stops the share while this renewal waits for DNS.
+    const renewal = call("issueGuestPass", { threadId: "thread-deadline", previewOrigin: origin, reviewRef: first.reviewRef, deadline: Date.now() + 30_000 });
+    await started;
+    await call("revokeGuestPass", { reviewRef: first.reviewRef });
+    release();
+    await expect(renewal).rejects.toMatchObject({ code: "forbidden", message: expect.stringContaining("revoked") });
+  });
+
+  it("keeps a revoke that lands before the first issue, so that issue is refused", async () => {
+    const call = await pinpointHost();
+    const reviewRef = `review_${"ab".repeat(32)}`;
+    await call("revokeGuestPass", { reviewRef });
+    await expect(call("issueGuestPass", { threadId: "thread-deadline", previewOrigin: "http://dev.example.test:5173", reviewRef, deadline: Date.now() + 30_000 }))
+      .rejects.toMatchObject({ code: "forbidden", message: expect.stringContaining("revoked") });
   });
 });

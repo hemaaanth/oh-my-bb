@@ -351,7 +351,8 @@ export const guestRpcContract = defineRpcContract({
   captureGuest: { input: guestCaptureInputSchema, output: guestCaptureReceiptSchema },
   listGuest: { input: guestReviewScopeSchema, output: z.object({ rows: z.array(guestRowSchema) }) },
   replyGuest: {
-    input: guestRowInputSchema.extend({ text: z.string().trim().min(1).max(4_000) }).strict(),
+    // A pattern, not `.trim()`: Session Share's JSON Schema copy can express it. The handler trims.
+    input: guestRowInputSchema.extend({ text: z.string().max(4_000).regex(/\S/, "A reply needs text.") }).strict(),
     output: z.object({ ok: z.literal(true) }),
   },
   deleteGuest: { input: guestRowInputSchema, output: z.object({ ok: z.literal(true) }) },
@@ -405,6 +406,8 @@ export const rpcContract = defineRpcContract({
     input: z.object({
       threadId: z.string().min(1), previewOrigin: z.string().url(),
       reviewRef: guestActorSchema.shape.reviewRef.optional(),
+      // Epoch ms. Pinpoint refuses the request after it; see GUEST_PASS_ISSUE_MAX_WAIT_MS.
+      deadline: z.number().int().positive(),
     }).strict(),
     output: z.object({ reviewRef: z.string(), pass: z.string(), expiresAt: z.number() }),
   },
@@ -2489,7 +2492,7 @@ export default async function plugin(bb: BbPluginApi) {
       passes.check(context, input);
       const updated = db.transaction(() => {
         const row = guestScopedRow(input, input.id);
-        const annotation = appendThreadMessage(annotationFor(row), "human", input.text, Date.now(), input.reviewRef);
+        const annotation = appendThreadMessage(annotationFor(row), "human", input.text.trim(), Date.now(), input.reviewRef);
         return storeWriteAnnotation(db, row, annotation, reviewStateSchema.parse(row.review_state), row.summary);
       })();
       publishChange(updated);

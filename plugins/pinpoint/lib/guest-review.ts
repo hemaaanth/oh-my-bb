@@ -3,6 +3,7 @@ import {
   afsAnnotationSchema, captureSchema, guestReviewSchema, pinpointContextSchema,
   threadMessageSchema, workflowStateSchema,
 } from "./afs";
+import { annotationKinds } from "./afs-vocabulary";
 import { GUEST_PREVIEW_ISOLATION_VERSION } from "./protocol";
 
 export interface GuestPermissions {
@@ -25,11 +26,23 @@ export const guestReviewScopeSchema = guestActorSchema.extend({
 }).strict();
 export type GuestReviewScope = z.infer<typeof guestReviewScopeSchema>;
 export const guestRowInputSchema = guestReviewScopeSchema.extend({ id: z.string().min(1) }).strict();
-export const guestCaptureInputSchema = captureSchema.omit({ sourceFile: true }).extend({
+const guestCaptureBaseSchema = captureSchema.omit({ sourceFile: true }).extend({
   ...guestActorSchema.shape,
   isolationVersion: z.literal(GUEST_PREVIEW_ISOLATION_VERSION),
   threadId: z.string().min(1), url: z.string().url(), comment: z.string().max(4_000), pass: guestPassSchema,
-}).strict().refine((input) => input.kind === "text-edit" || input.comment.trim().length > 0);
+  // No `.catch` here: Session Share sends only known kinds, and its JSON Schema copy cannot express a fallback.
+  kind: z.enum(annotationKinds).nullish(),
+}).strict();
+// A text edit may have a blank comment. Every other capture needs one.
+// Each rule is plain JSON Schema (anyOf, enum, pattern), so Session Share's
+// fixture copy enforces exactly what Pinpoint enforces. See guest-rpc-contract.test.ts.
+export const guestCaptureInputSchema = z.union([
+  guestCaptureBaseSchema.extend({ kind: z.literal("text-edit") }),
+  guestCaptureBaseSchema.extend({
+    kind: z.enum(annotationKinds.filter((kind) => kind !== "text-edit") as ["feedback", "placement", "rearrange"]).nullish(),
+    comment: z.string().max(4_000).regex(/\S/, "A capture needs a comment."),
+  }),
+]);
 export const guestCaptureReceiptSchema = z.object({
   captureId: z.string(),
   screenshotUpload: z.object({ token: z.string(), expiresAt: z.number() }).nullable(),

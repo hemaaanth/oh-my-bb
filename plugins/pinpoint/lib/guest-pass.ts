@@ -14,6 +14,12 @@ type Database = DatabaseNamespace.Database;
 /** The only plugin allowed to act for review guests. */
 export const GUEST_CALLER_PLUGIN_ID = "session-share";
 export const GUEST_PASS_TTL_MS = 60 * 60_000;
+/**
+ * The latest `deadline` an issue or renewal may carry, from when it arrives.
+ * Pinpoint refuses a request after its deadline, so a pass that the caller
+ * asked for before a stop expires no later than deadline + GUEST_PASS_TTL_MS.
+ */
+export const GUEST_PASS_ISSUE_MAX_WAIT_MS = 60_000;
 /** Most passes that may be active at once. Renewing a review's pass does not count again. */
 export const MAX_ACTIVE_GUEST_PASSES = 256;
 /**
@@ -113,9 +119,14 @@ export function guestPasses(db: Database) {
   }
 
   return {
-    /** Issues a new pass. Passing a `reviewRef` renews that review and replaces its old pass. */
-    issue(input: { threadId: string; previewOrigin: string; reviewRef?: string | undefined }, now = Date.now()) {
+    /**
+     * Issues a new pass. Passing a `reviewRef` renews that review and replaces its old pass.
+     * A request after its `deadline` is refused, so its pass expires by deadline + TTL.
+     */
+    issue(input: { threadId: string; previewOrigin: string; reviewRef?: string | undefined; deadline: number }, now = Date.now()) {
       return db.transaction(() => {
+        if (now > input.deadline) throw forbidden("This pass request arrived after its deadline.");
+        if (input.deadline - now > GUEST_PASS_ISSUE_MAX_WAIT_MS) throw forbidden("This pass request's deadline is too far ahead.");
         db.prepare(`DELETE FROM guest_passes WHERE expires_at<=?`).run(now);
         const reviewRef = input.reviewRef ?? `review_${randomBytes(32).toString("hex")}`;
         const bound = review(reviewRef);

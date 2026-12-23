@@ -159,7 +159,7 @@ describe("guest preview isolation contract", () => {
   // Every guest call carries the review's live pass, as Session Share sends it.
   const passFor = async (harness: Awaited<ReturnType<typeof host>>) => {
     const issued = rpcContract.issueGuestPass.output.parse(await harness.behavior.callRpc("issueGuestPass", {
-      threadId: "synthetic-thread", previewOrigin: new URL(input.targetUrl).origin,
+      threadId: "synthetic-thread", previewOrigin: new URL(input.targetUrl).origin, deadline: Date.now() + 30_000,
     }, sessionShare));
     return { threadId: "synthetic-thread", reviewRef: issued.reviewRef, pass: issued.pass };
   };

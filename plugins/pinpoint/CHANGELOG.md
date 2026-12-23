@@ -12,6 +12,8 @@
 - Check in the guest RPC input schemas at `contracts/pinpoint-guest-rpc.schema.json`. Tests fail when it is out of date; `npm run generate:contract` rewrites it.
 - `issueGuestPass` resolves a preview host name on BB's port. It refuses the name when it resolves to a loopback or unspecified address, or when it does not resolve.
 - `prepareGuestProxy` and `prepareGuestPickerLibrary` refuse a target that names the BB server or one of its loopback aliases.
+- Breaking: `issueGuestPass` needs `deadline` (epoch ms). Pinpoint refuses the request after the deadline, also when it lands after a slow DNS check, and refuses a deadline more than 60 seconds ahead. So a pass for a stopped share lives at most until stop + deadline + one hour. A revoke before the first issue still blocks that issue.
+- Every guest RPC input rule is now plain JSON Schema, so the checked-in contract enforces what Pinpoint enforces. `captureGuest` is an `anyOf`: a text edit may have a blank comment; every other capture needs a non-blank one (`pattern: "\\S"`). `captureGuest` refuses an unknown `kind` instead of turning it into `null`. `replyGuest` checks non-blank `text` by pattern and trims it in the handler. A test fails when a guest input uses a refine, transform, catch or trim.
 
 ## 0.2.2 and earlier
 

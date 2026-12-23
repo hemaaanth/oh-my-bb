@@ -48,7 +48,7 @@ async function host() {
   disposals.push(() => harness.lifecycle.dispose());
   const call = (method: string, input: unknown) => harness.behavior.callRpc(method, input, sessionShare);
   const fixture = async (): Promise<Fixture> => {
-    const { reviewRef, pass } = rpcContract.issueGuestPass.output.parse(await call("issueGuestPass", { threadId, previewOrigin: origin }));
+    const { reviewRef, pass } = rpcContract.issueGuestPass.output.parse(await call("issueGuestPass", { threadId, previewOrigin: origin, deadline: Date.now() + 30_000 }));
     const receipt = rpcContract.captureGuest.output.parse(await call("captureGuest", {
       isolationVersion: 1, threadId, url, reviewRef, participantRef, pass, comment: "Synthetic fixture", clientId: "pp_fixture",
     }));

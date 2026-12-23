@@ -35,7 +35,7 @@ async function host(get = async () => ({ projectId: "project-test", environmentI
     let pass = passes.get(call.reviewRef);
     if (!pass) {
       pass = rpcContract.issueGuestPass.output.parse(await raw("issueGuestPass", {
-        threadId: call.threadId, previewOrigin: new URL(url).origin, reviewRef: call.reviewRef,
+        threadId: call.threadId, previewOrigin: new URL(url).origin, reviewRef: call.reviewRef, deadline: Date.now() + 30_000,
       }, sessionShare)).pass;
       passes.set(call.reviewRef, pass);
     }
@@ -266,11 +266,11 @@ describe("guest caller and pass boundary", () => {
   const guestCalls = (id: string, pass: { pass?: string } = { pass: "synthetic-pass" }) => [
     ["captureGuest", { ...capture, ...pass }], ["listGuest", { ...scope, ...pass }], ["replyGuest", { ...scope, ...pass, id, text: "Guest reply" }],
     ["deleteGuest", { ...scope, ...pass, id }], ["screenshotGuest", { ...scope, ...pass, id, kind: "element" }],
-    ["issueGuestPass", { threadId: scope.threadId, previewOrigin: origin }], ["revokeGuestPass", { reviewRef: scope.reviewRef }],
+    ["issueGuestPass", { threadId: scope.threadId, previewOrigin: origin, deadline: Date.now() + 30_000 }], ["revokeGuestPass", { reviewRef: scope.reviewRef }],
     ["uploadGuestScreenshot", { ...uploadScope(), ...pass, isolationVersion: 1, token: "unknown", kind: "element", mime: "image/png", screenshot: "dGVzdA==" }],
   ] as const;
   const issue = async (h: Awaited<ReturnType<typeof host>>, extra = {}) =>
-    rpcContract.issueGuestPass.output.parse(await h.behavior.callRpc("issueGuestPass", { threadId: scope.threadId, previewOrigin: origin, ...extra }));
+    rpcContract.issueGuestPass.output.parse(await h.behavior.callRpc("issueGuestPass", { threadId: scope.threadId, previewOrigin: origin, deadline: Date.now() + 30_000, ...extra }));
 
   it("refuses every guest call from the app, CLI or another plugin", async () => {
     const h = await host();
@@ -504,7 +504,7 @@ describe("guest caller and pass boundary", () => {
     });
     await plugin(bb);
     disposals.push(() => harness.lifecycle.dispose());
-    const call = (previewOrigin: string) => harness.behavior.callRpc("issueGuestPass", { threadId: scope.threadId, previewOrigin }, sessionShare);
+    const call = (previewOrigin: string) => harness.behavior.callRpc("issueGuestPass", { threadId: scope.threadId, previewOrigin, deadline: Date.now() + 30_000 }, sessionShare);
     for (const previewOrigin of ["http://127.0.0.1:4000", "http://[::1]:4000", "http://localhost:4000"]) {
       await expect(call(previewOrigin), previewOrigin).rejects.toMatchObject({ code: "forbidden" });
     }
