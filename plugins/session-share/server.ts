@@ -2,7 +2,8 @@ import { randomBytes } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { rpcContract, type ShareMode, type ShareStatus, type TunnelMode } from "./contract.js";
+import { guestRoleSchema, rpcContract, type ShareMode, type ShareStatus, type TunnelMode } from "./contract.js";
+import type { GuestRole } from "./guest-role.js";
 import {
   bbLocalPorts,
   connectSharePort,
@@ -17,6 +18,7 @@ import {
   GuestAccessEndedError,
   type StillAllowed,
   hashAccessCode,
+  hashSecret,
   type GuestMessage,
   type GuestNavigation,
   type GuestServerHandle,
@@ -36,6 +38,7 @@ import {
   discardFreedPlaintext,
   scrubPending,
   type PersistentShare,
+  type ShareGuest,
 } from "./share-store.js";
 import { preparedPreviewSchema, PREVIEW_MAX_BYTES } from "./preview-contract.js";
 import { guestListOutputSchema, guestCaptureOutputSchema } from "./guest-review-contract.js";
@@ -782,6 +785,7 @@ export default async function plugin(bb: BbPluginApi) {
     guestServer = await createGuestServer({
       port,
       log: (message) => bb.log.warn(message),
+      store: shareStore,
       onLockout: (shareId, lockedUntil) => {
         const share = shares.get(shareId);
         if (!share) return;
@@ -1077,6 +1081,7 @@ export default async function plugin(bb: BbPluginApi) {
       tunnelMode: share.tunnelMode,
       publicUrl: share.publicUrl,
       localUrl: "",
+      access: share.accessCredentials ? "password" : "invite",
       previewUrl: share.previewUrl,
       ready: false,
       startedAt: share.startedAt,
@@ -1197,8 +1202,9 @@ export default async function plugin(bb: BbPluginApi) {
         : input.durationMinutes === 0
           ? null
           : startedAt + input.durationMinutes * 60_000;
-      // A restored share keeps its stored hash. Its code is never shown again.
-      const accessCode = restored ? null : generateAccessCode();
+      // New shares use invite links only. An old restored share keeps its
+      // stored code hash until v1.0.0. Its code is never shown again.
+      const accessCredentials = restored?.accessCredentials ?? null;
       const path = sharePath(shareId);
       const status: ShareStatus = {
         id: shareId,
@@ -1208,6 +1214,7 @@ export default async function plugin(bb: BbPluginApi) {
         tunnelMode: input.tunnelMode,
         publicUrl: `${tunnel.publicUrl}${path}`,
         localUrl: `${server.localUrl}${path}`,
+        access: accessCredentials ? "password" : "invite",
         previewUrl,
         ready: tunnelState[input.tunnelMode].ready,
         startedAt,
@@ -1360,12 +1367,10 @@ export default async function plugin(bb: BbPluginApi) {
         assertStillStored();
       }
 
-      const accessCredentials = await server.addShare({
+      await server.addShare({
         id: shareId,
         publicHost: () => new URL(status.publicUrl).host,
-        ...(restored
-          ? { accessCredentials: restored.accessCredentials }
-          : { accessCode: accessCode! }),
+        accessCredentials,
         expiresAt,
         reviewEnabled: input.mode === "review",
         previewUrl,
@@ -1565,6 +1570,8 @@ export default async function plugin(bb: BbPluginApi) {
           : {}),
       });
       shareAdded = true;
+      // A lock from before a restart still holds. Show it.
+      status.lockedUntil = server.lockedUntil(shareId);
       assertStillStored();
       shareStore.save({
         id: shareId,
@@ -1598,8 +1605,7 @@ export default async function plugin(bb: BbPluginApi) {
         threadId: status.threadId,
         state: "active",
       });
-      // The plaintext code leaves the plugin only here, once, at creation.
-      return accessCode ? { ...status, accessCode } : status;
+      return status;
     } catch (error) {
       // Do not leave a tunnel or viewer running for a share that never started.
       if (shareAdded) server.removeShare(shareId);
@@ -1621,6 +1627,9 @@ export default async function plugin(bb: BbPluginApi) {
     if (!active || !guestServer) {
       throw new Error("This share is not live. Start a new share to get a code.");
     }
+    if (active.status.access !== "password") {
+      throw new Error("This share uses personal invite links. Add a guest instead.");
+    }
     const server = guestServer;
     const accessCode = generateAccessCode();
     const credentials = await hashAccessCode(accessCode);
@@ -1641,6 +1650,37 @@ export default async function plugin(bb: BbPluginApi) {
       state: "rotated",
     });
     return { ...active.status, accessCode };
+  }
+
+  /**
+   * Add a named guest and return its one-time link. The secret is in the
+   * URL fragment, so it never reaches a server log. Only its hash is stored.
+   */
+  function addGuest(input: { shareId: string; name: string; role: GuestRole }): {
+    guest: ShareGuest;
+    link: string;
+  } {
+    const stored = storedShare(input.shareId);
+    if (!stored || !persistentShareIsCurrent(stored)) {
+      throw new Error("This share is not live. Start a new share first.");
+    }
+    const secret = randomBytes(32).toString("base64url");
+    // Pinpoint accepts [A-Za-z0-9._:-] in a participant id, so no underscore.
+    const guest: ShareGuest = {
+      id: `guest-${randomBytes(16).toString("hex")}`,
+      name: input.name,
+      role: input.role,
+      createdAt: Date.now(),
+      redeemedAt: null,
+    };
+    shareStore.addGuest({ ...guest, shareId: input.shareId, inviteHash: hashSecret(secret) });
+    const { publicUrl } = persistentShareStatus(stored);
+    bb.log.info(`added guest ${guest.id} to shared session ${input.shareId}`);
+    return { guest, link: `${publicUrl}#invite=${secret}` };
+  }
+
+  function listGuests(shareId: string): ShareGuest[] {
+    return storedShare(shareId) ? shareStore.listGuests(shareId) : [];
   }
 
   async function stopAll(reason: string): Promise<void> {
@@ -1709,6 +1749,12 @@ export default async function plugin(bb: BbPluginApi) {
     rotate({ shareId }) {
       return serialize(async () => ({ share: await rotateShareCode(shareId) }));
     },
+    addGuest(input) {
+      return addGuest(input);
+    },
+    guests({ shareId }) {
+      return { guests: listGuests(shareId) };
+    },
     // Revokes skip the owner queue. See stopShare.
     revoke({ shareId }) {
       return revokeShare(shareId, "owner revoked");
@@ -1724,7 +1770,7 @@ export default async function plugin(bb: BbPluginApi) {
   // (via run_plugin_command) and any script can set up a share hands-free. It
   // wraps the exact startShare/stopShare the UI uses; the thread id defaults to
   // the caller's current thread context when omitted.
-  function describeShare(share: ShareStatus): string {
+  function describeShare(share: ShareStatus, guests: ShareGuest[] = []): string {
     const expiry =
       share.expiresAt === null
         ? "until revoked"
@@ -1736,28 +1782,37 @@ export default async function plugin(bb: BbPluginApi) {
     return [
       `"${share.title}" (${share.mode} · ${share.tunnelMode})`,
       `  URL:  ${share.publicUrl}`,
-      share.accessCode
-        ? `  Code: ${share.accessCode}  (shown once; it is not stored)`
-        : "  Code: hidden. Run `bb session-share rotate` for a new one.",
+      ...(share.access === "invite"
+        ? ["  Access: one personal invite link per guest. Run `bb session-share guest --name <name>` to add one."]
+        : [share.accessCode
+          ? `  Code: ${share.accessCode}  (shown once; it is not stored)`
+          : "  Code: hidden. Run `bb session-share rotate` for a new one."]),
       ...locked,
       `  ${share.ready ? "Ready" : "Restoring…"} · ${expiry}`,
+      ...guests.map((guest) =>
+        `  Guest: ${guest.name} (${guest.role}) · ${guest.redeemedAt ? "joined" : "link not opened yet"}`),
     ].join("\n");
   }
 
   bb.cli.register({
     name: "session-share",
-    summary: "Create and manage shareable, password-protected links to a bb session",
+    summary: "Create and manage private links to a bb session, one invite per guest",
     commands: [
       {
         name: "start",
-        summary: "Start a share for a thread; prints its public URL and access code.",
+        summary: "Start a share for a thread; prints its public URL. Add guests to get links.",
         usage: "bb session-share start [<thread-id>] [--minutes N|0] [--mode view|review] [--tunnel quick|custom]",
       },
       { name: "list", summary: "List stored shares with their URLs.", usage: "bb session-share list" },
-      { name: "status", summary: "Show the stored share for a thread, if any.", usage: "bb session-share status [<thread-id>]" },
+      { name: "status", summary: "Show the stored share for a thread and its guests.", usage: "bb session-share status [<thread-id>]" },
+      {
+        name: "guest",
+        summary: "Add a named guest; prints a one-time invite link for that guest only.",
+        usage: "bb session-share guest [<thread-id>] --name <name> [--role viewer|reviewer]",
+      },
       {
         name: "rotate",
-        summary: "Replace a live share's access code; prints the new code once and signs out its guests.",
+        summary: "Old password shares only: replace the access code; prints it once and signs out its guests.",
         usage: "bb session-share rotate [<thread-id>]",
       },
       { name: "stop", summary: "Revoke the stored share for a thread.", usage: "bb session-share stop [<thread-id>]" },
@@ -1777,17 +1832,19 @@ export default async function plugin(bb: BbPluginApi) {
         }
       }
       const help = [
-        "Session Share: shareable, password-protected links to a bb session",
+        "Session Share: private links to a bb session, one invite per guest",
         "",
         "Usage:",
         "  bb session-share start [<thread-id>] [--minutes N|0] [--mode view|review] [--tunnel quick|custom]",
         "  bb session-share list",
         "  bb session-share status [<thread-id>]",
+        "  bb session-share guest [<thread-id>] --name <name> [--role viewer|reviewer]",
         "  bb session-share rotate [<thread-id>]",
         "  bb session-share stop [<thread-id>]",
         "",
         "Thread id defaults to the current thread. Duration is 15–525600 minutes, or 0 for until revoked (default 60).",
-        "The access code is shown once, by start or rotate. It is stored only as a hash.",
+        "Each guest link works once and is shown once. Only its hash is stored. Role defaults to viewer.",
+        "Old password shares keep their code until v1.0.0; rotate shows a new code once.",
       ].join("\n");
       try {
         if (!command || command === "help" || command === "--help" || command === "-h") {
@@ -1811,7 +1868,7 @@ export default async function plugin(bb: BbPluginApi) {
         }
         if (command === "list") {
           const all = listKnownShares();
-          return { exitCode: 0, stdout: all.length ? all.map(describeShare).join("\n\n") : "No stored shares." };
+          return { exitCode: 0, stdout: all.length ? all.map((share) => describeShare(share)).join("\n\n") : "No stored shares." };
         }
         if (command === "status") {
           const threadId = positionals[0] ?? ctx.threadId;
@@ -1821,7 +1878,25 @@ export default async function plugin(bb: BbPluginApi) {
             persisted && persistentShareIsCurrent(persisted)
               ? persistentShareStatus(persisted)
               : null;
-          return { exitCode: 0, stdout: status ? describeShare(status) : "No stored share for that thread." };
+          return {
+            exitCode: 0,
+            stdout: status ? describeShare(status, listGuests(status.id)) : "No stored share for that thread.",
+          };
+        }
+        if (command === "guest") {
+          const threadId = positionals[0] ?? ctx.threadId;
+          if (!threadId) return { exitCode: 1, stderr: "No thread id." };
+          const name = (flags.name ?? "").trim();
+          if (!name || name.length > 60) return { exitCode: 1, stderr: "Pass --name with 1 to 60 characters." };
+          const role = guestRoleSchema.safeParse(flags.role ?? "viewer");
+          if (!role.success) return { exitCode: 1, stderr: "--role must be viewer or reviewer." };
+          const shareId = shareIdForThread(threadId);
+          if (!shareId) return { exitCode: 1, stderr: "No stored share for that thread." };
+          const { guest, link } = addGuest({ shareId, name, role: role.data });
+          return {
+            exitCode: 0,
+            stdout: `Guest added: ${guest.name} (${guest.role})\n  Link: ${link}\n  The link works once and is shown once. Send it only to ${guest.name}.`,
+          };
         }
         if (command === "rotate") {
           const threadId = positionals[0] ?? ctx.threadId;
@@ -1890,7 +1965,6 @@ export default async function plugin(bb: BbPluginApi) {
 
   bb.onDispose(async () => {
     if (scrubTimer) clearTimeout(scrubTimer);
-    disposed = true;
     disposed = true;
     if (revokeTimer) clearTimeout(revokeTimer);
     revokeTimer = null;

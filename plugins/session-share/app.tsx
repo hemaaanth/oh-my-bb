@@ -17,6 +17,7 @@ import { Icon } from "@/components/ui/icon";
 import { cn } from "@/lib/utils";
 import type {
   rpcContract,
+  ShareGuestStatus,
   ShareMode,
   ShareStatus,
   TunnelMode,
@@ -112,6 +113,110 @@ function CopyField({
           variant="ghost"
         >
           <Icon name="Copy" />
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+type GuestRole = ShareGuestStatus["role"];
+
+/** Named guests of an invite share. Each guest gets one link that works once. */
+function GuestsSection({
+  shareId,
+  reviewEnabled,
+  announce,
+}: {
+  shareId: string;
+  reviewEnabled: boolean;
+  announce(text: string, isError?: boolean): void;
+}) {
+  const rpc = useRpc<typeof rpcContract>();
+  const [guests, setGuests] = useState<ShareGuestStatus[]>([]);
+  const [name, setName] = useState("");
+  const [role, setRole] = useState<GuestRole>("viewer");
+  const [adding, setAdding] = useState(false);
+  // The server stores only a hash of the secret, so the link lives here until the dialog closes.
+  const [shownLink, setShownLink] = useState<{ name: string; link: string } | null>(null);
+
+  async function load() {
+    const result = await rpc.call("guests", { shareId });
+    setGuests(result.guests);
+  }
+  useEffect(() => {
+    void load().catch(() => undefined);
+  }, [shareId]);
+  useShareSignals(() => void load().catch(() => undefined));
+
+  async function add() {
+    const trimmed = name.trim();
+    if (adding || !trimmed) return;
+    setAdding(true);
+    announce("");
+    try {
+      const result = await rpc.call("addGuest", { shareId, name: trimmed, role });
+      setShownLink({ name: result.guest.name, link: result.link });
+      setName("");
+      await load();
+    } catch (error) {
+      announce(error instanceof Error ? error.message : String(error), true);
+    } finally {
+      setAdding(false);
+    }
+  }
+
+  return (
+    <div className="space-y-3">
+      <span className="text-xs font-medium text-muted-foreground">Guests</span>
+      {guests.length > 0 && (
+        <ul className="space-y-1 text-xs">
+          {guests.map((guest) => (
+            <li className="flex items-center gap-2" key={guest.id}>
+              <span className="min-w-0 flex-1 truncate text-foreground">{guest.name}</span>
+              <span className="text-muted-foreground">{guest.role === "reviewer" ? "Reviewer" : "Viewer"}</span>
+              <span className="text-muted-foreground">· {guest.redeemedAt ? "Joined" : "Link not used"}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+      {shownLink && (
+        <div className="space-y-1.5">
+          <CopyField
+            label={`Link for ${shownLink.name}`}
+            onCopied={() => announce("Invite link copied.")}
+            onCopyFailed={() => announce("Could not copy the invite link.", true)}
+            value={shownLink.link}
+          />
+          <p className="text-xs text-muted-foreground">
+            Copy it now. It is shown once and works for one person once.
+          </p>
+        </div>
+      )}
+      <div className="flex items-center gap-2">
+        <input
+          aria-label="Guest name"
+          className="h-9 min-w-0 flex-1 rounded-md border border-input bg-transparent px-3 text-sm text-foreground outline-none placeholder:text-muted-foreground focus:ring-1 focus:ring-ring"
+          disabled={adding}
+          maxLength={60}
+          onChange={(event) => setName(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Enter") {
+              event.preventDefault();
+              void add();
+            }
+          }}
+          placeholder="Guest name"
+          value={name}
+        />
+        {reviewEnabled && (
+          <div className="grid shrink-0 grid-cols-2 gap-1 rounded-md border border-border bg-muted/20 p-1">
+            <ChoiceButton active={role === "viewer"} disabled={adding} label="Viewer" onClick={() => setRole("viewer")} />
+            <ChoiceButton active={role === "reviewer"} disabled={adding} label="Reviewer" onClick={() => setRole("reviewer")} />
+          </div>
+        )}
+        <Button disabled={adding || !name.trim()} onClick={() => void add()} type="button" variant="outline">
+          <Icon name="Plus" />
+          Add
         </Button>
       </div>
     </div>
@@ -273,9 +378,8 @@ function SessionSharePanel({ threadId }: { threadId: string }) {
         tunnelMode,
       });
       setShare(result.share);
-      if (result.share.accessCode) setShownCode({ shareId: result.share.id, code: result.share.accessCode });
       announce(
-        result.share.ready ? "Public viewer is ready." : "Publishing DNS…",
+        result.share.ready ? "Public viewer is ready. Add a guest to get a link." : "Publishing DNS…",
       );
     } catch (error) {
       announce(error instanceof Error ? error.message : String(error), true);
@@ -342,7 +446,7 @@ function SessionSharePanel({ threadId }: { threadId: string }) {
   if (share) {
     const remainingLabel = expiryLabel(share.expiresAt);
     const code = shownCode?.shareId === share.id ? shownCode.code : null;
-    const locked = share.lockedUntil !== null && share.lockedUntil > Date.now();
+    const locked = share.access === "password" && share.lockedUntil !== null && share.lockedUntil > Date.now();
     return (
       <>
       <div className="min-h-0 space-y-5 overflow-y-auto p-4">
@@ -372,7 +476,9 @@ function SessionSharePanel({ threadId }: { threadId: string }) {
             onCopyFailed={() => announce("Could not copy the link.", true)}
             value={share.publicUrl}
           />
-          {code ? (
+          {share.access === "invite" ? (
+            <GuestsSection announce={announce} reviewEnabled={share.mode === "review"} shareId={share.id} />
+          ) : code ? (
             <div className="space-y-1.5">
               <CopyField
                 label="Access code"
@@ -413,10 +519,12 @@ function SessionSharePanel({ threadId }: { threadId: string }) {
             Open viewer
             <Icon name="ExternalLink" />
           </Button>
-          <Button disabled={busy} onClick={() => void rotate()} type="button" variant="outline">
-            <Icon name="RotateCcw" />
-            Rotate code
-          </Button>
+          {share.access === "password" && (
+            <Button disabled={busy} onClick={() => void rotate()} type="button" variant="outline">
+              <Icon name="RotateCcw" />
+              Rotate code
+            </Button>
+          )}
           <RevokeConfirmation title={share.title} onConfirm={stop}>
             <Button aria-label="Revoke" className="text-destructive hover:text-destructive" disabled={busy} size="icon" type="button" variant="ghost">
               <ActivityMotion motion="spin" active={busy} icon={busy ? "Loading" : "CircleX"} className="size-4" aria-hidden />

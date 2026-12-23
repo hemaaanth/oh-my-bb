@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { randomBytes, scrypt, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, scrypt, timingSafeEqual } from "node:crypto";
 import { promisify } from "node:util";
 import {
   GUEST_CONTENT_SECURITY_POLICY,
@@ -16,12 +16,16 @@ import {
 import type { ShareStatus } from "./contract.js";
 import { PREVIEW_ERROR_HEADERS, preparedPreviewSchema, PREVIEW_MAX_BYTES } from "./preview-contract.js";
 import type { GuestRow } from "./guest-review-contract.js";
+import { guestCan, pinpointPermissions, type GuestAction, type GuestRole } from "./guest-role.js";
 
 const COOKIE_NAME = "bb_session_share";
 const MAX_BODY_BYTES = 64 * 1024;
 const UNLOCK_BODY_BYTES = 1024;
 const UNLOCK_BODY_TIMEOUT_MS = 10_000;
+/** A password session. The guest can type the code again. */
 const SESSION_TTL_MS = 4 * 60 * 60 * 1_000;
+/** An invite session. The link works once, so the session must last. */
+export const INVITE_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1_000;
 const ATTEMPT_WINDOW_MS = 10 * 60 * 1_000;
 const MAX_ATTEMPTS = 12;
 // A share locks after this many wrong codes in one attempt window, from any
@@ -29,12 +33,13 @@ const MAX_ATTEMPTS = 12;
 const SHARE_LOCK_THRESHOLD = 30;
 const SHARE_LOCK_MS = 15 * 60 * 1_000;
 const MAX_SESSIONS = 2_000;
-const MAX_ATTEMPT_BUCKETS = 10_000;
 const MAX_SCREENSHOT_RECEIPTS = 50;
 const MAX_GUEST_SHARES = 200;
 const LOCKED_MESSAGE =
   "This link is locked after too many wrong codes. Ask the owner for a new code.";
 const unlockBodySchema = z.object({ accessCode: z.string().catch("") });
+const redeemBodySchema = z.object({ invite: z.string().min(1).max(128) });
+const INVITE_FAILED_MESSAGE = "This invite link was already used or is not valid. Ask the owner for a new link.";
 const navigationBodySchema = z.object({ url: z.string().url() }).strict();
 const feedbackBodySchema = z.object({
   comment: z.string().max(4_000).optional(),
@@ -147,8 +152,9 @@ export type StillAllowed = () => boolean;
 
 export interface GuestShareRegistration {
   id: string;
+  /** Only old password shares have a code. Invite-only shares have neither. */
   accessCode?: string;
-  accessCredentials?: GuestAccessCredentials;
+  accessCredentials?: GuestAccessCredentials | null;
   expiresAt: number | null;
   reviewEnabled: boolean;
   previewUrl?: string | null;
@@ -175,6 +181,70 @@ export interface GuestShareRegistration {
   proxyRequest?(request: GuestProxyRequest): Promise<GuestProxyResponse>;
 }
 
+/** A signed-in guest, as the store keeps it. Tokens are stored only as hashes. */
+export interface StoredGuestSession {
+  tokenHash: Buffer;
+  shareId: string;
+  /** Null for a password guest of an old share. */
+  guestId: string | null;
+  name: string;
+  role: GuestRole;
+  participantRef: string;
+  expiresAt: number;
+}
+
+export interface AttemptState {
+  count: number;
+  resetsAt: number;
+  lockedUntil: number;
+}
+
+/**
+ * Durable guest sessions and wrong-code counters, so both survive a restart.
+ * Every method may throw. The guest server then fails closed.
+ */
+export interface GuestStore {
+  createSession(session: {
+    tokenHash: Buffer;
+    proxyHash: Buffer;
+    shareId: string;
+    participantRef: string;
+    expiresAt: number;
+  }, now: number): void;
+  /** Spends the invite and creates the session in one step. False when already spent or unknown. */
+  redeemInvite(input: {
+    shareId: string;
+    inviteHash: Buffer;
+    tokenHash: Buffer;
+    proxyHash: Buffer;
+    expiresAt: number;
+  }, now: number): boolean;
+  findSession(by: "token" | "proxy", hash: Buffer, now: number): StoredGuestSession | null;
+  /** Ends every session and counter of the share. */
+  endShareSessions(shareId: string): void;
+  getAttempts(shareId: string, client: string): AttemptState | null;
+  saveAttempts(shareId: string, client: string, state: AttemptState, now: number): void;
+  clearAttempts(shareId: string, client: string): void;
+}
+
+/** The counter row that holds the share-wide lock. */
+const SHARE_CLIENT = "*";
+
+export function hashSecret(value: string): Buffer {
+  return createHash("sha256").update(value).digest();
+}
+
+/** The csrf and proxy tokens come from the cookie token, so only its hash is stored. */
+function sessionKeys(token: string) {
+  const proxyToken = hashSecret(`proxy:${token}`).toString("base64url");
+  return {
+    tokenHash: hashSecret(token),
+    csrfToken: hashSecret(`csrf:${token}`).toString("base64url"),
+    proxyToken,
+    proxyHash: hashSecret(proxyToken),
+  };
+}
+
 interface GuestServerOptions {
   /**
    * The tunnel listener's port. cloudflared sends guest traffic here. Only
@@ -184,6 +254,7 @@ interface GuestServerOptions {
    */
   port: number;
   log(message: string): void;
+  store: GuestStore;
   /** Called once when a share locks after too many wrong codes. */
   onLockout?(shareId: string, lockedUntil: number): void;
   /** How long an unlock body may take to arrive. Tests shorten it. */
@@ -191,8 +262,8 @@ interface GuestServerOptions {
 }
 
 interface RegisteredGuestShare extends GuestShareRegistration {
-  accessCodeSalt: Buffer;
-  accessCodeHash: Buffer;
+  /** Null for an invite-only share. */
+  credentials: GuestAccessCredentials | null;
   /** Wrong codes confirmed by the hash check in this window. */
   failedAttempts: number;
   /** Unlock checks still running. They count toward the burst limit only. */
@@ -201,18 +272,9 @@ interface RegisteredGuestShare extends GuestShareRegistration {
   lockedUntil: number;
 }
 
-interface GuestSession {
-  shareId: string;
+interface GuestSession extends StoredGuestSession {
   csrfToken: string;
   proxyToken: string;
-  expiresAt: number;
-  participantRef: string;
-  screenshotReceipts: Map<string, ScreenshotReceipt>;
-}
-
-interface AttemptBucket {
-  count: number;
-  resetsAt: number;
 }
 
 export interface GuestServerHandle {
@@ -220,9 +282,10 @@ export interface GuestServerHandle {
   localUrl: string;
   /** Tunnel listener. Point cloudflared here, and nothing else. */
   tunnelUrl: string;
+  /** Returns the hashed code, or null for an invite-only share. */
   addShare(
     registration: GuestShareRegistration,
-  ): Promise<GuestAccessCredentials>;
+  ): Promise<GuestAccessCredentials | null>;
   /**
    * Replace a share's access credentials. Ends its guest sessions and clears
    * any lockout. Returns false when the share is not registered.
@@ -232,6 +295,8 @@ export interface GuestServerHandle {
     credentials: GuestAccessCredentials,
   ): boolean;
   removeShare(shareId: string): void;
+  /** When the share's lock ends, or null when it is not locked. */
+  lockedUntil(shareId: string): number | null;
   close(): Promise<void>;
 }
 
@@ -442,9 +507,9 @@ export async function createGuestServer(
   options: GuestServerOptions,
 ): Promise<GuestServerHandle> {
   const shares = new Map<string, RegisteredGuestShare>();
-  const sessions = new Map<string, GuestSession>();
-  const proxySessions = new Map<string, GuestSession>();
-  const attempts = new Map<string, AttemptBucket>();
+  const { store } = options;
+  // Short-lived upload receipts stay in memory, keyed by session token hash.
+  const receipts = new Map<string, { shareId: string; byCapture: Map<string, ScreenshotReceipt> }>();
   let localPort = 0;
   let openGraphImage: Promise<Buffer> | null = null;
 
@@ -457,18 +522,59 @@ export async function createGuestServer(
     return hosts;
   }
 
-  function dropSession(token: string, session: GuestSession): void {
-    sessions.delete(token);
-    proxySessions.delete(session.proxyToken);
+  function dropReceipts(shareId: string): void {
+    for (const [key, entry] of receipts) {
+      if (entry.shareId === shareId) receipts.delete(key);
+    }
   }
 
-  function dropShareAccess(shareId: string): void {
-    for (const [token, session] of sessions) {
-      if (session.shareId === shareId) dropSession(token, session);
+  function receiptsFor(session: GuestSession): Map<string, ScreenshotReceipt> {
+    const key = session.tokenHash.toString("hex");
+    let entry = receipts.get(key);
+    if (!entry) {
+      entry = { shareId: session.shareId, byCapture: new Map() };
+      receipts.set(key, entry);
+      capMap(receipts, MAX_SESSIONS);
     }
-    for (const key of attempts.keys()) {
-      if (key.startsWith(`${shareId}:`)) attempts.delete(key);
+    return entry.byCapture;
+  }
+
+  /** The session for this hash, or null. A store error counts as no session. */
+  function liveSession(by: "token" | "proxy", hash: Buffer, shareId: string): boolean {
+    try {
+      return store.findSession(by, hash, Date.now())?.shareId === shareId;
+    } catch {
+      return false;
     }
+  }
+
+  function saveShareLock(share: RegisteredGuestShare, now: number): void {
+    store.saveAttempts(share.id, SHARE_CLIENT, {
+      count: share.failedAttempts,
+      resetsAt: share.failuresResetAt,
+      lockedUntil: share.lockedUntil,
+    }, now);
+  }
+
+  function setSessionCookie(response: ServerResponse, shareId: string, token: string, expiresAt: number, now: number): void {
+    // Strict: the page loads as a shell and checks the session with a
+    // same-origin call, so a link opened from another site still works.
+    response.setHeader(
+      "set-cookie",
+      `${COOKIE_NAME}=${encodeURIComponent(token)}; Path=/s/${encodeURIComponent(shareId)}/; HttpOnly; Secure; SameSite=Strict; Max-Age=${Math.max(1, Math.floor((expiresAt - now) / 1_000))}`,
+    );
+  }
+
+  /** Per-client counter for unlock and redeem. Returns null when the client is over the limit. */
+  function countAttempt(shareId: string, client: string, now: number): AttemptState | null {
+    const current = store.getAttempts(shareId, client);
+    const bucket = current && current.resetsAt > now
+      ? current
+      : { count: 0, resetsAt: now + ATTEMPT_WINDOW_MS, lockedUntil: 0 };
+    if (bucket.count >= MAX_ATTEMPTS) return null;
+    bucket.count += 1;
+    store.saveAttempts(shareId, client, bucket, now);
+    return bucket;
   }
 
   const handle = (listener: Listener) => async (request: IncomingMessage, response: ServerResponse) => {
@@ -545,16 +651,13 @@ export async function createGuestServer(
         return;
       }
       const token = requestCookie(request);
-      let session = token ? sessions.get(token) : undefined;
-      if (
-        session &&
-        (session.shareId !== shareId || session.expiresAt <= now)
-      ) {
-        dropSession(token!, session);
-        session = undefined;
-      } else if (token && !session) {
-        sessions.delete(token);
-      }
+      const keys = token ? sessionKeys(token) : null;
+      const found = keys ? store.findSession("token", keys.tokenHash, now) : null;
+      const session: GuestSession | undefined = found && found.shareId === shareId
+        ? { ...found, csrfToken: keys!.csrfToken, proxyToken: keys!.proxyToken }
+        : undefined;
+      const can = (action: GuestAction) =>
+        session !== undefined && guestCan(session.role, action, share.reviewEnabled);
       // Rotate and revoke can land while a request waits. Check again after
       // every await, and right before every queued write.
       const shareLive = (at: number) =>
@@ -564,7 +667,8 @@ export async function createGuestServer(
       const bind = (allowed: StillAllowed) => share.bindGuestRequest?.(allowed) ?? allowed;
       const stillAllowed = bind(() => {
         const at = Date.now();
-        return shareLive(at) && session !== undefined && sessions.get(token!) === session && session.expiresAt > at;
+        return shareLive(at) && session !== undefined && session.expiresAt > at &&
+          liveSession("token", session.tokenHash, shareId);
       });
 
       if (isPublicRead(request) && route === "") {
@@ -573,11 +677,9 @@ export async function createGuestServer(
         response.setHeader("content-type", "text/html; charset=utf-8");
         const publicOrigin = access.origin;
         const imageUrl = `${publicOrigin}/s/${encodeURIComponent(shareId)}/og.png`;
-        const html = renderGuestPage(
-          Boolean(session),
-          share.reviewEnabled,
-          imageUrl,
-        );
+        // Always a plain shell. The page checks the session with a
+        // same-origin call, which carries the SameSite=Strict cookie.
+        const html = renderGuestPage(share.reviewEnabled, imageUrl);
         response.setHeader("content-length", Buffer.byteLength(html));
         response.end(request.method === "HEAD" ? undefined : html);
         return;
@@ -604,28 +706,57 @@ export async function createGuestServer(
         return;
       }
 
+      // The stored counter key. The raw address is never stored.
+      const client = hashSecret(`client:${access.client}`).toString("hex");
+
+      if (request.method === "POST" && route === "api/redeem") {
+        if (!countAttempt(shareId, client, now)) {
+          sendJson(response, 429, { error: "Too many attempts. Try again later." });
+          return;
+        }
+        const body = redeemBodySchema.parse(await readJson(
+          request,
+          UNLOCK_BODY_BYTES,
+          options.unlockBodyTimeoutMs ?? UNLOCK_BODY_TIMEOUT_MS,
+        ));
+        const redeemedAt = Date.now();
+        if (!shareLive(redeemedAt)) {
+          sendJson(response, 410, { error: "This shared session is unavailable." });
+          return;
+        }
+        const newToken = randomBytes(32).toString("base64url");
+        const newKeys = sessionKeys(newToken);
+        const expiresAt = Math.min(share.expiresAt ?? Number.POSITIVE_INFINITY, redeemedAt + INVITE_SESSION_TTL_MS);
+        const redeemed = store.redeemInvite({
+          shareId,
+          inviteHash: hashSecret(body.invite),
+          tokenHash: newKeys.tokenHash,
+          proxyHash: newKeys.proxyHash,
+          expiresAt,
+        }, redeemedAt);
+        if (!redeemed) {
+          sendJson(response, 401, { error: INVITE_FAILED_MESSAGE });
+          return;
+        }
+        store.clearAttempts(shareId, client);
+        setSessionCookie(response, shareId, newToken, expiresAt, redeemedAt);
+        sendJson(response, 200, { ok: true });
+        return;
+      }
+
       if (request.method === "POST" && route === "api/unlock") {
+        if (!share.credentials) {
+          sendJson(response, 403, { error: "This share uses personal invite links. Ask the owner for one." });
+          return;
+        }
         if (share.lockedUntil > now) {
           sendJson(response, 429, { error: LOCKED_MESSAGE });
           return;
         }
-        const attemptKey = `${shareId}:${access.client}`;
-        const currentBucket = attempts.get(attemptKey);
-        const bucket =
-          currentBucket && currentBucket.resetsAt > now
-            ? currentBucket
-            : { count: 0, resetsAt: now + ATTEMPT_WINDOW_MS };
-        if (bucket.count >= MAX_ATTEMPTS) {
+        if (!countAttempt(shareId, client, now)) {
           sendJson(response, 429, { error: "Too many attempts. Try again later." });
           return;
         }
-        bucket.count += 1;
-        // Always store the bucket. An expired one is replaced, not kept.
-        attempts.set(attemptKey, bucket);
-        for (const [key, expiredBucket] of attempts) {
-          if (expiredBucket.resetsAt <= now) attempts.delete(key);
-        }
-        capMap(attempts, MAX_ATTEMPT_BUCKETS);
         // Read the small body first. A slow sender must not hold a check slot.
         const body = unlockBodySchema.parse(await readJson(
           request,
@@ -653,14 +784,14 @@ export async function createGuestServer(
         }
         share.pendingChecks += 1;
         let correct = false;
-        const credentials = { salt: share.accessCodeSalt, hash: share.accessCodeHash };
+        const credentials = share.credentials;
         try {
           correct = await verifyAccessCode(body.accessCode, credentials.salt, credentials.hash);
         } finally {
           share.pendingChecks -= 1;
         }
         // A rotate during the check makes the result stale. Count nothing.
-        const rotated = share.accessCodeHash !== credentials.hash;
+        const rotated = share.credentials !== credentials;
         if (!correct && !rotated && shares.get(shareId) === share) {
           const checkedAt = Date.now();
           if (share.failuresResetAt <= checkedAt) {
@@ -674,6 +805,8 @@ export async function createGuestServer(
             options.log(`share ${shareId} locked after repeated wrong access codes`);
             options.onLockout?.(shareId, share.lockedUntil);
           }
+          // The lock and count survive a restart.
+          saveShareLock(share, checkedAt);
         }
         if (!correct || rotated) {
           sendJson(response, 401, { error: "Incorrect access code." });
@@ -688,32 +821,22 @@ export async function createGuestServer(
           sendJson(response, 410, { error: "This shared session is unavailable." });
           return;
         }
-        for (const [expiredToken, expiredSession] of sessions) {
-          if (expiredSession.expiresAt <= now) dropSession(expiredToken, expiredSession);
-        }
-        attempts.delete(attemptKey);
-        const token = randomBytes(32).toString("base64url");
+        const createdAt = Date.now();
+        store.clearAttempts(shareId, client);
+        const newToken = randomBytes(32).toString("base64url");
+        const newKeys = sessionKeys(newToken);
         const sessionExpiresAt = Math.min(
           share.expiresAt ?? Number.POSITIVE_INFINITY,
-          now + SESSION_TTL_MS,
+          createdAt + SESSION_TTL_MS,
         );
-        const session: GuestSession = {
+        store.createSession({
+          tokenHash: newKeys.tokenHash,
+          proxyHash: newKeys.proxyHash,
           shareId,
-          csrfToken: randomBytes(24).toString("base64url"),
-          proxyToken: randomBytes(32).toString("base64url"),
-          expiresAt: sessionExpiresAt,
           participantRef: randomBytes(32).toString("hex"),
-          screenshotReceipts: new Map(),
-        };
-        sessions.set(token, session);
-        proxySessions.set(session.proxyToken, session);
-        capMap(sessions, MAX_SESSIONS, (_token, evicted) => {
-          proxySessions.delete(evicted.proxyToken);
-        });
-        response.setHeader(
-          "set-cookie",
-          `${COOKIE_NAME}=${encodeURIComponent(token)}; Path=/s/${encodeURIComponent(shareId)}/; HttpOnly; Secure; SameSite=Lax; Max-Age=${Math.max(1, Math.floor((sessionExpiresAt - now) / 1_000))}`,
-        );
+          expiresAt: sessionExpiresAt,
+        }, createdAt);
+        setSessionCookie(response, shareId, newToken, sessionExpiresAt, createdAt);
         sendJson(response, 200, { ok: true });
         return;
       }
@@ -722,17 +845,18 @@ export async function createGuestServer(
       const resource = route.match(/^preview\/([A-Za-z0-9_-]+)(\/.*)$/);
       if (bootstrap || resource) {
         const proxyToken = (bootstrap ?? resource)![1]!;
-        const proxySession = proxySessions.get(proxyToken);
+        const proxyHash = hashSecret(proxyToken);
+        const proxySession = store.findSession("proxy", proxyHash, now);
         const proxyStillAllowed = bind(() => {
           const at = Date.now();
-          return shareLive(at) && proxySession !== undefined && proxySessions.get(proxyToken) === proxySession && proxySession.expiresAt > at;
+          return shareLive(at) && proxySession !== null && proxySession.expiresAt > at &&
+            liveSession("proxy", proxyHash, shareId);
         });
-        if (!proxySession || proxySession.shareId !== shareId || proxySession.expiresAt <= now) {
-          if (proxySession) proxySessions.delete(proxyToken);
+        if (!proxySession || proxySession.shareId !== shareId) {
           sendJson(response, 401, { error: "Shared preview access expired." });
           return;
         }
-        if (!share.reviewEnabled || !share.proxyRequest || !share.previewUrl) {
+        if (!guestCan(proxySession.role, "preview", share.reviewEnabled) || !share.proxyRequest || !share.previewUrl) {
           sendJson(response, 404, { error: "Shared preview is unavailable." });
           return;
         }
@@ -781,7 +905,10 @@ export async function createGuestServer(
       }
 
       if (!session) {
-        sendJson(response, 401, { error: "Access code required." });
+        // The page uses `access` to show the code form or ask for a new link.
+        sendJson(response, 401, share.credentials
+          ? { error: "Access code required.", access: "password" }
+          : { error: "Open your personal invite link.", access: "invite" });
         return;
       }
       if (
@@ -789,7 +916,7 @@ export async function createGuestServer(
         route === "api/navigation" &&
         share.navigate
       ) {
-        if (!share.reviewEnabled) {
+        if (!can("navigate")) {
           sendJson(response, 403, {
             error: "Navigation is disabled for this link.",
           });
@@ -818,6 +945,10 @@ export async function createGuestServer(
           sendJson(response, 400, { error: "Invalid screenshot request." });
           return;
         }
+        if (!can("screenshot")) {
+          sendJson(response, 403, { error: "This guest cannot do that." });
+          return;
+        }
         const shot = await share.loadScreenshot({ id, kind }, session.participantRef, stillAllowed);
         if (!stillAllowed()) throw new GuestAccessEndedError();
         sendJson(response, 200, { shot });
@@ -831,19 +962,25 @@ export async function createGuestServer(
           ...state,
           expiresIn: formatExpiryLabel(state.share.expiresAt, now),
           csrfToken: session.csrfToken,
-          proxyToken: session.proxyToken,
+          proxyToken: can("preview") ? session.proxyToken : null,
+          guest: {
+            name: session.name,
+            role: session.role,
+            permissions: pinpointPermissions(session.role, share.reviewEnabled),
+          },
         });
         return;
       }
 
       if (request.method === "POST" && route === "api/preview-screenshot-upload") {
-        if (!share.reviewEnabled || !share.uploadScreenshot || request.headers["x-share-csrf"] !== session.csrfToken) {
+        if (!can("capture") || !share.uploadScreenshot || request.headers["x-share-csrf"] !== session.csrfToken) {
           sendJson(response, 403, { error: "Invalid screenshot session." });
           return;
         }
         const body = screenshotUploadSchema.parse(JSON.parse((await readBody(request, 2 * 1024 * 1024 + 4_096)).toString("utf8")));
-        const receipt = session.screenshotReceipts.get(body.clientId);
-        if (receipt && receipt.expiresAt <= Date.now()) session.screenshotReceipts.delete(body.clientId);
+        const sessionReceipts = receiptsFor(session);
+        const receipt = sessionReceipts.get(body.clientId);
+        if (receipt && receipt.expiresAt <= Date.now()) sessionReceipts.delete(body.clientId);
         const pageUrl = new URL(body.url);
         pageUrl.hash = "";
         if (!stillAllowed() || !receipt || receipt.expiresAt <= Date.now() || receipt.pageUrl !== pageUrl.href) {
@@ -878,6 +1015,10 @@ export async function createGuestServer(
           return;
         }
         const body = feedbackBodySchema.parse(await readJson(request));
+        if (!can(body.intent?.action ?? "capture")) {
+          sendJson(response, 403, { error: "This guest cannot do that." });
+          return;
+        }
         const pinpointPayload = body.pinpoint ?? null;
         const pinpointComment =
           pinpointPayload && typeof pinpointPayload.comment === "string"
@@ -903,18 +1044,19 @@ export async function createGuestServer(
         }, session.participantRef, stillAllowed);
         if (!stillAllowed()) throw new GuestAccessEndedError();
         if (capture?.screenshotUpload) {
-          for (const [id, receipt] of session.screenshotReceipts) {
-            if (receipt.expiresAt <= Date.now()) session.screenshotReceipts.delete(id);
+          const sessionReceipts = receiptsFor(session);
+          for (const [id, receipt] of sessionReceipts) {
+            if (receipt.expiresAt <= Date.now()) sessionReceipts.delete(id);
           }
           const pageUrl = new URL(capture.pageUrl);
           pageUrl.hash = "";
-          session.screenshotReceipts.set(capture.captureId, {
+          sessionReceipts.set(capture.captureId, {
             token: capture.screenshotUpload.token,
             expiresAt: Math.min(capture.screenshotUpload.expiresAt, Date.now() + 60_000, session.expiresAt),
             pageUrl: pageUrl.href,
             kinds: new Set(),
           });
-          capMap(session.screenshotReceipts, MAX_SCREENSHOT_RECEIPTS);
+          capMap(sessionReceipts, MAX_SCREENSHOT_RECEIPTS);
         }
         sendJson(response, 200, { ok: true, ...(capture ? { capture: { captureId: capture.captureId } } : {}) });
         return;
@@ -987,42 +1129,44 @@ export async function createGuestServer(
         (registration.accessCode
           ? await hashAccessCode(registration.accessCode)
           : null);
-      if (!credentials) {
-        throw new Error("Shared session access credentials are missing");
-      }
       openGraphImage ??= renderOpenGraphImage();
       await openGraphImage;
+      // A lock from before a restart still holds.
+      const lock = credentials ? store.getAttempts(registration.id, SHARE_CLIENT) : null;
       shares.set(registration.id, {
         ...registration,
-        accessCodeSalt: credentials.salt,
-        accessCodeHash: credentials.hash,
-        failedAttempts: 0,
+        credentials,
+        failedAttempts: lock?.count ?? 0,
         pendingChecks: 0,
-        failuresResetAt: 0,
-        lockedUntil: 0,
+        failuresResetAt: lock?.resetsAt ?? 0,
+        lockedUntil: lock?.lockedUntil ?? 0,
       });
       return credentials;
     },
     replaceAccessCredentials(shareId, credentials) {
       const share = shares.get(shareId);
       if (!share) return false;
-      share.accessCodeSalt = credentials.salt;
-      share.accessCodeHash = credentials.hash;
+      share.credentials = credentials;
       share.failedAttempts = 0;
       share.failuresResetAt = 0;
       share.lockedUntil = 0;
-      dropShareAccess(shareId);
+      dropReceipts(shareId);
+      store.endShareSessions(shareId);
       return true;
     },
     removeShare(shareId) {
+      // Stored sessions stay until the share row is deleted. Without a
+      // registered share they open nothing.
       shares.delete(shareId);
-      dropShareAccess(shareId);
+      dropReceipts(shareId);
+    },
+    lockedUntil(shareId) {
+      const lockedUntil = shares.get(shareId)?.lockedUntil ?? 0;
+      return lockedUntil > Date.now() ? lockedUntil : null;
     },
     async close() {
       shares.clear();
-      sessions.clear();
-      proxySessions.clear();
-      attempts.clear();
+      receipts.clear();
       await Promise.all([stop(tunnelServer), stop(localServer)]);
     },
   };

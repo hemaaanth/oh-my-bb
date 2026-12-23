@@ -18,7 +18,7 @@ function makeShare(overrides: Partial<ShareStatus> = {}): ShareStatus {
   return {
     id: "share-1", threadId: "thread-1", title: "Shared review", mode: "view", tunnelMode: "quick",
     publicUrl: "https://share.example.test/session", localUrl: "http://127.0.0.1:3000",
-    previewUrl: null, ready: true, startedAt: Date.now(), expiresAt: null, lockedUntil: null, ...overrides,
+    previewUrl: null, ready: true, startedAt: Date.now(), expiresAt: null, lockedUntil: null, access: "invite", ...overrides,
   };
 }
 const configuration = { share: null, customHostname: "share.example.test", customConfigured: true, cloudflaredAvailable: true, pinpointTargetUrl: null };
@@ -45,8 +45,8 @@ describe("Session Share modal", () => {
 
   it("waits for settings and defaults to the active thread's Pinpoint review", async () => {
     const settings = Promise.withResolvers<typeof configuration>();
-    const start = vi.fn(() => ({ share: makeShare({ mode: "review", tunnelMode: "custom", accessCode: "ABC123" }) }));
-    const { app, slot } = await mount({ status: () => settings.promise, reviewTarget: () => ({ url: "https://app.example.test/" }), start });
+    const start = vi.fn(() => ({ share: makeShare({ mode: "review", tunnelMode: "custom" }) }));
+    const { app, slot } = await mount({ status: () => settings.promise, reviewTarget: () => ({ url: "https://app.example.test/" }), start, guests: () => ({ guests: [] }) });
     await openSharing(app);
     expect(slot.queryByRole("button", { name: "Start sharing" })).toBeNull();
     settings.resolve(configuration);
@@ -56,14 +56,17 @@ describe("Session Share modal", () => {
     await advance();
     expect(start.mock.calls).toHaveLength(1);
     expect(slot.inspection.rpcCalls.find(call => call.method === "start")?.input).toMatchObject({ threadId: "thread-1", mode: "review", tunnelMode: "custom" });
-    expect(slot.getByText("ABC123")).toBeTruthy();
+    // New shares have no access code. The owner adds guests instead.
+    expect(slot.getByRole("textbox", { name: "Guest name" })).toBeTruthy();
+    expect(slot.queryByRole("button", { name: "Rotate code" })).toBeNull();
   });
 
   it("keeps conversation sharing usable without Pinpoint or a custom domain", async () => {
     const { app, slot } = await mount({
       status: () => ({ ...configuration, customHostname: "", customConfigured: false }),
       reviewTarget: () => { throw new Error("Plugin not installed"); },
-      start: () => ({ share: makeShare({ accessCode: "ABC123" }) }),
+      start: () => ({ share: makeShare() }),
+      guests: () => ({ guests: [] }),
     });
     await openSharing(app);
     expect(slot.getByRole("button", { name: "Conversation" }).getAttribute("aria-pressed")).toBe("true");
@@ -83,7 +86,7 @@ describe("Session Share modal", () => {
 
   it("preserves an explicit conversation choice while Pinpoint finishes loading", async () => {
     const target = Promise.withResolvers<{ url: string | null }>();
-    const { app, slot } = await mount({ status: () => configuration, reviewTarget: () => target.promise, start: () => ({ share: makeShare({ accessCode: "ABC123" }) }) });
+    const { app, slot } = await mount({ status: () => configuration, reviewTarget: () => target.promise, start: () => ({ share: makeShare() }), guests: () => ({ guests: [] }) });
     await openSharing(app);
     fireEvent.click(slot.getByRole("button", { name: "Conversation" }));
     expect(slot.getByRole("button", { name: "Start sharing" }).hasAttribute("disabled")).toBe(false);
@@ -91,7 +94,7 @@ describe("Session Share modal", () => {
     await advance();
     target.resolve({ url: "https://app.example.test/" });
     await advance();
-    expect(slot.getByText("ABC123")).toBeTruthy();
+    expect(slot.getByRole("textbox", { name: "Guest name" })).toBeTruthy();
     expect(slot.inspection.rpcCalls.find(call => call.method === "start")?.input).toMatchObject({ mode: "view" });
   });
 
@@ -101,7 +104,7 @@ describe("Session Share modal", () => {
     await openSharing(app);
     expect(slot.queryByText("https://share.example.test/OTHER-THREAD")).toBeNull();
     expect(slot.getByText(share.publicUrl)).toBeTruthy();
-    expect(slot.getByText(/Hidden\. Rotate the code/)).toBeTruthy();
+    expect(slot.getByRole("textbox", { name: "Guest name" })).toBeTruthy();
     fireEvent.click(slot.getByRole("button", { name: "Open viewer" }));
     expect(slot.inspection.navigateCalls).toContainEqual({ method: "openUrl", url: share.publicUrl });
     expect(slot.inspection.rpcCalls.some(call => call.method === "reviewTarget")).toBe(false);
@@ -122,17 +125,17 @@ describe("Session Share modal", () => {
     const stale = Promise.withResolvers<typeof configuration>();
     const started = Promise.withResolvers<{ share: ShareStatus }>();
     let reads = 0;
-    const { app, slot } = await mount({ status: () => ++reads === 1 ? configuration : stale.promise, reviewTarget: () => ({ url: null }), start: () => started.promise });
+    const { app, slot } = await mount({ status: () => ++reads === 1 ? configuration : stale.promise, reviewTarget: () => ({ url: null }), start: () => started.promise, guests: () => ({ guests: [] }) });
     await openSharing(app);
     await slot.behavior.emitRealtime("session-share", { threadId: "thread-1" });
     const button = slot.getByRole("button", { name: "Start sharing" });
     fireEvent.click(button);
     fireEvent.click(button);
-    started.resolve({ share: makeShare({ accessCode: "ABC123" }) });
+    started.resolve({ share: makeShare() });
     await advance();
     stale.resolve(configuration);
     await advance();
-    expect(slot.getByText("ABC123")).toBeTruthy();
+    expect(slot.getByRole("textbox", { name: "Guest name" })).toBeTruthy();
     expect(slot.queryByRole("button", { name: "Start sharing" })).toBeNull();
     expect(slot.inspection.rpcCalls.filter(call => call.method === "start")).toHaveLength(1);
   });
@@ -156,33 +159,65 @@ describe("Session Share modal", () => {
     expect(slot.getByText("https://share.example.test/REPLACEMENT")).toBeTruthy();
   });
 
-  it("shows a new code once, keeps it through refreshes, and rotates it", async () => {
-    const rotate = vi.fn(() => ({ share: makeShare({ accessCode: "ROTATED-CODE" }) }));
-    let share: ShareStatus | null = null;
+  it("adds a named guest and shows the guest's link once", async () => {
+    let guests: Array<{ id: string; name: string; role: "viewer" | "reviewer"; createdAt: number; redeemedAt: number | null }> = [];
+    const addGuest = vi.fn((input: unknown) => {
+      const { name, role } = rpcContract.addGuest.input.parse(input);
+      const guest = { id: "guest-1", name, role, createdAt: 1, redeemedAt: null };
+      guests = [guest];
+      return { guest, link: "https://share.example.test/session#invite=SECRET-LINK" };
+    });
     const { app, slot } = await mount({
-      status: () => ({ ...configuration, share }),
-      reviewTarget: () => ({ url: null }),
-      start: () => { share = makeShare(); return { share: makeShare({ accessCode: "ABC123" }) }; },
+      status: () => ({ ...configuration, share: makeShare({ mode: "review" }) }),
+      guests: () => ({ guests }),
+      addGuest,
+    });
+    await openSharing(app);
+    expect(slot.queryByRole("button", { name: "Rotate code" })).toBeNull();
+    fireEvent.change(slot.getByRole("textbox", { name: "Guest name" }), { target: { value: "  Sam  " } });
+    fireEvent.click(slot.getByRole("button", { name: "Reviewer" }));
+    fireEvent.click(slot.getByRole("button", { name: "Add" }));
+    await advance();
+    expect(addGuest).toHaveBeenCalledWith({ shareId: "share-1", name: "Sam", role: "reviewer" });
+    expect(slot.getByText("https://share.example.test/session#invite=SECRET-LINK")).toBeTruthy();
+    expect(slot.getByText(/shown once and works for one person once/)).toBeTruthy();
+    expect(slot.getByText("Sam")).toBeTruthy();
+    expect(slot.getByText(/Link not used/)).toBeTruthy();
+  });
+
+  it("offers only the viewer role on a conversation share", async () => {
+    const addGuest = vi.fn(() => ({ guest: { id: "guest-1", name: "Ana", role: "viewer" as const, createdAt: 1, redeemedAt: null }, link: "https://share.example.test/session#invite=X" }));
+    const { app, slot } = await mount({ status: () => ({ ...configuration, share: makeShare() }), guests: () => ({ guests: [] }), addGuest });
+    await openSharing(app);
+    expect(slot.queryByRole("button", { name: "Reviewer" })).toBeNull();
+    fireEvent.change(slot.getByRole("textbox", { name: "Guest name" }), { target: { value: "Ana" } });
+    fireEvent.click(slot.getByRole("button", { name: "Add" }));
+    await advance();
+    expect(addGuest).toHaveBeenCalledWith({ shareId: "share-1", name: "Ana", role: "viewer" });
+  });
+
+  it("rotates an old password share's code and shows it once", async () => {
+    const rotate = vi.fn(() => ({ share: makeShare({ access: "password", accessCode: "ROTATED-CODE" }) }));
+    const { app, slot } = await mount({
+      status: () => ({ ...configuration, share: makeShare({ access: "password" }) }),
       rotate,
     });
     await openSharing(app);
-    fireEvent.click(slot.getByRole("button", { name: "Start sharing" }));
-    await advance();
-    expect(slot.getByText("ABC123")).toBeTruthy();
-    expect(slot.getByText(/shown once and is not stored/)).toBeTruthy();
-    await slot.behavior.emitRealtime("session-share", { threadId: "thread-1" });
-    await advance();
-    expect(slot.getByText("ABC123")).toBeTruthy();
+    expect(slot.getByText(/Hidden\. Rotate the code/)).toBeTruthy();
+    expect(slot.queryByRole("textbox", { name: "Guest name" })).toBeNull();
     fireEvent.click(slot.getByRole("button", { name: "Rotate code" }));
     await advance();
     expect(rotate).toHaveBeenCalledWith({ shareId: "share-1" });
     expect(slot.getByText("ROTATED-CODE")).toBeTruthy();
-    expect(slot.queryByText("ABC123")).toBeNull();
+    expect(slot.getByText(/shown once and is not stored/)).toBeTruthy();
+    await slot.behavior.emitRealtime("session-share", { threadId: "thread-1" });
+    await advance();
+    expect(slot.getByText("ROTATED-CODE")).toBeTruthy();
     expect(slot.getByText(/old code no longer works/)).toBeTruthy();
   });
 
   it("tells the owner when a share is locked", async () => {
-    const { app, slot } = await mount({ status: () => ({ ...configuration, share: makeShare({ lockedUntil: Date.now() + 60_000 }) }) });
+    const { app, slot } = await mount({ status: () => ({ ...configuration, share: makeShare({ access: "password", lockedUntil: Date.now() + 60_000 }) }) });
     await openSharing(app);
     expect(slot.getByRole("alert").textContent).toContain("locked after too many wrong codes");
   });
@@ -191,7 +226,7 @@ describe("Session Share modal", () => {
     const app = await loadPluginApp(() => import("./app"));
     const rotate = vi.fn(() => ({ share: makeShare({ accessCode: "SETTINGS-ROTATED" }) }));
     const slot = renderSlot(app.settingsSections.find(({ id }) => id === "more")!, {}, {
-      rpc: { list: () => ({ shares: [makeShare({ lockedUntil: Date.now() + 60_000 })] }), rotate },
+      rpc: { list: () => ({ shares: [makeShare({ access: "password", lockedUntil: Date.now() + 60_000 })] }), rotate },
     });
     await advance();
     fireEvent.click(slot.getByText("Shared sessions").closest("summary")!);
@@ -204,21 +239,21 @@ describe("Session Share modal", () => {
   });
 
   it("forgets a shown code in the modal once its share is gone", async () => {
-    let share: ShareStatus | null = null;
+    let share: ShareStatus | null = makeShare({ access: "password" });
     const { app, slot } = await mount({
       status: () => ({ ...configuration, share }),
       reviewTarget: () => ({ url: null }),
-      start: () => { share = makeShare(); return { share: makeShare({ accessCode: "ABC123" }) }; },
+      rotate: () => ({ share: makeShare({ access: "password", accessCode: "ABC123" }) }),
     });
     await openSharing(app);
-    fireEvent.click(slot.getByRole("button", { name: "Start sharing" }));
+    fireEvent.click(slot.getByRole("button", { name: "Rotate code" }));
     await advance();
     expect(slot.getByText("ABC123")).toBeTruthy();
     share = null;
     await slot.behavior.emitRealtime("session-share", { threadId: "thread-1" });
     await advance();
     // Even if the same share shows up again, its old code stays forgotten.
-    share = makeShare();
+    share = makeShare({ access: "password" });
     await slot.behavior.emitRealtime("session-share", { threadId: "thread-1" });
     await advance();
     expect(slot.getByRole("button", { name: "Rotate code" })).toBeTruthy();
@@ -227,9 +262,9 @@ describe("Session Share modal", () => {
 
   it("forgets a shown code in settings once its share is gone", async () => {
     const app = await loadPluginApp(() => import("./app"));
-    let shares = [makeShare()];
+    let shares = [makeShare({ access: "password" })];
     const slot = renderSlot(app.settingsSections.find(({ id }) => id === "more")!, {}, {
-      rpc: { list: () => ({ shares }), rotate: () => ({ share: makeShare({ accessCode: "SETTINGS-ROTATED" }) }) },
+      rpc: { list: () => ({ shares }), rotate: () => ({ share: makeShare({ access: "password", accessCode: "SETTINGS-ROTATED" }) }) },
     });
     await advance();
     fireEvent.click(slot.getByText("Shared sessions").closest("summary")!);
@@ -239,7 +274,7 @@ describe("Session Share modal", () => {
     shares = [];
     await slot.behavior.emitRealtime("session-share", { threadId: "thread-1" });
     await advance();
-    shares = [makeShare()];
+    shares = [makeShare({ access: "password" })];
     await slot.behavior.emitRealtime("session-share", { threadId: "thread-1" });
     await advance();
     expect(slot.getByText("Hidden")).toBeTruthy();
@@ -275,6 +310,8 @@ describe("Session Share modal", () => {
     await slot.behavior.emitRealtime("session-share", { threadId: "thread-2" });
     await advance();
     expect(slot.getByText("Another session")).toBeTruthy();
+    expect(slot.getByText(/Personal invite links/)).toBeTruthy();
+    expect(slot.queryByRole("button", { name: "Rotate code" })).toBeNull();
   });
 
   it("renders sidebar row badge and context card row that opens Session Share", async () => {

@@ -2,6 +2,17 @@ import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 
 export const shareModeSchema = z.enum(["view", "review"]);
+export const guestRoleSchema = z.enum(["viewer", "reviewer"]);
+export const shareGuestSchema = z
+  .object({
+    id: z.string(),
+    name: z.string(),
+    role: guestRoleSchema,
+    createdAt: z.number(),
+    /** Set once the guest opened the link. Each link works once. */
+    redeemedAt: z.number().nullable(),
+  })
+  .strict();
 export const tunnelModeSchema = z.enum(["quick", "custom"]);
 
 export const shareStatusSchema = z
@@ -13,7 +24,9 @@ export const shareStatusSchema = z
     tunnelMode: tunnelModeSchema,
     publicUrl: z.string(),
     localUrl: z.string(),
-    /** Present only in the start and rotate results. It is never stored. */
+    /** New shares use one invite link per guest. Old shares keep their code until v1.0.0. */
+    access: z.enum(["invite", "password"]),
+    /** Present only in the rotate result of an old password share. It is never stored. */
     accessCode: z.string().optional(),
     previewUrl: z.string().nullable(),
     ready: z.boolean(),
@@ -66,6 +79,21 @@ export const rpcContract = defineRpcContract({
     input: z.object({ shareId: z.string() }).strict(),
     output: z.object({ share: shareStatusSchema }),
   },
+  addGuest: {
+    input: z
+      .object({
+        shareId: z.string(),
+        name: z.string().trim().min(1).max(60),
+        role: guestRoleSchema,
+      })
+      .strict(),
+    /** The link holds the invite secret. It is shown once and stored only as a hash. */
+    output: z.object({ guest: shareGuestSchema, link: z.string() }),
+  },
+  guests: {
+    input: z.object({ shareId: z.string() }).strict(),
+    output: z.object({ guests: z.array(shareGuestSchema) }),
+  },
   revoke: {
     input: z.object({ shareId: z.string() }).strict(),
     /** Set when access is closed but the revoke is not yet on disk. */
@@ -81,3 +109,4 @@ export const rpcContract = defineRpcContract({
 export type ShareMode = z.infer<typeof shareModeSchema>;
 export type TunnelMode = z.infer<typeof tunnelModeSchema>;
 export type ShareStatus = z.infer<typeof shareStatusSchema>;
+export type ShareGuestStatus = z.infer<typeof shareGuestSchema>;
