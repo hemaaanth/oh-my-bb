@@ -1,11 +1,26 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
+
+- Breaking: every guest RPC needs a pass. Passless calls are refused; legacy mode is gone. Use Session Share 0.4.0 or later.
+- Breaking: the guest page resource RPCs and the screenshot upload also need a pass: `prepareGuestProxy`, `prepareGuestPickerLibrary`, `publicReviewController`, `publicReviewStyles` and `uploadGuestScreenshot` take `threadId`, `reviewRef` and `pass`. A test walks every registered guest RPC and fails when one has no pass check.
+- Breaking: remove `navigateLiveTarget`. Guests can no longer move the owner's Pinpoint panel. `setLiveTarget` ignores the old `observedShareId` and `observedRevision` fields.
+- `issueGuestPass` also refuses loopback aliases of a loopback BB port, such as `localhost`, `127.0.0.2`, `0.0.0.0`, `[::1]`, `[::]` and BB Connect shares of that port.
+- Host names are normalized once: lowercase, trailing dots removed. Trailing-dot copies of BB origins, hosts-file names (`localhost.localdomain`, `localhost6`, `ip6-localhost`, `ip6-loopback`) and SIIT (`::ffff:0:0:0/96`) forms are refused.
+- NAT64 fails closed. Only the well-known `64:ff9b::/96` layout is decoded. Any other address in `64:ff9b::/32`, including local NAT64 `64:ff9b:1::/48` in every RFC 6052 prefix layout, counts as loopback.
+- A preview on the same host as BB counts as BB on either scheme. With an app URL of `https://bb.example.test`, `http://bb.example.test` is refused.
+- Check in the guest RPC input schemas at `contracts/pinpoint-guest-rpc.schema.json`. Tests fail when it is out of date; `npm run generate:contract` rewrites it.
+- `issueGuestPass` resolves a preview host name on BB's port. It refuses the name when it resolves to a loopback or unspecified address, or when it does not resolve.
+- `prepareGuestProxy` and `prepareGuestPickerLibrary` refuse a target that names the BB server or one of its loopback aliases.
+- Breaking: `issueGuestPass` needs `deadline` (epoch ms). Pinpoint refuses the request after the deadline, also when it lands after a slow DNS check, and refuses a deadline more than 60 seconds ahead. So a pass for a stopped share lives at most until stop + deadline + one hour. A revoke before the first issue still blocks that issue.
+- Every guest RPC input rule is now plain JSON Schema, so the checked-in contract enforces what Pinpoint enforces. `captureGuest` is an `anyOf`: a text edit may have a blank comment; every other capture needs a non-blank one (`pattern: "\\S"`). `captureGuest` refuses an unknown `kind` instead of turning it into `null`. `replyGuest` checks non-blank `text` by pattern and trims it in the handler. A test fails when a guest input uses a refine, transform, catch or trim.
+
+## 0.2.2 and earlier
 
 - Accept guest RPCs only from Session Share. The app, CLI, agents and other plugins get `forbidden`; owner RPCs are unchanged.
-- Add `issueGuestPass` and `revokeGuestPass`. A pass is random, stored hashed, lasts one hour and is bound to its thread, preview origin and review. Guest RPCs accept an optional `pass` and refuse a wrong, expired or revoked one. Passless Session Share calls still work in legacy mode.
-- Keep each review's guest rows, and its guest replies on owner rows, away from other reviews. Limit `navigateLiveTarget`, which moves the owner's panel, to legacy Session Share calls.
-- Store guest reviews and passes in the Pinpoint database. A review stays bound to its thread and preview origin, a revoked review cannot be renewed, and a review that had a pass cannot fall back to passless calls. Refuse BB origins, cap active passes at 256, and end screenshot receipts with the pass that issued them.
+- Add `issueGuestPass` and `revokeGuestPass`. A pass is random, stored hashed, lasts one hour and is bound to its thread, preview origin and review. Guest RPCs refuse a wrong, expired or revoked pass.
+- Keep each review's guest rows, and its guest replies on owner rows, away from other reviews.
+- Store guest reviews and passes in the Pinpoint database. A review stays bound to its thread and preview origin, and a revoked review cannot be renewed. Refuse BB origins, cap active passes at 256, and end screenshot receipts with the pass that issued them.
 - Accept the guest page resource RPCs only from Session Share.
 
 - Remove the sidebar rail page. Open the setup guide in a dialog from settings or the thread panel.

@@ -5,8 +5,7 @@ import {
   LIVE_TARGET_HEARTBEAT_MS,
   LIVE_TARGET_TTL_MS,
 } from "./lib/live-target";
-import plugin from "./server";
-import { guestPassPolicy } from "./lib/guest-pass";
+import plugin, { rpcContract } from "./server";
 
 const sessionShare = { experimental_caller: { kind: "plugin", pluginId: "session-share" } } as const;
 
@@ -57,8 +56,6 @@ describe("Pinpoint live target lifecycle", () => {
       threadId,
       url: "https://first.example/",
       registrationId: "registration-1",
-      observedShareId: null,
-      observedRevision: null,
     });
     expect(
       await harness.behavior.callRpc("liveTarget", { threadId }),
@@ -68,8 +65,6 @@ describe("Pinpoint live target lifecycle", () => {
       threadId,
       url: "https://second.example/",
       registrationId: "registration-2",
-      observedShareId: null,
-      observedRevision: null,
     });
     await harness.behavior.callRpc("clearLiveTarget", {
       threadId,
@@ -88,84 +83,20 @@ describe("Pinpoint live target lifecycle", () => {
     ).toEqual({ url: null });
   });
 
-  it("moves an active owner panel for same-origin guest navigation", async () => {
+  it("never lets a guest or another plugin move the owner panel", async () => {
     const harness = await makeHost();
     const threadId = "thread-1";
-    await harness.behavior.callRpc("setLiveTarget", {
-      threadId,
-      url: "https://preview.example.test/",
-      registrationId: "registration-1",
-      observedShareId: null,
-      observedRevision: null,
-    });
-
-    await expect(
-      harness.behavior.callRpc("navigateLiveTarget", {
-        threadId,
-        url: "https://preview.example.test/settings",
-        shareId: "share-1",
-        revision: 1,
-      }, sessionShare),
-    ).resolves.toEqual({ ok: true });
-    await expect(
-      harness.behavior.callRpc("liveTarget", { threadId }),
-    ).resolves.toEqual({
-      url: "https://preview.example.test/settings",
-    });
-
-    await harness.behavior.callRpc("navigateLiveTarget", {
-      threadId,
-      url: "https://preview.example.test/newer",
-      shareId: "share-1",
-      revision: 3,
-    }, sessionShare);
-    await harness.behavior.callRpc("navigateLiveTarget", {
-      threadId,
-      url: "https://preview.example.test/stale",
-      shareId: "share-1",
-      revision: 2,
-    }, sessionShare);
-    await harness.behavior.callRpc("setLiveTarget", {
-      threadId,
-      url: "https://preview.example.test/stale-owner",
-      registrationId: "registration-1",
-      observedShareId: "share-1",
-      observedRevision: 1,
-    });
-    await expect(
-      harness.behavior.callRpc("liveTarget", { threadId }),
-    ).resolves.toEqual({
-      url: "https://preview.example.test/newer",
-    });
-
-    await expect(
-      harness.behavior.callRpc("navigateLiveTarget", {
-        threadId,
-        url: "https://example.com/escape",
-        shareId: "share-1",
-        revision: 2,
-      }, sessionShare),
-    ).rejects.toThrow("approved origin");
-  });
-
-  it("lets only legacy Session Share calls move the owner panel", async () => {
-    const harness = await makeHost();
-    const threadId = "thread-1";
-    await harness.behavior.callRpc("setLiveTarget", {
-      threadId, url: "https://preview.example.test/", registrationId: "registration-1",
-      observedShareId: null, observedRevision: null,
-    });
+    expect(Object.keys(rpcContract)).not.toContain("navigateLiveTarget");
+    await harness.behavior.callRpc("setLiveTarget", { threadId, url: "https://preview.example.test/", registrationId: "registration-1" });
     const move = { threadId, url: "https://preview.example.test/moved", shareId: "share-1", revision: 1 };
-    for (const caller of [{ kind: "client" }, { kind: "plugin", pluginId: "other-plugin" }] as const) {
-      await expect(harness.behavior.callRpc("navigateLiveTarget", move, { experimental_caller: caller }))
-        .rejects.toMatchObject({ code: "forbidden" });
+    for (const caller of [{ kind: "client" }, { kind: "plugin", pluginId: "other-plugin" }, sessionShare.experimental_caller] as const) {
+      await expect(harness.behavior.callRpc("navigateLiveTarget", move, { experimental_caller: caller }), caller.kind).rejects.toThrow();
     }
-    guestPassPolicy.allowMissingPass = false;
-    try {
-      await expect(harness.behavior.callRpc("navigateLiveTarget", move, sessionShare))
-        .rejects.toMatchObject({ code: "forbidden" });
-    } finally { guestPassPolicy.allowMissingPass = true; }
-    expect(await harness.behavior.callRpc("liveTarget", { threadId })).toEqual({ url: "https://preview.example.test/" });
+    // Older panels still send the observed fields. They no longer carry guest state.
+    await harness.behavior.callRpc("setLiveTarget", {
+      threadId, url: "https://preview.example.test/owner", registrationId: "registration-1", observedShareId: "share-1", observedRevision: 9,
+    });
+    expect(await harness.behavior.callRpc("liveTarget", { threadId })).toEqual({ url: "https://preview.example.test/owner" });
   });
 
   it("expires registrations when panel cleanup never runs", async () => {
@@ -176,8 +107,6 @@ describe("Pinpoint live target lifecycle", () => {
       threadId: "thread-1",
       url: "https://stale.example/",
       registrationId: "registration-stale",
-      observedShareId: null,
-      observedRevision: null,
     });
 
     nowSpy.mockReturnValue(now + LIVE_TARGET_TTL_MS - 1);
@@ -205,8 +134,6 @@ describe("Pinpoint live target lifecycle", () => {
         threadId: "thread-1",
         url: "https://live.example/",
         registrationId: "registration-live",
-        observedShareId: null,
-        observedRevision: null,
       });
     await renew();
     nowSpy.mockReturnValue(now + LIVE_TARGET_HEARTBEAT_MS);

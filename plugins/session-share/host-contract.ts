@@ -13,6 +13,8 @@ export const hostContract = defineRpcContract({
     input: z
       .object({
         url: z.string().url(),
+        /** Ports where a loopback or unspecified address is refused at connect: BB's own port. */
+        refusedPorts: z.array(z.number().int().min(1).max(65_535)).max(8),
       })
       .strict(),
     output: z

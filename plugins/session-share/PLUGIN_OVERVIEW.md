@@ -6,7 +6,7 @@ Open Session Share beside Scripts in a thread's **⋯ menu**. A compact dialog o
 
 ## Review an app
 
-Optional Review mode requires a separately installed Pinpoint with guest-preview isolation contract v1. Guests can capture feedback, reply and delete their own still-held captures. Captures and replies stay held until the owner explicitly releases them in Pinpoint. Guests cannot approve, dispatch or submit learning.
+Optional Review mode requires a separately installed Pinpoint 0.3.0 or newer with guest-preview isolation contract v1. Guests can capture feedback, reply and delete their own still-held captures. Captures and replies stay held until the owner explicitly releases them in Pinpoint. Guests cannot approve, dispatch or submit learning. Each guest has its own preview position and cannot move the owner's panel or another guest. Each review uses its own Pinpoint guest pass, which ends when the share stops.
 
 Reviewed apps run in opaque sandboxed previews. BB and guest cookies, Authorization headers and plugin tokens are not forwarded. Incompatible older Pinpoint output fails closed. View works without Pinpoint. Session Share never installs or enables another plugin.
 

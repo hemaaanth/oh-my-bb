@@ -17,4 +17,4 @@ The thread defaults to the current thread. CLI defaults remain View, Quick and 6
 
 Set the existing `cloudflaredPath`, `viewerPort`, `customHostname` and secret `tunnelToken` in native Configuration. Session Share does not install cloudflared or change ingress. Never route a tunnel to the BB server.
 
-View works without Pinpoint. Review is an explicit optional integration that requires a compatible Pinpoint version and an existing live target in the selected thread. Do not install, enable or probe another plugin on startup. See the package README and More → Setup guide for lifecycle and storage limits.
+View works without Pinpoint. Review is an explicit optional integration that requires Pinpoint 0.3.0 or newer and an existing live target in the selected thread. Do not install, enable or probe another plugin on startup. See the package README and More → Setup guide for lifecycle and storage limits.

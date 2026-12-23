@@ -20,9 +20,13 @@ it("separates guest requests from finished work and approves only the owner's ed
   });
   await plugin(bb);
   const threadId = "thread-test", url = "https://preview.example.test/";
+  const sessionShare = { experimental_caller: { kind: "plugin", pluginId: "session-share" } } as const;
+  const { reviewRef, pass } = rpcContract.issueGuestPass.output.parse(await harness.behavior.callRpc("issueGuestPass", {
+    threadId, previewOrigin: new URL(url).origin, deadline: Date.now() + 30_000,
+  }, sessionShare));
   const guest = rpcContract.captureGuest.output.parse(await harness.behavior.callRpc("captureGuest", {
-    isolationVersion: 1, threadId, url, reviewRef: "synthetic-review", participantRef: "synthetic-participant", comment: "Raw visitor suggestion",
-  }, { experimental_caller: { kind: "plugin", pluginId: "session-share" } }));
+    isolationVersion: 1, threadId, url, reviewRef, pass, participantRef: "synthetic-participant", comment: "Raw visitor suggestion",
+  }, sessionShare));
   const ready = rpcContract.capture.output.parse(await harness.behavior.callRpc("capture", { threadId, url, comment: "Finished agent change" }));
   await harness.behavior.callAgentTool("pinpoint_resolve", { id: ready.captureId, outcome: "ready", summary: "Ready to check" });
   const question = rpcContract.capture.output.parse(await harness.behavior.callRpc("capture", { threadId, url, comment: "Needs clarification" }));

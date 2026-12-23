@@ -25,11 +25,11 @@ import {
 import {
   guestCaptureInputSchema, guestCaptureReceiptSchema, guestReviewScopeSchema,
   guestRowInputSchema, guestRowSchema, preparedGuestResourceSchema, publicGuestAnnotationSchema,
-  guestFeedbackSchema, guestActorSchema, type GuestFeedback,
+  guestFeedbackSchema, guestActorSchema, guestPassScopeShape, type GuestFeedback,
   type GuestActor, type GuestReviewScope, type GuestRow,
 } from "./lib/guest-review";
 import { GuestScreenshotGrants } from "./lib/guest-screenshots";
-import { forbidden, guestPasses, requireGuestCaller, requireLegacyGuestCaller } from "./lib/guest-pass";
+import { assertNotBbServer, assertResolvesAwayFromBb, forbidden, guestPasses, requireGuestCaller } from "./lib/guest-pass";
 
 import {
   AFS_VERSION,
@@ -342,27 +342,17 @@ const integrationSchema = z.object({
   providerUsage: z.boolean().default(false),
 });
 
-export const rpcContract = defineRpcContract({
-  // Session Share only. `reviewRef` renews an existing review instead of starting a new one.
-  issueGuestPass: {
-    input: z.object({
-      threadId: z.string().min(1), previewOrigin: z.string().url(),
-      reviewRef: guestActorSchema.shape.reviewRef.optional(),
-    }).strict(),
-    output: z.object({ reviewRef: z.string(), pass: z.string(), expiresAt: z.number() }),
-  },
-  revokeGuestPass: {
-    input: guestActorSchema.pick({ reviewRef: true }).strict(),
-    output: z.object({ ok: z.literal(true) }),
-  },
+/**
+ * Every call made for a review guest. Each one comes from Session Share and
+ * carries the review's live pass. Add a new guest call here, never to the
+ * owner contract below; server-guest-pass.test.ts walks this whole list.
+ */
+export const guestRpcContract = defineRpcContract({
   captureGuest: { input: guestCaptureInputSchema, output: guestCaptureReceiptSchema },
   listGuest: { input: guestReviewScopeSchema, output: z.object({ rows: z.array(guestRowSchema) }) },
-  approveGuestFeedback: {
-    input: guestFeedbackSchema.extend({ id: z.string() }).strict(),
-    output: z.object({ row: rowSchema, warning: z.string().optional() }),
-  },
   replyGuest: {
-    input: guestRowInputSchema.extend({ text: z.string().trim().min(1).max(4_000) }).strict(),
+    // A pattern, not `.trim()`: Session Share's JSON Schema copy can express it. The handler trims.
+    input: guestRowInputSchema.extend({ text: z.string().max(4_000).regex(/\S/, "A reply needs text.") }).strict(),
     output: z.object({ ok: z.literal(true) }),
   },
   deleteGuest: { input: guestRowInputSchema, output: z.object({ ok: z.literal(true) }) },
@@ -372,6 +362,7 @@ export const rpcContract = defineRpcContract({
   },
   uploadGuestScreenshot: {
     input: z.object({
+      ...guestPassScopeShape, url: z.string().url(),
       isolationVersion: z.literal(GUEST_PREVIEW_ISOLATION_VERSION),
       token: z.string().min(1), kind: z.enum(screenshotKinds),
       mime: z.enum(["image/webp", "image/png", "image/jpeg"]),
@@ -379,12 +370,55 @@ export const rpcContract = defineRpcContract({
     }).strict(),
     output: z.object({ ok: z.literal(true) }),
   },
+  // The pass is checked against `targetUrl`'s origin.
   prepareGuestPickerLibrary: {
     input: z.object({
+      ...guestPassScopeShape,
       isolationVersion: z.literal(GUEST_PREVIEW_ISOLATION_VERSION),
       targetUrl: z.string().url(), proxyBase: z.string().url(),
     }).strict(),
     output: preparedGuestResourceSchema,
+  },
+  prepareGuestProxy: {
+    input: z.object({
+      ...guestPassScopeShape,
+      isolationVersion: z.literal(GUEST_PREVIEW_ISOLATION_VERSION),
+      targetUrl: z.string().url(),
+      proxyBase: z.string().url(),
+      contentType: z.string(),
+      bodyBase64: z.string(),
+    }).strict(),
+    output: preparedGuestResourceSchema,
+  },
+  publicReviewController: {
+    input: z.object({ ...guestPassScopeShape, url: z.string().url() }).strict(),
+    output: z.object({ script: z.string() }),
+  },
+  publicReviewStyles: {
+    input: z.object({ ...guestPassScopeShape, url: z.string().url() }).strict(),
+    output: z.object({ css: z.string() }),
+  },
+});
+
+export const rpcContract = defineRpcContract({
+  // Session Share only. `reviewRef` renews an existing review instead of starting a new one.
+  issueGuestPass: {
+    input: z.object({
+      threadId: z.string().min(1), previewOrigin: z.string().url(),
+      reviewRef: guestActorSchema.shape.reviewRef.optional(),
+      // Epoch ms. Pinpoint refuses the request after it; see GUEST_PASS_ISSUE_MAX_WAIT_MS.
+      deadline: z.number().int().positive(),
+    }).strict(),
+    output: z.object({ reviewRef: z.string(), pass: z.string(), expiresAt: z.number() }),
+  },
+  revokeGuestPass: {
+    input: guestActorSchema.pick({ reviewRef: true }).strict(),
+    output: z.object({ ok: z.literal(true) }),
+  },
+  ...guestRpcContract,
+  approveGuestFeedback: {
+    input: guestFeedbackSchema.extend({ id: z.string() }).strict(),
+    output: z.object({ row: rowSchema, warning: z.string().optional() }),
   },
   uploadScreenshot: {
     input: z.object({
@@ -419,8 +453,9 @@ export const rpcContract = defineRpcContract({
         threadId: z.string(),
         url: z.string().url(),
         registrationId: z.string(),
-        observedShareId: z.string().nullable(),
-        observedRevision: z.number().int().nonnegative().nullable(),
+        // Ignored. Older panels send these; guests no longer move the panel.
+        observedShareId: z.string().nullable().optional(),
+        observedRevision: z.number().int().nonnegative().nullable().optional(),
       })
       .strict(),
     output: z.object({ ok: z.literal(true) }),
@@ -430,17 +465,6 @@ export const rpcContract = defineRpcContract({
       .object({ threadId: z.string(), registrationId: z.string() })
       .strict(),
     output: z.object({ ok: z.literal(true) }),
-  },
-  navigateLiveTarget: {
-    input: z
-      .object({
-        threadId: z.string(),
-        url: z.string().url(),
-        shareId: z.string(),
-        revision: z.number().int().nonnegative(),
-      })
-      .strict(),
-    output: z.object({ ok: z.boolean() }),
   },
   capture: {
     input: captureSchema,
@@ -486,27 +510,6 @@ export const rpcContract = defineRpcContract({
   remove: {
     input: z.object({ id: z.string() }).strict(),
     output: z.object({ ok: z.boolean() }),
-  },
-  // Screenshot pixels for the panel thumbnail (base64; null when absent).
-  prepareGuestProxy: {
-    input: z
-      .object({
-        isolationVersion: z.literal(GUEST_PREVIEW_ISOLATION_VERSION),
-        targetUrl: z.string().url(),
-        proxyBase: z.string().url(),
-        contentType: z.string(),
-        bodyBase64: z.string(),
-      })
-      .strict(),
-    output: preparedGuestResourceSchema,
-  },
-  publicReviewController: {
-    input: z.null(),
-    output: z.object({ script: z.string() }),
-  },
-  publicReviewStyles: {
-    input: z.null(),
-    output: z.object({ css: z.string() }),
   },
   screenshot: {
     input: z
@@ -2283,8 +2286,6 @@ export default async function plugin(bb: BbPluginApi) {
     expiresAt: number;
     registrationId: string;
     url: string;
-    shareId?: string;
-    revision?: number;
   } | null> {
     const key = `live-target:${threadId}`;
     const value = await bb.storage.kv.get<unknown>(key);
@@ -2306,15 +2307,6 @@ export default async function plugin(bb: BbPluginApi) {
       expiresAt: value.expiresAt,
       registrationId: value.registrationId,
       url: value.url,
-      ...("shareId" in value && typeof value.shareId === "string"
-        ? { shareId: value.shareId }
-        : {}),
-      ...("revision" in value &&
-      typeof value.revision === "number" &&
-      Number.isInteger(value.revision) &&
-      value.revision >= 0
-        ? { revision: value.revision }
-        : {}),
     };
   }
 
@@ -2381,6 +2373,8 @@ export default async function plugin(bb: BbPluginApi) {
     const protectedOrigins = new Set([base.origin, ...bbOrigins()]);
     assertPreviewUrl(target, target.origin);
     assertPreviewUrl(base, base.origin);
+    // The pass already binds the target to the issued, checked origin. Check the spelling again here.
+    assertNotBbServer(target.href, [...bbOrigins()]);
     if (protectedOrigins.has(target.origin) || base.search || base.hash || /[;'"\s]/.test(base.href) ||
         !/\/[a-z0-9_-]{32,}$/i.test(base.pathname)) {
       throw new Error("Guest previews require a separate origin and a scoped capability URL.");
@@ -2405,12 +2399,12 @@ export default async function plugin(bb: BbPluginApi) {
   // RPC (frontend data plane)
   // -------------------------------------------------------------------------
   bb.rpc.register(rpcContract, {
-    issueGuestPass(input, context) {
+    async issueGuestPass(input, context) {
       requireGuestCaller(context);
       assertPreviewUrl(new URL(input.previewOrigin), input.previewOrigin);
-      if (bbOrigins().has(input.previewOrigin)) {
-        throw forbidden("A guest preview cannot use a BB origin.");
-      }
+      // Also refuses loopback aliases of BB's port, such as localhost, 127.0.0.2,
+      // [::1] or a trailing-dot copy, and names that resolve to loopback on BB's port.
+      await assertResolvesAwayFromBb(input.previewOrigin, [...bbOrigins()]);
       return passes.issue(input);
     },
     revokeGuestPass({ reviewRef }, context) {
@@ -2498,7 +2492,7 @@ export default async function plugin(bb: BbPluginApi) {
       passes.check(context, input);
       const updated = db.transaction(() => {
         const row = guestScopedRow(input, input.id);
-        const annotation = appendThreadMessage(annotationFor(row), "human", input.text, Date.now(), input.reviewRef);
+        const annotation = appendThreadMessage(annotationFor(row), "human", input.text.trim(), Date.now(), input.reviewRef);
         return storeWriteAnnotation(db, row, annotation, reviewStateSchema.parse(row.review_state), row.summary);
       })();
       publishChange(updated);
@@ -2522,9 +2516,13 @@ export default async function plugin(bb: BbPluginApi) {
       return { shot: annotationFor(row).kind === "text-edit" ? null : getScreenshot(db, row.id, input.kind) };
     },
     uploadGuestScreenshot(input, context) {
-      requireGuestCaller(context);
+      passes.check(context, input);
       const grant = guestScreenshots.get(input.token);
       if (!grant) throw new Error("Screenshot capture expired.");
+      // A receipt from another review cannot be spent with this review's pass.
+      if (grant.reviewRef !== input.reviewRef || grant.threadId !== input.threadId) {
+        throw forbidden("Screenshot capture is no longer available.");
+      }
       // The receipt dies with the pass that issued it: expiry, renewal and revocation all end it.
       if (!passes.holds(grant.ticket)) {
         guestScreenshots.revoke(grant.annotationId);
@@ -2544,7 +2542,7 @@ export default async function plugin(bb: BbPluginApi) {
       return { ok: true as const };
     },
     prepareGuestPickerLibrary(input, context) {
-      requireGuestCaller(context);
+      passes.check(context, { ...input, url: input.targetUrl });
       if (!SNAPDOM_SOURCE) throw new Error("The installed screenshot library is unavailable.");
       return prepareGuestResource({
         ...input, contentType: "text/javascript; charset=utf-8",
@@ -2584,37 +2582,18 @@ export default async function plugin(bb: BbPluginApi) {
         url: (await readLiveTarget(threadId))?.url ?? null,
       }));
     },
-    setLiveTarget({
-      threadId,
-      url,
-      registrationId,
-      observedShareId,
-      observedRevision,
-    }) {
+    setLiveTarget({ threadId, url, registrationId }) {
       return serializeLiveTarget(async () => {
         const target = new URL(url);
         if (target.protocol !== "http:" && target.protocol !== "https:") {
           throw new Error("Pinpoint live target must use HTTP or HTTPS.");
         }
         previews.renew(threadId, target.origin);
-        const current = await readLiveTarget(threadId);
-        if (
-          current?.shareId !== undefined &&
-          current.revision !== undefined &&
-          (observedShareId !== current.shareId ||
-            observedRevision !== current.revision)
-        ) {
-          return { ok: true as const };
-        }
+        // Only the owner's panel writes this key. Guests never move it.
         await bb.storage.kv.set(`live-target:${threadId}`, {
           expiresAt: Date.now() + LIVE_TARGET_TTL_MS,
           registrationId,
           url: target.href,
-          ...(current?.registrationId === registrationId &&
-          current.shareId !== undefined &&
-          current.revision !== undefined
-            ? { shareId: current.shareId, revision: current.revision }
-            : {}),
         });
         return { ok: true as const };
       });
@@ -2633,48 +2612,16 @@ export default async function plugin(bb: BbPluginApi) {
         return { ok: true as const };
       });
     },
-    navigateLiveTarget({ threadId, url, shareId, revision }, context) {
-      requireLegacyGuestCaller(context);
-      return serializeLiveTarget(async () => {
-        const key = `live-target:${threadId}`;
-        const value = await readLiveTarget(threadId);
-        if (!value) return { ok: false };
-        const current = new URL(value.url);
-        const target = new URL(url);
-        if (target.origin !== current.origin) {
-          throw new Error("Guest navigation left the approved origin.");
-        }
-        if (
-          value.shareId === shareId &&
-          value.revision !== undefined &&
-          revision <= value.revision
-        ) {
-          return { ok: true };
-        }
-        await bb.storage.kv.set(key, {
-          ...value,
-          expiresAt: Date.now() + LIVE_TARGET_TTL_MS,
-          url: target.href,
-          shareId,
-          revision,
-        });
-        bb.realtime.publish("pinpoint", {
-          threadId,
-          navigation: { url: target.href, shareId, revision },
-        });
-        return { ok: true };
-      });
-    },
     prepareGuestProxy(input, context) {
-      requireGuestCaller(context);
+      passes.check(context, { ...input, url: input.targetUrl });
       return prepareGuestResource(input);
     },
-    publicReviewController(_input, context) {
-      requireGuestCaller(context);
+    publicReviewController(input, context) {
+      passes.check(context, input);
       return { script: PUBLIC_REVIEW_CLIENT_JS };
     },
-    publicReviewStyles(_input, context) {
-      requireGuestCaller(context);
+    publicReviewStyles(input, context) {
+      passes.check(context, input);
       return { css: loadPublicReviewStyles() };
     },
     capture(input) { return createCapture(input); },

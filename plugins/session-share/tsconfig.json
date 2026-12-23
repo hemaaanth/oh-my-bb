@@ -13,5 +13,5 @@
     "noEmit": true,
     "skipLibCheck": false
   },
-  "include": ["server.ts", "app.tsx", "contract.ts", "guest-server.ts", "tunnel.ts", "host.ts", "host-contract.ts", "*.test.ts"]
+  "include": ["server.ts", "app.tsx", "contract.ts", "guest-server.ts", "tunnel.ts", "host.ts", "host-contract.ts", "lib/host-names.ts", "*.test.ts", "lib/*.test.ts"]
 }

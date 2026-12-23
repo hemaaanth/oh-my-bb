@@ -25,6 +25,19 @@ describe("session share target routing", () => {
     );
   });
 
+  it("sends trailing-dot and hosts-file loopback names to loopback", () => {
+    expect(hostFetchUrl(new URL("https://owner--38886.getbb.app./")).href).toBe("http://127.0.0.1:38886/");
+    expect(hostFetchUrl(new URL("https://Owner--38886.GetBB.app../")).href).toBe("http://127.0.0.1:38886/");
+    for (const host of [
+      "localhost..", "localhost.localdomain", "localhost6", "localhost6.localdomain6",
+      "ip6-localhost", "ip6-loopback", "app.localhost.", "0.0.0.0",
+    ]) {
+      expect(hostFetchUrl(new URL(`http://${host}:38886/x`)).href, host).toBe("http://127.0.0.1:38886/x");
+    }
+    // IP literals keep their address; the BB-port refusal does not depend on the name.
+    expect(hostFetchUrl(new URL("http://[::ffff:0:7f00:1]:38886/")).port).toBe("38886");
+  });
+
   it("does not translate lookalike hosts to environment loopback", () => {
     for (const url of [
       "https://docs--3000.attacker.example/",

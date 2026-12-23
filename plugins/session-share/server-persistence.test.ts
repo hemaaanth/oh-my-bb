@@ -1,3 +1,4 @@
+import { existsSync, readFileSync } from "node:fs";
 import { createServer, request as httpRequest } from "node:http";
 import {
   createFakePluginHost,
@@ -6,6 +7,7 @@ import {
 } from "@get-bb/plugin-sdk/testing";
 import Database from "better-sqlite3";
 import { describe, expect, it, vi } from "vitest";
+import { z } from "zod";
 
 const tunnel = vi.hoisted(() => {
   const stop = vi.fn(async () => undefined);
@@ -41,7 +43,8 @@ vi.mock("./share-store.js", async (importOriginal) => {
   };
 });
 
-import plugin from "./server.js";
+import { PREVIEW_ERROR_HEADERS } from "./preview-contract.js";
+import plugin, { MAX_PASS_REVOKES_IN_FLIGHT, PASS_ISSUE_DEADLINE_MS, PASS_REVOKE_MAX_AGE_MS, PINPOINT_PASS_TTL_MS } from "./server.js";
 import { SHARE_MIGRATIONS } from "./share-store.js";
 
 async function availablePort(): Promise<number> {
@@ -232,9 +235,15 @@ describe("persistent session shares", () => {
     }
   });
 
-  function quickHost(port: number, sdk: NonNullable<Parameters<typeof createFakePluginHost>[0]>["sdk"] = {}) {
+  type HostOptions = NonNullable<Parameters<typeof createFakePluginHost>[0]>;
+  function quickHost(
+    port: number,
+    sdk: HostOptions["sdk"] = {},
+    extra: Pick<HostOptions, "experimental_callHostRpc" | "appUrl"> = {},
+  ) {
     return createFakePluginHost({
       pluginId: "session-share",
+      ...extra,
       settings: { viewerPort: String(port) },
       sdk: {
         threads: {
@@ -432,73 +441,6 @@ describe("persistent session shares", () => {
     }
   });
 
-  it("does not send queued guest feedback to Pinpoint after a revoke", async () => {
-    const previewUrl = "http://preview.example.test/";
-    let listGate: Promise<void> | null = null;
-    let listStarted: (() => void) | null = null;
-    const writes: string[] = [];
-    const row = {
-      annotation: {
-        id: "ann_guest", comment: "Too small", elementPath: "main > p", timestamp: 1, x: 1, y: 1,
-        element: "p", kind: "feedback", url: previewUrl,
-        pinpoint: { selector: null, pathname: "/", title: null, xIsPercentage: false },
-        thread: [],
-      },
-      workflowState: "open", summary: null, screenshots: [], createdAt: 1,
-      guestPending: true, guestCanDelete: true, authoredByGuest: true,
-    };
-    const instance = quickHost(await availablePort(), {
-      threads: {
-        get: async ({ threadId }) => makeThreadResponse({ id: threadId, environmentId: "env_review" }),
-        timeline: async () => ({ rows: [] }) as never,
-      },
-      environments: { get: async () => ({ hostId: "host_review" }) as never },
-      plugins: {
-        callRpc: (async ({ method }: { method: string }) => {
-          if (method === "liveTarget") return { url: previewUrl };
-          if (method === "listGuest") {
-            listStarted?.();
-            if (listGate) await listGate;
-            return { rows: [row] };
-          }
-          writes.push(method);
-          return { ok: true };
-        }) as never,
-      },
-    });
-    try {
-      await plugin(instance.bb);
-      const share = ((await instance.harness.behavior.callRpc("start", {
-        threadId: "thr_review", durationMinutes: 60, mode: "review", tunnelMode: "quick",
-      })) as { share: StartedShare }).share;
-      const guest = await unlock(share, share.accessCode!);
-      const cookie = guest.headers.get("set-cookie")!.split(";", 1)[0]!;
-      const state = await fetch(`${share.localUrl}api/state`, { headers: { cookie } });
-      expect(state.status).toBe(200);
-      const { csrfToken } = (await state.json()) as { csrfToken: string };
-
-      const { promise: gate, resolve: release } = Promise.withResolvers<void>();
-      const { promise: started, resolve: markStarted } = Promise.withResolvers<void>();
-      listGate = gate;
-      listStarted = markStarted;
-      const feedback = fetch(`${share.localUrl}api/feedback`, {
-        method: "POST",
-        headers: {
-          cookie, "content-type": "application/json", "x-share-csrf": csrfToken,
-          origin: new URL(share.localUrl).origin,
-        },
-        body: JSON.stringify({ comment: "Agreed", intent: { id: "ann_guest", action: "reply", text: "Agreed" } }),
-      }).then((response) => response.status, () => 0);
-      await started;
-      await instance.harness.behavior.callRpc("revoke", { shareId: share.id });
-      release();
-      expect(await feedback).not.toBe(200);
-      expect(writes).not.toContain("replyGuest");
-    } finally {
-      await instance.harness.lifecycle.dispose();
-    }
-  });
-
   it("cuts guest access within one second while another start waits for a slow teardown", async () => {
     const instance = createFakePluginHost({
       pluginId: "session-share",
@@ -529,26 +471,64 @@ describe("persistent session shares", () => {
     }
   }, 15_000);
 
-  async function reviewHost(callRpc: (method: string, input: { url?: string }) => Promise<unknown>, port?: number) {
-    return quickHost(port ?? await availablePort(), {
+  type PinpointInput = {
+    url?: string; reviewRef?: string; pass?: string; participantRef?: string; threadId?: string; previewOrigin?: string; deadline?: number;
+  };
+  type PinpointCall = { method: string; input: PinpointInput };
+  type ReviewHostOptions = {
+    port?: number;
+    issue?: (input: PinpointInput) => Promise<unknown>;
+    revoke?: (reviewRef: string) => Promise<unknown>;
+    hostRpc?: HostOptions["experimental_callHostRpc"];
+    appUrl?: string;
+  };
+  const GUEST_METHODS = new Set(["listGuest", "captureGuest", "replyGuest", "deleteGuest", "screenshotGuest"]);
+
+  // A fake Pinpoint. It issues a pass per review and records every call.
+  async function reviewHost(callRpc: (method: string, input: PinpointInput) => Promise<unknown>, options: ReviewHostOptions = {}) {
+    const calls: PinpointCall[] = [];
+    let issued = 0;
+    const instance = quickHost(options.port ?? await availablePort(), {
       threads: {
         get: async ({ threadId }) => makeThreadResponse({ id: threadId, environmentId: "env_review" }),
         timeline: async () => ({ rows: [] }) as never,
       },
       environments: { get: async () => ({ hostId: "host_review" }) as never },
-      plugins: { callRpc: (async ({ method, input }: { method: string; input: { url?: string } }) => callRpc(method, input)) as never },
+      plugins: {
+        callRpc: (async ({ method, input }: { method: string; input: PinpointInput }) => {
+          calls.push({ method, input });
+          if (method === "issueGuestPass") {
+            if (options.issue) return options.issue(input);
+            issued += 1;
+            return { reviewRef: input.reviewRef, pass: `pass_${issued}`, expiresAt: Date.now() + 3_600_000 };
+          }
+          if (method === "revokeGuestPass") return options.revoke ? options.revoke(input.reviewRef!) : { ok: true };
+          return callRpc(method, input);
+        }) as never,
+      },
+    }, {
+      ...(options.hostRpc ? { experimental_callHostRpc: options.hostRpc } : {}),
+      ...(options.appUrl ? { appUrl: options.appUrl } : {}),
     });
+    return Object.assign(instance, { pinpoint: calls });
   }
 
-  async function startReview(instance: FakePluginHost) {
-    const share = ((await instance.harness.behavior.callRpc("start", {
-      threadId: "thr_review", durationMinutes: 60, mode: "review", tunnelMode: "quick",
-    })) as { share: StartedShare }).share;
-    const guest = await unlock(share, share.accessCode!);
+  const callsOf = (calls: PinpointCall[], method: string) => calls.filter((call) => call.method === method).map((call) => call.input);
+
+  async function joinGuest(share: StartedShare, accessCode: string) {
+    const guest = await unlock(share, accessCode);
+    expect(guest.status).toBe(200);
     const cookie = guest.headers.get("set-cookie")!.split(";", 1)[0]!;
     const state = await fetch(`${share.localUrl}api/state`, { headers: { cookie } });
     const { csrfToken } = (await state.json()) as { csrfToken: string };
-    return { share, cookie, csrfToken };
+    return { cookie, csrfToken };
+  }
+
+  async function startReview(instance: FakePluginHost, threadId = "thr_review") {
+    const share = ((await instance.harness.behavior.callRpc("start", {
+      threadId, durationMinutes: 60, mode: "review", tunnelMode: "quick",
+    })) as { share: StartedShare }).share;
+    return { share, ...(await joinGuest(share, share.accessCode!)) };
   }
 
   function guestNavigate(share: StartedShare, cookie: string, csrfToken: string, url: string) {
@@ -559,56 +539,1020 @@ describe("persistent session shares", () => {
     });
   }
 
-  it("does not move the owner's Pinpoint panel for a guest whose access ended", async () => {
+  async function guestPosition(share: StartedShare, cookie: string): Promise<string | null> {
+    const response = await fetch(`${share.localUrl}api/state`, { headers: { cookie } });
+    expect(response.status).toBe(200);
+    return ((await response.json()) as { navigation: { url: string } | null }).navigation?.url ?? null;
+  }
+
+  // Thirty wrong codes from different clients lock the share.
+  async function lockShare(instance: FakePluginHost, share: StartedShare, viewerPort: number) {
+    const attempts = Array.from({ length: 30 }, (_, index) => new Promise<number>((resolve, reject) => {
+      const outgoing = httpRequest({
+        host: "127.0.0.1", port: viewerPort, method: "POST", path: `/s/${share.id}/api/unlock`,
+        headers: {
+          host: "share.example.test",
+          origin: "https://share.example.test",
+          "cf-connecting-ip": `198.51.100.${index}`,
+          "content-type": "application/json",
+        },
+      }, (incoming) => { incoming.resume(); incoming.on("end", () => resolve(incoming.statusCode ?? 0)); });
+      outgoing.on("error", reject);
+      outgoing.end(JSON.stringify({ accessCode: "incorrect" }));
+    }));
+    expect((await Promise.all(attempts)).every((status) => status === 401)).toBe(true);
+    await vi.waitFor(async () => {
+      const listed = (await instance.harness.behavior.callRpc("list", null)) as { shares: StartedShare[] };
+      expect(listed.shares[0]?.lockedUntil).toBeGreaterThan(Date.now());
+    });
+  }
+
+  it("does not send queued guest feedback to Pinpoint after a revoke", async () => {
     const previewUrl = "http://preview.example.test/";
-    const moves: string[] = [];
-    let lookupGate: Promise<void> | null = null;
-    let lookupStarted: (() => void) | null = null;
-    const instance = await reviewHost(async (method, input) => {
-      if (method === "liveTarget") {
-        lookupStarted?.();
-        if (lookupGate) await lookupGate;
-        return { url: previewUrl };
-      }
-      if (method === "listGuest") return { rows: [] };
-      if (method === "navigateLiveTarget") {
-        moves.push(input.url!);
-        // The owner panel is busy, so the move stays pending.
-        return { ok: false };
+    let listGate: Promise<void> | null = null;
+    let listStarted: (() => void) | null = null;
+    const row = {
+      annotation: {
+        id: "ann_guest", comment: "Too small", elementPath: "main > p", timestamp: 1, x: 1, y: 1,
+        element: "p", kind: "feedback", url: previewUrl,
+        pinpoint: { selector: null, pathname: "/", title: null, xIsPercentage: false },
+        thread: [],
+      },
+      workflowState: "open", summary: null, screenshots: [], createdAt: 1,
+      guestPending: true, guestCanDelete: true, authoredByGuest: true,
+    };
+    const instance = await reviewHost(async (method) => {
+      if (method === "liveTarget") return { url: previewUrl };
+      if (method === "listGuest") {
+        listStarted?.();
+        if (listGate) await listGate;
+        return { rows: [row] };
       }
       return { ok: true };
     });
     try {
       await plugin(instance.bb);
       const { share, cookie, csrfToken } = await startReview(instance);
-      expect((await guestNavigate(share, cookie, csrfToken, `${previewUrl}next`)).status).toBe(200);
-      expect(moves).toEqual([`${previewUrl}next`]);
 
       const { promise: gate, resolve: release } = Promise.withResolvers<void>();
       const { promise: started, resolve: markStarted } = Promise.withResolvers<void>();
-      lookupGate = gate;
-      lookupStarted = markStarted;
-      const poll = fetch(`${share.localUrl}api/state`, { headers: { cookie } }).then((response) => response.status, () => 0);
+      listGate = gate;
+      listStarted = markStarted;
+      const feedback = fetch(`${share.localUrl}api/feedback`, {
+        method: "POST",
+        headers: {
+          cookie, "content-type": "application/json", "x-share-csrf": csrfToken,
+          origin: new URL(share.localUrl).origin,
+        },
+        body: JSON.stringify({ comment: "Agreed", intent: { id: "ann_guest", action: "reply", text: "Agreed" } }),
+      }).then((response) => response.status, () => 0);
       await started;
       await instance.harness.behavior.callRpc("revoke", { shareId: share.id });
       release();
-      expect(await poll).not.toBe(200);
-      expect(moves).toHaveLength(1);
+      expect(await feedback).not.toBe(200);
+      expect(callsOf(instance.pinpoint, "replyGuest")).toEqual([]);
     } finally {
       await instance.harness.lifecycle.dispose();
     }
   });
 
-  it("drops a pending guest navigation when the code rotates", async () => {
+  it("asks Pinpoint for one pass per review and sends it on every guest call, never to the guest", async () => {
     const previewUrl = "http://preview.example.test/";
-    const moves: string[] = [];
-    const instance = await reviewHost(async (method, input) => {
+    const row = {
+      annotation: {
+        id: "ann_guest", comment: "Too small", elementPath: "main > p", timestamp: 1, x: 1, y: 1,
+        element: "p", kind: "feedback", url: previewUrl,
+        pinpoint: { selector: null, pathname: "/", title: null, xIsPercentage: false },
+        thread: [],
+      },
+      workflowState: "open", summary: null, screenshots: [], createdAt: 1,
+      guestPending: true, guestCanDelete: true, authoredByGuest: true,
+    };
+    const instance = await reviewHost(async (method) => {
+      if (method === "liveTarget") return { url: previewUrl };
+      if (method === "listGuest") return { rows: [row] };
+      return { ok: true };
+    });
+    try {
+      await plugin(instance.bb);
+      const { share, cookie, csrfToken } = await startReview(instance);
+      const issued = callsOf(instance.pinpoint, "issueGuestPass");
+      expect(issued).toEqual([{ threadId: "thr_review", previewOrigin: "http://preview.example.test", reviewRef: expect.stringMatching(/^review_[0-9a-f]{64}$/), deadline: expect.any(Number) }]);
+      const reviewRef = issued[0]!.reviewRef!;
+
+      const stateText = await (await fetch(`${share.localUrl}api/state`, { headers: { cookie } })).text();
+      expect(stateText).not.toContain("pass_1");
+      expect(stateText).not.toContain(reviewRef);
+      const reply = await fetch(`${share.localUrl}api/feedback`, {
+        method: "POST",
+        headers: { cookie, "content-type": "application/json", "x-share-csrf": csrfToken, origin: new URL(share.localUrl).origin },
+        body: JSON.stringify({ comment: "Agreed", intent: { id: "ann_guest", action: "reply", text: "Agreed" } }),
+      });
+      expect(reply.status).toBe(200);
+
+      const guestCalls = instance.pinpoint.filter((call) => GUEST_METHODS.has(call.method));
+      expect(new Set(guestCalls.map((call) => call.method))).toEqual(new Set(["listGuest", "replyGuest"]));
+      for (const call of guestCalls) expect(call.input).toMatchObject({ pass: "pass_1", reviewRef, threadId: "thr_review" });
+      // The pass is still fresh, so the review asks for it only once.
+      expect(callsOf(instance.pinpoint, "issueGuestPass")).toHaveLength(1);
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
+  it("revokes the pass after the cut-off, and a hanging Pinpoint does not delay the cut-off", async () => {
+    const previewUrl = "http://preview.example.test/";
+    const instance = await reviewHost(async (method) => {
       if (method === "liveTarget") return { url: previewUrl };
       if (method === "listGuest") return { rows: [] };
-      if (method === "navigateLiveTarget") {
-        moves.push(input.url!);
-        return { ok: false };
+      return { ok: true };
+    }, { revoke: () => new Promise<never>(() => undefined) });
+    try {
+      await plugin(instance.bb);
+      const { share, cookie } = await startReview(instance);
+      const reviewRef = callsOf(instance.pinpoint, "issueGuestPass")[0]!.reviewRef!;
+
+      const startedAt = performance.now();
+      // The revoke is on disk, so the owner sees no warning.
+      expect(await instance.harness.behavior.callRpc("revoke", { shareId: share.id })).toEqual({ stopped: true });
+      // The last share closes the guest server, so a refused connection (0) also counts as cut off.
+      const state = await fetch(`${share.localUrl}api/state`, { headers: { cookie } }).then((response) => response.status, () => 0);
+      expect(performance.now() - startedAt).toBeLessThan(1_000);
+      expect([0, 401, 404]).toContain(state);
+      expect(callsOf(instance.pinpoint, "revokeGuestPass")).toEqual([{ reviewRef }]);
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
+  it("revokes the pass when the review expires", async () => {
+    const port = await availablePort();
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const instance = await reviewHost(async (method) => (method === "liveTarget" ? { url: "http://preview.example.test/" } : { ok: true }), { port });
+    try {
+      await plugin(instance.bb);
+      await instance.harness.behavior.callRpc("start", { threadId: "thr_review", durationMinutes: 1, mode: "review", tunnelMode: "quick" });
+      const reviewRef = callsOf(instance.pinpoint, "issueGuestPass")[0]!.reviewRef!;
+      expect(callsOf(instance.pinpoint, "revokeGuestPass")).toEqual([]);
+      await vi.advanceTimersByTimeAsync(60_001);
+      expect(await instance.harness.behavior.callRpc("list", null)).toEqual({ shares: [] });
+      expect(callsOf(instance.pinpoint, "revokeGuestPass")).toEqual([{ reviewRef }]);
+    } finally {
+      await instance.harness.lifecycle.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("starts a new review with a new pass when a share replaces one on the same thread", async () => {
+    const previewUrl = "http://preview.example.test/";
+    const instance = await reviewHost(async (method) => {
+      if (method === "liveTarget") return { url: previewUrl };
+      if (method === "listGuest") return { rows: [] };
+      return { ok: true };
+    });
+    try {
+      await plugin(instance.bb);
+      const first = await startReview(instance);
+      const second = await startReview(instance);
+      const [old, fresh] = callsOf(instance.pinpoint, "issueGuestPass").map((input) => input.reviewRef!);
+      expect(fresh).toBeDefined();
+      expect(fresh).not.toBe(old);
+      // The old review's pass is revoked, and its guest is cut off.
+      expect(callsOf(instance.pinpoint, "revokeGuestPass")).toEqual([{ reviewRef: old }]);
+      expect([401, 404]).toContain((await fetch(`${first.share.localUrl}api/state`, { headers: { cookie: first.cookie } })).status);
+
+      const before = instance.pinpoint.length;
+      expect(await guestPosition(second.share, second.cookie)).toBe(previewUrl);
+      const listed = instance.pinpoint.slice(before).filter((call) => call.method === "listGuest");
+      expect(listed.length).toBeGreaterThan(0);
+      for (const call of listed) expect(call.input).toMatchObject({ reviewRef: fresh, pass: "pass_2" });
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
+  it("refuses to start a review when Pinpoint refuses its pass, and keeps nothing running", async () => {
+    tunnel.stop.mockClear();
+    const viewerPort = await availablePort();
+    const instance = await reviewHost(async (method) => (method === "liveTarget" ? { url: "http://preview.example.test/" } : { ok: true }), {
+      port: viewerPort,
+      issue: async () => { throw new Error("A guest preview cannot use BB's own port."); },
+    });
+    try {
+      await plugin(instance.bb);
+      await expect(startReview(instance)).rejects.toThrow(/BB's own port/);
+      expect(tunnel.stop).toHaveBeenCalledTimes(1);
+      await expect(fetch(`http://127.0.0.1:${viewerPort}/`)).rejects.toThrow();
+      expect(await instance.harness.behavior.callRpc("list", null)).toEqual({ shares: [] });
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
+  it("revokes the pass of a review that cannot be saved", async () => {
+    const instance = await reviewHost(async (method) => (method === "liveTarget" ? { url: "http://preview.example.test/" } : { ok: true }));
+    try {
+      await plugin(instance.bb);
+      const database = instance.bb.storage.database() as unknown as { exec(sql: string): void };
+      database.exec("CREATE TRIGGER fail_save BEFORE INSERT ON persistent_shares BEGIN SELECT RAISE(ABORT, 'disk full'); END;");
+      await expect(startReview(instance)).rejects.toThrow(/disk full/);
+      const reviewRef = callsOf(instance.pinpoint, "issueGuestPass")[0]!.reviewRef!;
+      expect(callsOf(instance.pinpoint, "revokeGuestPass")).toEqual([{ reviewRef }]);
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
+  it("never asks Pinpoint for a pass for a view share", async () => {
+    const instance = quickHost(await availablePort());
+    try {
+      await plugin(instance.bb);
+      const share = await start(instance, "thr_view");
+      await instance.harness.behavior.callRpc("revoke", { shareId: share.id });
+      expect(instance.harness.inspection.sdk.callsTo("plugins.callRpc")).toEqual([]);
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
+  // Pinpoint's guest RPC input schemas, generated by Pinpoint's
+  // `npm run generate:contract`. A copy, because packages cannot import each other.
+  const pinpointContract = JSON.parse(readFileSync(new URL("./contracts/pinpoint-guest-rpc.schema.json", import.meta.url), "utf8")) as {
+    guestMethods: string[];
+    methods: Record<string, { input: Parameters<typeof z.fromJSONSchema>[0] }>;
+  };
+  const contractSchema = (method: string) => z.fromJSONSchema(pinpointContract.methods[method]!.input);
+  const pinpointCopy = new URL("../pinpoint/contracts/pinpoint-guest-rpc.schema.json", import.meta.url);
+
+  it.skipIf(!existsSync(pinpointCopy))("keeps the Pinpoint contract copy identical to Pinpoint's own, when both are checked out", () => {
+    expect(readFileSync(new URL("./contracts/pinpoint-guest-rpc.schema.json", import.meta.url), "utf8")).toBe(readFileSync(pinpointCopy, "utf8"));
+  });
+
+  it("refuses what Pinpoint refuses: a blank capture comment, a blank reply, a pass request without a deadline", () => {
+    const scope = {
+      isolationVersion: 1, threadId: "thr_review", url: "http://preview.example.test/", reviewRef: "review_contract",
+      participantRef: "participant_contract", pass: "pass_contract",
+    };
+    const capture = contractSchema("captureGuest");
+    expect(capture.safeParse({ ...scope, comment: "Too small", kind: "feedback" }).success).toBe(true);
+    expect(capture.safeParse({ ...scope, comment: "  \n ", kind: "feedback" }).success).toBe(false);
+    expect(capture.safeParse({ ...scope, comment: "", kind: null }).success).toBe(false);
+    expect(capture.safeParse({ ...scope, comment: "", kind: "text-edit", textOld: "a", textNew: "b" }).success).toBe(true);
+    const reply = contractSchema("replyGuest");
+    expect(reply.safeParse({ ...scope, id: "ann_guest", text: "Agreed" }).success).toBe(true);
+    expect(reply.safeParse({ ...scope, id: "ann_guest", text: "   " }).success).toBe(false);
+    const issue = contractSchema("issueGuestPass");
+    const pass = { threadId: "thr_review", previewOrigin: "http://preview.example.test", reviewRef: "review_contract" };
+    expect(issue.safeParse({ ...pass, deadline: Date.now() + 30_000 }).success).toBe(true);
+    expect(issue.safeParse(pass).success).toBe(false);
+  });
+
+  // A fake Pinpoint that answers every guest call Session Share makes.
+  const guestRow = (previewUrl: string) => ({
+    annotation: {
+      id: "ann_guest", comment: "Too small", elementPath: "main > p", timestamp: 1, x: 1, y: 1,
+      element: "p", kind: "feedback", url: previewUrl,
+      pinpoint: { selector: null, pathname: "/", title: null, xIsPercentage: false },
+      thread: [],
+    },
+    workflowState: "open", summary: null, screenshots: [], createdAt: 1,
+    guestPending: true, guestCanDelete: true, authoredByGuest: true,
+  });
+  const prepared = (input: PinpointInput & { bodyBase64?: string }) => ({
+    isolationVersion: 1, contentType: "text/html", headers: { ...PREVIEW_ERROR_HEADERS }, bodyBase64: input.bodyBase64 ?? "",
+  });
+  function fullPinpoint(previewUrl: string) {
+    return async (method: string, input: PinpointInput) => {
+      switch (method) {
+        case "liveTarget": return { url: previewUrl };
+        case "listGuest": return { rows: [guestRow(previewUrl)] };
+        case "publicReviewController": return { script: "/* controller */" };
+        case "publicReviewStyles": return { css: "/* styles */" };
+        case "prepareGuestProxy":
+        case "prepareGuestPickerLibrary": return prepared(input);
+        case "captureGuest": return { captureId: "cap_1", screenshotUpload: { token: "receipt_1", expiresAt: Date.now() + 60_000 } };
+        case "screenshotGuest": return { shot: null };
+        default: return { ok: true };
       }
+    };
+  }
+  const hostFetch = (body = "<p>preview</p>") => ({
+    status: 200, contentType: "text/html", location: null, bodyBase64: Buffer.from(body).toString("base64"), continuationToken: null,
+  });
+  const guestPost = (share: StartedShare, cookie: string, csrfToken: string, route: string, body: unknown) => fetch(`${share.localUrl}${route}`, {
+    method: "POST",
+    headers: { cookie, "content-type": "application/json", "x-share-csrf": csrfToken, origin: new URL(share.localUrl).origin },
+    body: JSON.stringify(body),
+  });
+  async function proxyTokenOf(share: StartedShare, cookie: string): Promise<string> {
+    return ((await (await fetch(`${share.localUrl}api/state`, { headers: { cookie } })).json()) as { proxyToken: string }).proxyToken;
+  }
+  async function proxyErrorOf(share: StartedShare, cookie: string): Promise<string | null> {
+    return ((await (await fetch(`${share.localUrl}api/state`, { headers: { cookie } })).json()) as { proxyError: string | null }).proxyError;
+  }
+
+  it("sends the review's pass on every Pinpoint guest call, including preview, assets and screenshot upload", async () => {
+    const previewUrl = "http://preview.example.test/";
+    const hostCalls: Array<{ method: string; input: unknown }> = [];
+    const instance = await reviewHost(fullPinpoint(previewUrl), {
+      hostRpc: ({ method, input }) => {
+        hostCalls.push({ method, input });
+        return hostFetch();
+      },
+    });
+    try {
+      await plugin(instance.bb);
+      const { share, cookie, csrfToken } = await startReview(instance);
+      const reviewRef = callsOf(instance.pinpoint, "issueGuestPass")[0]!.reviewRef!;
+      const proxyToken = await proxyTokenOf(share, cookie);
+
+      expect((await fetch(`${share.localUrl}pinpoint-controller.js`)).status).toBe(200);
+      expect((await fetch(`${share.localUrl}pinpoint-styles.css`)).status).toBe(200);
+      expect((await fetch(`${share.localUrl}preview/${proxyToken}/`)).status).toBe(200);
+      expect((await fetch(`${share.localUrl}preview/${proxyToken}/.pinpoint/picker-lib.js`)).status).toBe(200);
+      const capture = await guestPost(share, cookie, csrfToken, "api/feedback", {
+        comment: "Bigger", pinpoint: { url: previewUrl, comment: "Bigger", clientId: "cap_1", screenshotExpected: true },
+      });
+      expect(capture.status).toBe(200);
+      expect((await guestPost(share, cookie, csrfToken, "api/preview-screenshot-upload", {
+        clientId: "cap_1", kind: "element", mime: "image/png", screenshot: "aGk=", url: previewUrl,
+      })).status).toBe(200);
+      expect((await guestPost(share, cookie, csrfToken, "api/feedback", {
+        comment: "Agreed", intent: { id: "ann_guest", action: "reply", text: "Agreed" },
+      })).status).toBe(200);
+      expect((await guestPost(share, cookie, csrfToken, "api/feedback", {
+        comment: "Remove", intent: { id: "ann_guest", action: "delete" },
+      })).status).toBe(200);
+      expect((await fetch(`${share.localUrl}api/pinpoint-screenshot?id=ann_guest&kind=element`, { headers: { cookie } })).status).toBe(200);
+
+      // Every guest-facing Pinpoint method that Session Share calls, as Pinpoint registers them.
+      const guestMethods = [
+        "captureGuest", "deleteGuest", "listGuest", "prepareGuestPickerLibrary", "prepareGuestProxy",
+        "publicReviewController", "publicReviewStyles", "replyGuest", "screenshotGuest", "uploadGuestScreenshot",
+      ];
+      const owner = new Set(["issueGuestPass", "revokeGuestPass", "liveTarget"]);
+      const called = instance.pinpoint.filter((call) => !owner.has(call.method));
+      expect([...new Set(called.map((call) => call.method))].sort()).toEqual(guestMethods);
+      for (const call of called) {
+        expect(call.input, call.method).toMatchObject({ threadId: "thr_review", reviewRef, pass: "pass_1" });
+      }
+      // The host worker refuses BB's own port at connect.
+      expect(hostCalls).toEqual([{ method: "fetch", input: { url: "http://preview.example.test/", refusedPorts: [38886] } }]);
+
+      // Pinpoint's real input schemas accept every call Session Share made.
+      await instance.harness.behavior.callRpc("revoke", { shareId: share.id });
+      await vi.waitFor(() => expect(callsOf(instance.pinpoint, "revokeGuestPass")).toHaveLength(1));
+      expect(pinpointContract.guestMethods).toEqual(guestMethods);
+      const checked = new Set<string>();
+      for (const call of instance.pinpoint) {
+        const method = pinpointContract.methods[call.method];
+        if (!method) continue;
+        const parsed = contractSchema(call.method).safeParse(call.input);
+        expect(parsed.success, `${call.method}: ${parsed.error?.message ?? ""}`).toBe(true);
+        checked.add(call.method);
+      }
+      expect([...checked].sort()).toEqual(Object.keys(pinpointContract.methods).sort());
+      // The check has teeth: the payload Pinpoint used to refuse fails it.
+      const proxyInput = callsOf(instance.pinpoint, "prepareGuestProxy")[0]!;
+      expect(contractSchema("prepareGuestProxy").safeParse({ ...proxyInput, url: previewUrl }).success).toBe(false);
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
+  it("keeps a guest's preview error to that guest", async () => {
+    const previewUrl = "http://preview.example.test/";
+    const instance = await reviewHost(fullPinpoint(previewUrl), {
+      hostRpc: ({ input }) => {
+        if ((input as { url: string }).url.includes("/private-path-a")) throw new Error("connection refused");
+        return hostFetch();
+      },
+    });
+    try {
+      await plugin(instance.bb);
+      const { share, cookie: cookieA } = await startReview(instance);
+      const { cookie: cookieB } = await joinGuest(share, share.accessCode!);
+      const tokenA = await proxyTokenOf(share, cookieA);
+      const tokenB = await proxyTokenOf(share, cookieB);
+
+      expect((await fetch(`${share.localUrl}preview/${tokenA}/private-path-a`)).status).toBeGreaterThanOrEqual(500);
+      expect(await proxyErrorOf(share, cookieA)).toContain("/private-path-a");
+      expect(await proxyErrorOf(share, cookieB)).toBeNull();
+
+      // B's own success does not clear A's error, and A's error never reaches B.
+      expect((await fetch(`${share.localUrl}preview/${tokenB}/`)).status).toBe(200);
+      expect(await proxyErrorOf(share, cookieA)).toContain("/private-path-a");
+      expect(await proxyErrorOf(share, cookieB)).toBeNull();
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
+  it("drops a preview error from a request that outlives a rotate", async () => {
+    const previewUrl = "http://preview.example.test/";
+    const { promise: gate, resolve: release } = Promise.withResolvers<void>();
+    const { promise: started, resolve: markStarted } = Promise.withResolvers<void>();
+    const instance = await reviewHost(fullPinpoint(previewUrl), {
+      hostRpc: async ({ input }) => {
+        if ((input as { url: string }).url.includes("/old-epoch")) {
+          markStarted();
+          await gate;
+          throw new Error("connection refused");
+        }
+        return hostFetch();
+      },
+    });
+    try {
+      await plugin(instance.bb);
+      const { share, cookie } = await startReview(instance);
+      const token = await proxyTokenOf(share, cookie);
+      const old = fetch(`${share.localUrl}preview/${token}/old-epoch`).then((response) => response.status, () => 0);
+      await started;
+      const rotated = (await instance.harness.behavior.callRpc("rotate", { shareId: share.id })) as { share: StartedShare };
+      release();
+      expect(await old).not.toBe(200);
+      const fresh = await joinGuest(share, rotated.share.accessCode!);
+      expect(await proxyErrorOf(share, fresh.cookie)).toBeNull();
+      expect(await (await fetch(`${share.localUrl}api/state`, { headers: { cookie: fresh.cookie } })).text()).not.toContain("old-epoch");
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
+  // Pinpoint as it behaves: a renewal replaces the pass and the old one is
+  // refused at once. Every pass is inside the renewal window, so each guest
+  // call renews it. `hold` pauses the next call to a method.
+  function renewingPinpoint(previewUrl: string) {
+    const base = fullPinpoint(previewUrl);
+    const gates = new Map<string, { started: () => void; gate: Promise<void> }>();
+    const state = { issued: 0, live: "", results: [] as Array<{ method: string; pass: string | undefined; ok: boolean }> };
+    const pause = async (method: string) => {
+      const held = gates.get(method);
+      if (!held) return;
+      gates.delete(method);
+      held.started();
+      await held.gate;
+    };
+    return {
+      state,
+      hold(method: string) {
+        const started = Promise.withResolvers<void>();
+        const gate = Promise.withResolvers<void>();
+        gates.set(method, { started: started.resolve, gate: gate.promise });
+        return { started: started.promise, release: () => gate.resolve() };
+      },
+      async handler(method: string, input: PinpointInput) {
+        await pause(method);
+        const ok = input.pass === undefined || input.pass === state.live;
+        state.results.push({ method, pass: input.pass, ok });
+        if (!ok) throw Object.assign(new Error("forbidden"), { code: "forbidden" });
+        return base(method, input);
+      },
+      async issue(input: PinpointInput) {
+        await pause("issueGuestPass");
+        state.issued += 1;
+        state.live = `pass_${state.issued}`;
+        return { reviewRef: input.reviewRef, pass: state.live, expiresAt: Date.now() + 60_000 };
+      },
+    };
+  }
+  const resultsOf = (pinpoint: ReturnType<typeof renewingPinpoint>, method: string) =>
+    pinpoint.state.results.filter((result) => result.method === method);
+
+  it("retries a reply once with the new pass after a concurrent renewal refused the old one", async () => {
+    const previewUrl = "http://preview.example.test/";
+    const pinpoint = renewingPinpoint(previewUrl);
+    const instance = await reviewHost(pinpoint.handler, { issue: pinpoint.issue, hostRpc: () => hostFetch() });
+    try {
+      await plugin(instance.bb);
+      const { share, cookie, csrfToken } = await startReview(instance);
+      const token = await proxyTokenOf(share, cookie);
+      const held = pinpoint.hold("replyGuest");
+      const reply = guestPost(share, cookie, csrfToken, "api/feedback", {
+        comment: "Agreed", intent: { id: "ann_guest", action: "reply", text: "Agreed" },
+      });
+      await held.started;
+      // A preview fetch renews the pass while the reply waits in Pinpoint.
+      expect((await fetch(`${share.localUrl}preview/${token}/`)).status).toBe(200);
+      held.release();
+      expect((await reply).status).toBe(200);
+      const replies = resultsOf(pinpoint, "replyGuest");
+      expect(replies.map((result) => result.ok)).toEqual([false, true]);
+      expect(replies[0]!.pass).not.toBe(replies[1]!.pass);
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
+  it("retries a guest row read when a preview fetch renews the pass during it", async () => {
+    const previewUrl = "http://preview.example.test/";
+    const pinpoint = renewingPinpoint(previewUrl);
+    const instance = await reviewHost(pinpoint.handler, { issue: pinpoint.issue, hostRpc: () => hostFetch() });
+    try {
+      await plugin(instance.bb);
+      const { share, cookie } = await startReview(instance);
+      const token = await proxyTokenOf(share, cookie);
+      const before = resultsOf(pinpoint, "listGuest").length;
+      const held = pinpoint.hold("listGuest");
+      const state = fetch(`${share.localUrl}api/state`, { headers: { cookie } });
+      await held.started;
+      expect((await fetch(`${share.localUrl}preview/${token}/`)).status).toBe(200);
+      held.release();
+      expect((await state).status).toBe(200);
+      expect(resultsOf(pinpoint, "listGuest").slice(before).map((result) => result.ok)).toEqual([false, true]);
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
+  it("never sends a retried reply after a rotate lands during the pass renewal", async () => {
+    const previewUrl = "http://preview.example.test/";
+    const pinpoint = renewingPinpoint(previewUrl);
+    const instance = await reviewHost(pinpoint.handler, { issue: pinpoint.issue, hostRpc: () => hostFetch() });
+    try {
+      await plugin(instance.bb);
+      const { share, cookie, csrfToken } = await startReview(instance);
+      const token = await proxyTokenOf(share, cookie);
+      const reply = pinpoint.hold("replyGuest");
+      const posted = guestPost(share, cookie, csrfToken, "api/feedback", {
+        comment: "Agreed", intent: { id: "ann_guest", action: "reply", text: "Agreed" },
+      }).then((response) => response.status, () => 0);
+      await reply.started;
+      // A concurrent renewal makes Pinpoint refuse the reply's pass.
+      expect((await fetch(`${share.localUrl}preview/${token}/`)).status).toBe(200);
+      // The retry's renewal waits until the rotate has landed.
+      const renewal = pinpoint.hold("issueGuestPass");
+      reply.release();
+      await renewal.started;
+      await instance.harness.behavior.callRpc("rotate", { shareId: share.id });
+      renewal.release();
+      expect(await posted).not.toBe(200);
+      expect(resultsOf(pinpoint, "replyGuest").map((result) => result.ok)).toEqual([false]);
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
+  it("never uploads a screenshot after a rotate lands while the upload gets its pass", async () => {
+    const previewUrl = "http://preview.example.test/";
+    const pinpoint = renewingPinpoint(previewUrl);
+    const instance = await reviewHost(pinpoint.handler, { issue: pinpoint.issue, hostRpc: () => hostFetch() });
+    try {
+      await plugin(instance.bb);
+      const { share, cookie, csrfToken } = await startReview(instance);
+      expect((await guestPost(share, cookie, csrfToken, "api/feedback", {
+        comment: "Bigger", pinpoint: { url: previewUrl, comment: "Bigger", clientId: "cap_1", screenshotExpected: true },
+      })).status).toBe(200);
+      const renewal = pinpoint.hold("issueGuestPass");
+      const upload = guestPost(share, cookie, csrfToken, "api/preview-screenshot-upload", {
+        clientId: "cap_1", kind: "element", mime: "image/png", screenshot: "aGk=", url: previewUrl,
+      }).then((response) => response.status, () => 0);
+      await renewal.started;
+      await instance.harness.behavior.callRpc("rotate", { shareId: share.id });
+      renewal.release();
+      expect(await upload).not.toBe(200);
+      expect(resultsOf(pinpoint, "uploadGuestScreenshot")).toEqual([]);
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
+  it("keeps the revoke until a renewal that was in flight at the stop has surely expired", async () => {
+    const previewUrl = "http://preview.example.test/";
+    const pinpoint = renewingPinpoint(previewUrl);
+    const instance = await reviewHost(pinpoint.handler, {
+      issue: pinpoint.issue, hostRpc: () => hostFetch(),
+      // Pinpoint is down, so the revoke stays queued and its drop time matters.
+      revoke: async () => { throw new Error("Pinpoint is unavailable"); },
+    });
+    try {
+      await plugin(instance.bb);
+      const { share, cookie } = await startReview(instance);
+      const token = await proxyTokenOf(share, cookie);
+      const issued = () => callsOf(instance.pinpoint, "issueGuestPass");
+      const renewal = pinpoint.hold("issueGuestPass");
+      const preview = fetch(`${share.localUrl}preview/${token}/`).then((response) => response.status, () => 0);
+      await renewal.started;
+      const inFlight = issued().at(-1)!;
+      const stopAt = Date.now();
+      await instance.harness.behavior.callRpc("revoke", { shareId: share.id });
+      const [key] = await instance.bb.storage.kv.list("pass-revoke:");
+      expect(key).toBe(`pass-revoke:${inFlight.reviewRef}`);
+      const { queuedAt } = (await instance.bb.storage.kv.get(key!)) as { queuedAt: number };
+      // Pinpoint refuses the renewal after its deadline, and a pass it issues
+      // by then lives one TTL. The revoke must outlive that pass.
+      const { deadline } = inFlight;
+      expect(deadline).toBeTypeOf("number");
+      expect(deadline!).toBeLessThanOrEqual(stopAt + PASS_ISSUE_DEADLINE_MS);
+      expect(queuedAt).toBeGreaterThanOrEqual(stopAt);
+      expect(queuedAt + PASS_REVOKE_MAX_AGE_MS).toBeGreaterThan(deadline! + PINPOINT_PASS_TTL_MS);
+      const before = issued().length;
+      renewal.release();
+      expect(await preview).not.toBe(200);
+      // No issue starts after the stop.
+      expect(await fetch(`${share.localUrl}preview/${token}/`).then((response) => response.status, () => 0)).not.toBe(200);
+      expect(issued()).toHaveLength(before);
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
+  it("retries a failed pass revoke with backoff until Pinpoint is back", async () => {
+    let pinpointDown = true;
+    const instance = await reviewHost(async (method) => (method === "liveTarget" ? { url: "http://preview.example.test/" } : { rows: [] }), {
+      revoke: async () => {
+        if (pinpointDown) throw new Error("Pinpoint is unavailable");
+        return { ok: true };
+      },
+    });
+    try {
+      await plugin(instance.bb);
+      const { share } = await startReview(instance);
+      const reviewRef = callsOf(instance.pinpoint, "issueGuestPass")[0]!.reviewRef!;
+      await instance.harness.behavior.callRpc("revoke", { shareId: share.id });
+      await vi.waitFor(async () => expect(await instance.bb.storage.kv.list("pass-revoke:")).toEqual([`pass-revoke:${reviewRef}`]));
+      expect(callsOf(instance.pinpoint, "revokeGuestPass")).toHaveLength(1);
+      pinpointDown = false;
+      await vi.waitFor(async () => {
+        expect(callsOf(instance.pinpoint, "revokeGuestPass")).toEqual([{ reviewRef }, { reviewRef }]);
+        expect(await instance.bb.storage.kv.list("pass-revoke:")).toEqual([]);
+      }, { timeout: 5_000 });
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
+  it("keeps retrying a failed pass revoke after a restart", async () => {
+    let pinpointDown = true;
+    let instance: FakePluginHost = await reviewHost(async (method) => (method === "liveTarget" ? { url: "http://preview.example.test/" } : { rows: [] }), {
+      revoke: async () => {
+        if (pinpointDown) throw new Error("Pinpoint is unavailable");
+        return { ok: true };
+      },
+    });
+    const calls = (instance as FakePluginHost & { pinpoint: PinpointCall[] }).pinpoint;
+    try {
+      await plugin(instance.bb);
+      const { share } = await startReview(instance);
+      const reviewRef = callsOf(calls, "issueGuestPass")[0]!.reviewRef!;
+      await instance.harness.behavior.callRpc("revoke", { shareId: share.id });
+      await vi.waitFor(async () => expect(await instance.bb.storage.kv.list("pass-revoke:")).toEqual([`pass-revoke:${reviewRef}`]));
+      instance = await instance.harness.lifecycle.reload(plugin);
+      // The new runtime waits for its backoff before it retries.
+      expect(callsOf(calls, "revokeGuestPass")).toHaveLength(1);
+      pinpointDown = false;
+      await vi.waitFor(async () => {
+        expect(callsOf(calls, "revokeGuestPass")).toEqual([{ reviewRef }, { reviewRef }]);
+        expect(await instance.bb.storage.kv.list("pass-revoke:")).toEqual([]);
+      }, { timeout: 5_000 });
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
+  // Lets a test fail kv writes or reads for pass revokes, as a busy disk would.
+  function kvFaults(instance: FakePluginHost) {
+    const faults = { failSet: false, failList: 0, holdSet: null as Promise<void> | null };
+    const kv = instance.bb.storage.kv;
+    const set = kv.set.bind(kv);
+    const list = kv.list.bind(kv);
+    kv.set = (async (key: string, value: unknown) => {
+      if (faults.holdSet && key.startsWith("pass-revoke:")) await faults.holdSet;
+      if (faults.failSet && key.startsWith("pass-revoke:")) throw new Error("SQLITE_BUSY: database is locked");
+      return set(key, value as never);
+    }) as typeof kv.set;
+    kv.list = (async (prefix?: string) => {
+      if (faults.failList > 0 && prefix === "pass-revoke:") {
+        faults.failList -= 1;
+        throw new Error("SQLITE_BUSY: database is locked");
+      }
+      return list(prefix);
+    }) as typeof kv.list;
+    return faults;
+  }
+
+  it("keeps every undelivered revoke until its pass has surely expired, with no count cap", async () => {
+    const instance = await reviewHost(async () => ({ ok: true }), {
+      revoke: async () => { throw new Error("Pinpoint is unavailable"); },
+    });
+    try {
+      // More revokes than the old cap of 256, all young enough that a pass may live.
+      const young = Array.from({ length: 300 }, (_, index) => `pass-revoke:review_${String(index).padStart(4, "0")}`);
+      for (const key of young) await instance.bb.storage.kv.set(key, { queuedAt: Date.now() - 60 * 60_000 });
+      await instance.bb.storage.kv.set("pass-revoke:review_stale", { queuedAt: Date.now() - PASS_REVOKE_MAX_AGE_MS - 1 });
+      await plugin(instance.bb);
+      await vi.waitFor(async () => {
+        expect((await instance.bb.storage.kv.list("pass-revoke:")).sort()).toEqual(young);
+      });
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
+  it("never starts a second revoke call for a review whose call is still in flight", async () => {
+    const { promise: pinpointBack, resolve: answer } = Promise.withResolvers<void>();
+    const instance = await reviewHost(async () => ({ ok: true }), {
+      revoke: async (reviewRef) => {
+        if (reviewRef === "review_fail") throw new Error("Pinpoint is unavailable");
+        await pinpointBack;
+        return { ok: true };
+      },
+    });
+    const revokesOf = (reviewRef: string) => callsOf((instance as typeof instance & { pinpoint: PinpointCall[] }).pinpoint, "revokeGuestPass")
+      .filter((input) => input.reviewRef === reviewRef);
+    try {
+      await instance.bb.storage.kv.set("pass-revoke:review_hang", { queuedAt: Date.now() });
+      await instance.bb.storage.kv.set("pass-revoke:review_fail", { queuedAt: Date.now() });
+      await plugin(instance.bb);
+      // review_fail keeps failing, so retry timers keep firing while review_hang waits.
+      await vi.waitFor(() => expect(revokesOf("review_fail").length).toBeGreaterThanOrEqual(2), { timeout: 5_000 });
+      expect(revokesOf("review_hang")).toHaveLength(1);
+      answer();
+      await vi.waitFor(async () => expect(await instance.bb.storage.kv.list("pass-revoke:")).toEqual(["pass-revoke:review_fail"]));
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  }, 10_000);
+
+  it("bounds revoke calls in flight and sends the rest when slots free up", async () => {
+    const { promise: pinpointBack, resolve: answer } = Promise.withResolvers<void>();
+    const instance = await reviewHost(async () => ({ ok: true }), {
+      revoke: async () => {
+        await pinpointBack;
+        return { ok: true };
+      },
+    });
+    const revokes = () => callsOf((instance as typeof instance & { pinpoint: PinpointCall[] }).pinpoint, "revokeGuestPass");
+    try {
+      const keys = Array.from({ length: 20 }, (_, index) => `pass-revoke:review_${String(index).padStart(2, "0")}`);
+      for (const key of keys) await instance.bb.storage.kv.set(key, { queuedAt: Date.now() });
+      await plugin(instance.bb);
+      await vi.waitFor(() => expect(revokes()).toHaveLength(MAX_PASS_REVOKES_IN_FLIGHT), { timeout: 3_000 });
+      // Later retries find every slot busy and the same reviews still in flight.
+      await new Promise((resolve) => setTimeout(resolve, 3_500));
+      expect(revokes()).toHaveLength(MAX_PASS_REVOKES_IN_FLIGHT);
+      expect(new Set(revokes().map((input) => input.reviewRef)).size).toBe(MAX_PASS_REVOKES_IN_FLIGHT);
+      answer();
+      // Freed slots send the rest without another backoff.
+      await vi.waitFor(async () => {
+        expect(new Set(revokes().map((input) => input.reviewRef)).size).toBe(keys.length);
+        expect(await instance.bb.storage.kv.list("pass-revoke:")).toEqual([]);
+      }, { timeout: 2_000 });
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  }, 15_000);
+
+  it("gives each revoke its own backoff, so failing revokes at the front never block a healthy one", async () => {
+    const instance = await reviewHost(async () => ({ ok: true }), {
+      revoke: async (reviewRef) => {
+        if (reviewRef.startsWith("review_bad")) throw new Error("Pinpoint refused");
+        return { ok: true };
+      },
+    });
+    const revokes = () => callsOf(instance.pinpoint, "revokeGuestPass").map((input) => input.reviewRef!);
+    try {
+      // Eight failing revokes fill every slot ahead of one healthy revoke.
+      const failing = Array.from({ length: MAX_PASS_REVOKES_IN_FLIGHT }, (_, index) => `review_bad${index}`);
+      for (const reviewRef of [...failing, "review_good"]) {
+        await instance.bb.storage.kv.set(`pass-revoke:${reviewRef}`, { queuedAt: Date.now() });
+      }
+      await plugin(instance.bb);
+      // The first cycle: each failure frees its slot for the healthy revoke.
+      await vi.waitFor(() => expect(revokes()).toContain("review_good"), { timeout: 2_000 });
+      expect(revokes().filter((reviewRef) => reviewRef !== "review_good")).toHaveLength(MAX_PASS_REVOKES_IN_FLIGHT);
+      expect(new Set(revokes()).size).toBe(MAX_PASS_REVOKES_IN_FLIGHT + 1);
+      // The healthy revoke leaves the queue. The failing ones stay, each on its own backoff.
+      await vi.waitFor(async () => expect((await instance.bb.storage.kv.list("pass-revoke:")).sort())
+        .toEqual(failing.map((reviewRef) => `pass-revoke:${reviewRef}`).sort()));
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
+  it("warns the owner when a pass revoke cannot be saved, and saves it on a later retry", async () => {
+    let pinpointDown = true;
+    const instance = await reviewHost(async (method) => (method === "liveTarget" ? { url: "http://preview.example.test/" } : { rows: [] }), {
+      revoke: async () => {
+        if (pinpointDown) throw new Error("Pinpoint is unavailable");
+        return { ok: true };
+      },
+    });
+    const faults = kvFaults(instance);
+    try {
+      await plugin(instance.bb);
+      const { share } = await startReview(instance);
+      const reviewRef = callsOf(instance.pinpoint, "issueGuestPass")[0]!.reviewRef!;
+      faults.failSet = true;
+      expect(await instance.harness.behavior.callRpc("revoke", { shareId: share.id })).toEqual({
+        stopped: true,
+        warning: expect.stringContaining("Pinpoint guest pass revoke could not be saved"),
+      });
+      expect(await instance.bb.storage.kv.list("pass-revoke:")).toEqual([]);
+      faults.failSet = false;
+      // The retry timer writes the record, so a restart now keeps the revoke.
+      await vi.waitFor(async () => expect(await instance.bb.storage.kv.list("pass-revoke:")).toEqual([`pass-revoke:${reviewRef}`]), { timeout: 5_000 });
+      pinpointDown = false;
+      await vi.waitFor(async () => expect(await instance.bb.storage.kv.list("pass-revoke:")).toEqual([]), { timeout: 5_000 });
+      expect(callsOf(instance.pinpoint, "revokeGuestPass").at(-1)).toEqual({ reviewRef });
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  }, 15_000);
+
+  it("settles the owner's revoke as soon as Pinpoint accepts it, even while the save is pending", async () => {
+    const instance = await reviewHost(async (method) => (method === "liveTarget" ? { url: "http://preview.example.test/" } : { rows: [] }));
+    const faults = kvFaults(instance);
+    const { promise: saveGate, resolve: releaseSave } = Promise.withResolvers<void>();
+    try {
+      await plugin(instance.bb);
+      const { share } = await startReview(instance);
+      faults.holdSet = saveGate;
+      const startedAt = performance.now();
+      // Pinpoint accepts the revoke at once. The kv write hangs.
+      expect(await instance.harness.behavior.callRpc("revoke", { shareId: share.id })).toEqual({ stopped: true });
+      expect(performance.now() - startedAt).toBeLessThan(1_000);
+      expect(callsOf(instance.pinpoint, "revokeGuestPass")).toHaveLength(1);
+    } finally {
+      releaseSave();
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
+  it("bounds the owner's revoke overall, including a slow synchronous stop", async () => {
+    const { promise: pinpointBack, resolve: answer } = Promise.withResolvers<void>();
+    const instance = await reviewHost(async (method) => (method === "liveTarget" ? { url: "http://preview.example.test/" } : { rows: [] }), {
+      revoke: async () => {
+        await pinpointBack;
+        return { ok: true };
+      },
+    });
+    const faults = kvFaults(instance);
+    const { promise: saveGate, resolve: releaseSave } = Promise.withResolvers<void>();
+    const publish = instance.bb.realtime.publish.bind(instance.bb.realtime);
+    try {
+      await plugin(instance.bb);
+      const { share } = await startReview(instance);
+      faults.holdSet = saveGate;
+      // The stop itself blocks for 2 s, like a slow SQLite delete.
+      instance.bb.realtime.publish = ((channel: string, payload: { state?: string }) => {
+        if (payload?.state === "stopped") {
+          const until = Date.now() + 2_000;
+          while (Date.now() < until) { /* blocks */ }
+        }
+        return publish(channel as never, payload as never);
+      }) as typeof instance.bb.realtime.publish;
+      const startedAt = performance.now();
+      const revoked = await instance.harness.behavior.callRpc("revoke", { shareId: share.id });
+      const elapsed = performance.now() - startedAt;
+      expect(revoked).toEqual({ stopped: true, warning: expect.stringContaining("Pinpoint guest pass revoke could not be saved") });
+      // 5 s in total, not 2 s of stop plus 5 s of waiting.
+      expect(elapsed).toBeGreaterThanOrEqual(4_900);
+      expect(elapsed).toBeLessThan(5_600);
+    } finally {
+      answer();
+      releaseSave();
+      await instance.harness.lifecycle.dispose();
+    }
+  }, 15_000);
+
+  it("retries a failed startup read of stored revokes", async () => {
+    const instance = await reviewHost(async () => ({ ok: true }));
+    const faults = kvFaults(instance);
+    try {
+      await instance.bb.storage.kv.set("pass-revoke:review_left", { queuedAt: Date.now() });
+      faults.failList = 1;
+      await plugin(instance.bb);
+      await vi.waitFor(async () => {
+        expect(callsOf(instance.pinpoint, "revokeGuestPass")).toEqual([{ reviewRef: "review_left" }]);
+        expect(await instance.bb.storage.kv.list("pass-revoke:")).toEqual([]);
+      }, { timeout: 5_000 });
+      expect(faults.failList).toBe(0);
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
+  it("refuses a preview on another port of a loopback BB app URL, and refuses that port at connect", async () => {
+    for (const previewUrl of ["http://127.0.0.1:4000/", "http://localhost:4000/", "http://[::1]:4000/"]) {
+      const instance = await reviewHost(fullPinpoint(previewUrl), { appUrl: "http://localhost:4000", hostRpc: () => hostFetch() });
+      try {
+        await plugin(instance.bb);
+        await expect(startReview(instance), previewUrl).rejects.toThrow(/cannot be a shared preview target/);
+        expect(callsOf(instance.pinpoint, "issueGuestPass"), previewUrl).toEqual([]);
+      } finally {
+        await instance.harness.lifecycle.dispose();
+      }
+    }
+    const hostCalls: Array<{ refusedPorts: number[] }> = [];
+    const previewUrl = "http://preview.example.test/";
+    const instance = await reviewHost(fullPinpoint(previewUrl), {
+      appUrl: "http://localhost:4000",
+      hostRpc: ({ input }) => {
+        hostCalls.push(input as { refusedPorts: number[] });
+        return hostFetch();
+      },
+    });
+    try {
+      await plugin(instance.bb);
+      const { share, cookie } = await startReview(instance);
+      expect((await fetch(`${share.localUrl}preview/${await proxyTokenOf(share, cookie)}/`)).status).toBe(200);
+      expect(hostCalls.map((call) => [...call.refusedPorts].sort())).toEqual([[38886, 4000].sort()]);
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
+  it("refuses a review whose preview names BB's own server, and never fetches it", async () => {
+    // The fake BB server listens on 127.0.0.1:38886 and is served at https://bb.example.test.
+    const aliases = [
+      "https://owner--38886.getbb.app./",
+      "https://bb.example.test./",
+      "https://BB.example.test../",
+      // The same host on the other scheme is still BB.
+      "http://bb.example.test/",
+      "http://bb.example.test:443/",
+      "http://localhost..:38886/",
+      "http://localhost.localdomain:38886/",
+      "http://localhost6:38886/",
+      "http://localhost6.localdomain6:38886/",
+      "http://ip6-localhost:38886/",
+      "http://ip6-loopback:38886/",
+      "http://[::ffff:0:7f00:1]:38886/",
+      "http://[64:ff9b:1::7f00:1]:38886/",
+      "http://[::1]:38886/",
+      "http://0.0.0.0:38886/",
+      "http://bb-rebind.example.test:38886/",
+    ];
+    for (const previewUrl of aliases) {
+      const hostCalls: unknown[] = [];
+      const instance = await reviewHost(fullPinpoint(previewUrl), {
+        appUrl: "https://bb.example.test",
+        hostRpc: (call) => {
+          hostCalls.push(call.input);
+          return hostFetch();
+        },
+      });
+      try {
+        await plugin(instance.bb);
+        await expect(startReview(instance), previewUrl).rejects.toThrow(/cannot be a shared preview target/);
+        expect(await instance.harness.behavior.callRpc("list", null)).toEqual({ shares: [] });
+        expect(hostCalls, previewUrl).toEqual([]);
+        expect(callsOf(instance.pinpoint, "prepareGuestProxy"), previewUrl).toEqual([]);
+      } finally {
+        await instance.harness.lifecycle.dispose();
+      }
+    }
+  }, 30_000);
+
+  it("gives each guest its own preview position; guests never move the owner or each other", async () => {
+    const previewUrl = "http://preview.example.test/";
+    let ownerUrl = previewUrl;
+    const instance = await reviewHost(async (method) => {
+      if (method === "liveTarget") return { url: ownerUrl };
+      if (method === "listGuest") return { rows: [] };
+      return { ok: true };
+    });
+    try {
+      await plugin(instance.bb);
+      const { share, cookie: cookieA, csrfToken: csrfA } = await startReview(instance);
+      const { cookie: cookieB, csrfToken: csrfB } = await joinGuest(share, share.accessCode!);
+
+      expect((await guestNavigate(share, cookieA, csrfA, `${previewUrl}a`)).status).toBe(200);
+      expect(await guestPosition(share, cookieA)).toBe(`${previewUrl}a`);
+      expect(await guestPosition(share, cookieB)).toBe(previewUrl);
+
+      expect((await guestNavigate(share, cookieB, csrfB, `${previewUrl}b`)).status).toBe(200);
+      expect(await guestPosition(share, cookieA)).toBe(`${previewUrl}a`);
+      expect(await guestPosition(share, cookieB)).toBe(`${previewUrl}b`);
+
+      // Each guest's Pinpoint calls use its own position and its own participant.
+      const listed = callsOf(instance.pinpoint, "listGuest");
+      const byParticipant = new Map<string, Set<string>>();
+      for (const input of listed) byParticipant.set(input.participantRef!, (byParticipant.get(input.participantRef!) ?? new Set()).add(input.url!));
+      expect(byParticipant.size).toBe(2);
+      const [aUrls, bUrls] = [...byParticipant.values()];
+      expect(aUrls).not.toContain(`${previewUrl}b`);
+      expect(bUrls).not.toContain(`${previewUrl}a`);
+
+      // The owner's move still reaches every guest.
+      ownerUrl = `${previewUrl}owner`;
+      expect(await guestPosition(share, cookieA)).toBe(`${previewUrl}owner`);
+      expect(await guestPosition(share, cookieB)).toBe(`${previewUrl}owner`);
+
+      // No guest action asks Pinpoint to move the owner's panel.
+      const methods = new Set(instance.pinpoint.map((call) => call.method));
+      expect(methods).toEqual(new Set(["issueGuestPass", "liveTarget", "listGuest"]));
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
+  it("drops every guest position when the code rotates", async () => {
+    const previewUrl = "http://preview.example.test/";
+    const instance = await reviewHost(async (method) => {
+      if (method === "liveTarget") return { url: previewUrl };
+      if (method === "listGuest") return { rows: [] };
       return { ok: true };
     });
     try {
@@ -616,98 +1560,137 @@ describe("persistent session shares", () => {
       const { share, cookie, csrfToken } = await startReview(instance);
       expect((await guestNavigate(share, cookie, csrfToken, `${previewUrl}next`)).status).toBe(200);
       const rotated = (await instance.harness.behavior.callRpc("rotate", { shareId: share.id })) as { share: StartedShare };
-      // A new guest's poll must not replay the old guest's navigation.
-      const fresh = await unlock(share, rotated.share.accessCode!);
-      const freshCookie = fresh.headers.get("set-cookie")!.split(";", 1)[0]!;
-      expect((await fetch(`${share.localUrl}api/state`, { headers: { cookie: freshCookie } })).status).toBe(200);
-      expect(moves).toEqual([`${previewUrl}next`]);
+      expect((await fetch(`${share.localUrl}api/state`, { headers: { cookie } })).status).toBe(401);
+      // A new guest must not see the old guest's position.
+      const fresh = await joinGuest(share, rotated.share.accessCode!);
+      expect(await guestPosition(share, fresh.cookie)).toBe(previewUrl);
     } finally {
       await instance.harness.lifecycle.dispose();
     }
   });
 
-  it("drops a pending guest navigation when the share locks", async () => {
+  it("drops every guest position when the share locks", async () => {
     const previewUrl = "http://preview.example.test/";
-    const moves: string[] = [];
     const viewerPort = await availablePort();
-    const instance = await reviewHost(async (method, input) => {
+    const instance = await reviewHost(async (method) => {
       if (method === "liveTarget") return { url: previewUrl };
       if (method === "listGuest") return { rows: [] };
-      if (method === "navigateLiveTarget") {
-        moves.push(input.url!);
-        return { ok: false };
-      }
       return { ok: true };
-    }, viewerPort);
+    }, { port: viewerPort });
     try {
       await plugin(instance.bb);
       const { share, cookie, csrfToken } = await startReview(instance);
       expect((await guestNavigate(share, cookie, csrfToken, `${previewUrl}next`)).status).toBe(200);
-      const attempts = Array.from({ length: 30 }, (_, index) => new Promise<number>((resolve, reject) => {
-        const outgoing = httpRequest({
-          host: "127.0.0.1", port: viewerPort, method: "POST", path: `/s/${share.id}/api/unlock`,
-          headers: {
-            host: "share.example.test",
-            origin: "https://share.example.test",
-            "cf-connecting-ip": `198.51.100.${index}`,
-            "content-type": "application/json",
-          },
-        }, (incoming) => { incoming.resume(); incoming.on("end", () => resolve(incoming.statusCode ?? 0)); });
-        outgoing.on("error", reject);
-        outgoing.end(JSON.stringify({ accessCode: "incorrect" }));
-      }));
-      expect((await Promise.all(attempts)).every((status) => status === 401)).toBe(true);
-      await vi.waitFor(async () => {
-        const listed = (await instance.harness.behavior.callRpc("list", null)) as { shares: StartedShare[] };
-        expect(listed.shares[0]?.lockedUntil).toBeGreaterThan(Date.now());
-      });
-      await fetch(`${share.localUrl}api/state`, { headers: { cookie } });
-      expect(moves).toEqual([`${previewUrl}next`]);
+      await lockShare(instance, share, viewerPort);
+      expect(await guestPosition(share, cookie)).toBe(previewUrl);
     } finally {
       await instance.harness.lifecycle.dispose();
     }
   });
 
-  for (const outcome of ["returns ok:false", "throws"] as const) {
-    it(`drops an in-flight guest navigation that ${outcome} after the code rotates`, async () => {
+  for (const ending of ["rotate", "lockout"] as const) {
+    it(`refuses a queued guest navigation that waits across a ${ending}`, async () => {
       const previewUrl = "http://preview.example.test/";
-      const moves: string[] = [];
-      const { promise: moveGate, resolve: finishMove } = Promise.withResolvers<void>();
-      const { promise: moveStarted, resolve: markMoveStarted } = Promise.withResolvers<void>();
-      const instance = await reviewHost(async (method, input) => {
-        if (method === "liveTarget") return { url: previewUrl };
-        if (method === "listGuest") return { rows: [] };
-        if (method === "navigateLiveTarget") {
-          moves.push(input.url!);
-          if (moves.length === 1) {
-            markMoveStarted();
-            await moveGate;
-            if (outcome === "throws") throw new Error("owner panel unavailable");
-          }
-          return { ok: false };
+      const viewerPort = await availablePort();
+      let lookupGate: Promise<void> | null = null;
+      let lookupStarted: (() => void) | null = null;
+      const instance = await reviewHost(async (method) => {
+        if (method === "liveTarget") {
+          lookupStarted?.();
+          if (lookupGate) await lookupGate;
+          return { url: previewUrl };
         }
+        if (method === "listGuest") return { rows: [] };
         return { ok: true };
-      });
+      }, { port: viewerPort });
       try {
         await plugin(instance.bb);
         const { share, cookie, csrfToken } = await startReview(instance);
+        const { promise: gate, resolve: release } = Promise.withResolvers<void>();
+        const { promise: started, resolve: markStarted } = Promise.withResolvers<void>();
+        lookupGate = gate;
+        lookupStarted = markStarted;
+        // The poll holds the guest queue, so the move waits behind it.
+        const poll = fetch(`${share.localUrl}api/state`, { headers: { cookie } }).then((response) => response.status, () => 0);
+        await started;
         const navigating = guestNavigate(share, cookie, csrfToken, `${previewUrl}next`).then((response) => response.status);
-        await moveStarted;
-        // Rotate while the old guest's move is still in flight, then let it fail.
-        const rotated = (await instance.harness.behavior.callRpc("rotate", { shareId: share.id })) as { share: StartedShare };
-        finishMove();
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        let nextCode = share.accessCode!;
+        if (ending === "rotate") {
+          nextCode = ((await instance.harness.behavior.callRpc("rotate", { shareId: share.id })) as { share: StartedShare }).share.accessCode!;
+        } else {
+          await lockShare(instance, share, viewerPort);
+        }
+        lookupGate = null;
+        release();
+        await poll;
         expect(await navigating).toBe(401);
-        const fresh = await unlock(share, rotated.share.accessCode!);
-        expect(fresh.status).toBe(200);
-        const freshCookie = fresh.headers.get("set-cookie")!.split(";", 1)[0]!;
-        expect((await fetch(`${share.localUrl}api/state`, { headers: { cookie: freshCookie } })).status).toBe(200);
-        expect((await fetch(`${share.localUrl}api/state`, { headers: { cookie: freshCookie } })).status).toBe(200);
-        expect(moves).toEqual([`${previewUrl}next`]);
+        if (ending === "lockout") {
+          expect(await guestPosition(share, cookie)).toBe(previewUrl);
+        } else {
+          const fresh = await joinGuest(share, nextCode);
+          expect(await guestPosition(share, fresh.cookie)).toBe(previewUrl);
+        }
       } finally {
         await instance.harness.lifecycle.dispose();
       }
     });
   }
+
+  // Sends the headers and half the body now. The rest goes when `finish` runs.
+  function slowGuestPost(share: StartedShare, cookie: string, csrfToken: string, route: string, body: unknown) {
+    const payload = Buffer.from(JSON.stringify(body));
+    const target = new URL(`${share.localUrl}${route}`);
+    const { promise: status, resolve, reject } = Promise.withResolvers<number>();
+    const outgoing = httpRequest({
+      host: target.hostname, port: target.port, method: "POST", path: target.pathname,
+      headers: {
+        cookie, "content-type": "application/json", "x-share-csrf": csrfToken,
+        origin: new URL(share.localUrl).origin, "content-length": String(payload.length),
+      },
+    }, (incoming) => { incoming.resume(); incoming.on("end", () => resolve(incoming.statusCode ?? 0)); });
+    outgoing.on("error", reject);
+    outgoing.write(payload.subarray(0, 4));
+    return { status, finish: () => outgoing.end(payload.subarray(4)) };
+  }
+
+  it("ends a guest request whose body arrives after a lockout", async () => {
+    const previewUrl = "http://preview.example.test/";
+    const viewerPort = await availablePort();
+    const instance = await reviewHost(fullPinpoint(previewUrl), { port: viewerPort });
+    try {
+      await plugin(instance.bb);
+      const { share, cookie, csrfToken } = await startReview(instance);
+      // A capture leaves a screenshot receipt for the upload below.
+      expect((await guestPost(share, cookie, csrfToken, "api/feedback", {
+        comment: "Bigger", pinpoint: { url: previewUrl, comment: "Bigger", clientId: "cap_1", screenshotExpected: true },
+      })).status).toBe(200);
+      const writesBefore = instance.pinpoint.filter((call) => call.method === "captureGuest" || call.method === "uploadGuestScreenshot").length;
+
+      const navigation = slowGuestPost(share, cookie, csrfToken, "api/navigation", { url: `${previewUrl}next` });
+      const feedback = slowGuestPost(share, cookie, csrfToken, "api/feedback", {
+        comment: "Late", pinpoint: { url: previewUrl, comment: "Late", clientId: "cap_2" },
+      });
+      const upload = slowGuestPost(share, cookie, csrfToken, "api/preview-screenshot-upload", {
+        clientId: "cap_1", kind: "element", mime: "image/png", screenshot: "aGk=", url: previewUrl,
+      });
+      // Let the server start each request and wait for its body.
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      await lockShare(instance, share, viewerPort);
+      navigation.finish();
+      feedback.finish();
+      upload.finish();
+
+      expect(await navigation.status).toBe(401);
+      expect(await feedback.status).toBe(401);
+      expect(await upload.status).toBe(403);
+      // The guest session outlives the lockout. Its old requests do not.
+      expect(await guestPosition(share, cookie)).toBe(previewUrl);
+      expect(instance.pinpoint.filter((call) => call.method === "captureGuest" || call.method === "uploadGuestScreenshot")).toHaveLength(writesBefore);
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
 
   function storedIds(instance: FakePluginHost): string[] {
     const database = instance.bb.storage.database() as unknown as Database.Database;

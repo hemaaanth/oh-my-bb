@@ -1,9 +1,16 @@
 import { randomUUID } from "node:crypto";
+import { lookup as dnsLookup } from "node:dns/promises";
+import http from "node:http";
+import https from "node:https";
+import type { LookupFunction } from "node:net";
+import { pipeline, Readable } from "node:stream";
+import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
 import {
   experimental_defineHostEntry,
   type ExperimentalHostWorkerLease,
 } from "@get-bb/plugin-sdk/host";
 import { hostContract } from "./host-contract.js";
+import { effectivePort, isLoopbackHost } from "./lib/host-names.js";
 
 const MIB = 1024 * 1024;
 export const MAX_RESPONSE_BYTES = 32 * MIB;
@@ -85,7 +92,7 @@ async function acquireActiveReservation(
   activeReservedBytes += bytes;
 }
 
-export function responseReservationBytes(response: Response): number {
+export function responseReservationBytes(response: { headers: Headers }): number {
   const rawLength = response.headers.get("content-length");
   if (rawLength === null) return MAX_RESPONSE_BYTES;
   const declaredLength = Number(rawLength);
@@ -137,7 +144,7 @@ function responseLimitMessage(maxBytes: number, actualBytes?: number): string {
 }
 
 export async function readResponseBody(
-  response: Response,
+  response: { body: ReadableStream<Uint8Array> | null },
   maxBytes = MAX_RESPONSE_BYTES,
 ): Promise<Buffer> {
   if (!response.body) return Buffer.alloc(0);
@@ -156,6 +163,126 @@ export async function readResponseBody(
   }
 }
 
+/** Resolves a host name to every address, like `dns.lookup` with `all`. */
+export type PreviewResolver = (
+  hostname: string,
+) => Promise<Array<{ address: string; family: number }>>;
+
+const systemResolver: PreviewResolver = (hostname) =>
+  dnsLookup(hostname, { all: true, verbatim: true });
+
+export interface PreviewResponse {
+  status: number;
+  headers: Headers;
+  body: ReadableStream<Uint8Array> | null;
+}
+
+export const REFUSED_CONNECT_MESSAGE =
+  "A shared preview cannot connect to BB's own port on this machine.";
+
+function decoderFor(encoding: string | null) {
+  switch (encoding?.trim().toLowerCase()) {
+    case "gzip":
+    case "x-gzip":
+      return createGunzip();
+    case "deflate":
+      return createInflate();
+    case "br":
+      return createBrotliDecompress();
+    default:
+      return null;
+  }
+}
+
+/**
+ * Sends one preview GET. The socket connects only to the addresses checked
+ * in its own lookup, so a DNS change after any earlier check cannot reach a
+ * loopback or unspecified address on a refused port (BB's port).
+ */
+export function requestPreview(
+  target: URL,
+  options: {
+    signal: AbortSignal;
+    refusedPorts: readonly number[];
+    resolve?: PreviewResolver;
+  },
+): Promise<PreviewResponse> {
+  const port = Number(effectivePort(target));
+  const guarded = options.refusedPorts.includes(port);
+  // IP literals and listed local names never reach the lookup below.
+  if (guarded && isLoopbackHost(target.hostname)) {
+    return Promise.reject(new Error(REFUSED_CONNECT_MESSAGE));
+  }
+  const resolve = options.resolve ?? systemResolver;
+  const lookup: LookupFunction = (hostname, lookupOptions, callback) => {
+    resolve(hostname).then(
+      (resolved) => {
+        const family = lookupOptions.family === 4 || lookupOptions.family === 6
+          ? lookupOptions.family
+          : 0;
+        const addresses = family
+          ? resolved.filter((entry) => entry.family === family)
+          : resolved;
+        if (addresses.length === 0) {
+          callback(Object.assign(new Error(`Could not resolve ${hostname}.`), { code: "ENOTFOUND" }), "", 0);
+          return;
+        }
+        if (guarded && resolved.some((entry) => isLoopbackHost(entry.address))) {
+          callback(new Error(REFUSED_CONNECT_MESSAGE), "", 0);
+          return;
+        }
+        if (lookupOptions.all) callback(null, addresses);
+        else callback(null, addresses[0]!.address, addresses[0]!.family);
+      },
+      (error: NodeJS.ErrnoException) => callback(error, "", 0),
+    );
+  };
+  const client = target.protocol === "https:" ? https : http;
+  return new Promise((resolvePromise, reject) => {
+    const request = client.request(
+      {
+        protocol: target.protocol,
+        hostname: target.hostname.replace(/^\[|\]$/g, ""),
+        port,
+        path: `${target.pathname}${target.search}`,
+        method: "GET",
+        headers: { accept: "*/*", "accept-encoding": "gzip, deflate, br" },
+        agent: false,
+        lookup,
+        signal: options.signal,
+      },
+      (response) => {
+        const headers = new Headers();
+        for (const [name, value] of Object.entries(response.headers)) {
+          if (value === undefined) continue;
+          if (Array.isArray(value)) {
+            for (const item of value) headers.append(name, item);
+          } else {
+            headers.set(name, value);
+          }
+        }
+        let stream: Readable = response;
+        const empty = response.statusCode === 204 || response.statusCode === 304 ||
+          headers.get("content-length") === "0";
+        const decoder = empty ? null : decoderFor(headers.get("content-encoding"));
+        if (decoder) {
+          // Errors reach the reader through the decoder stream.
+          stream = pipeline(response, decoder, () => undefined);
+          headers.delete("content-encoding");
+          headers.delete("content-length");
+        }
+        resolvePromise({
+          status: response.statusCode ?? 502,
+          headers,
+          body: Readable.toWeb(stream) as unknown as ReadableStream<Uint8Array>,
+        });
+      },
+    );
+    request.on("error", reject);
+    request.end();
+  });
+}
+
 export default experimental_defineHostEntry({
   contract: hostContract,
   handlers: {
@@ -169,10 +296,10 @@ export default experimental_defineHostEntry({
         context.lifecycle.signal,
         AbortSignal.timeout(15_000),
       ]);
-      const response = await fetch(target, {
-        method: "GET",
-        redirect: "manual",
+      // Redirects come back to the plugin server, which checks each hop.
+      const response = await requestPreview(target, {
         signal,
+        refusedPorts: input.refusedPorts,
       });
       const declaredLength = Number(response.headers.get("content-length"));
       if (

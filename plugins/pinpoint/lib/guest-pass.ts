@@ -1,25 +1,27 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { lookup } from "node:dns/promises";
 import type DatabaseNamespace from "better-sqlite3";
 import {
   experimental_PluginRpcRefusal,
   type ExperimentalPluginRpcHandlerContext,
 } from "@get-bb/plugin-sdk";
+import {
+  bbLocalPorts, effectivePort, isIpLiteral, isLoopbackHost, localPort, normalizeHostname, sameServer,
+} from "./host-names";
 
 type Database = DatabaseNamespace.Database;
 
 /** The only plugin allowed to act for review guests. */
 export const GUEST_CALLER_PLUGIN_ID = "session-share";
 export const GUEST_PASS_TTL_MS = 60 * 60_000;
+/**
+ * The latest `deadline` an issue or renewal may carry, from when it arrives.
+ * Pinpoint refuses a request after its deadline, so a pass that the caller
+ * asked for before a stop expires no later than deadline + GUEST_PASS_TTL_MS.
+ */
+export const GUEST_PASS_ISSUE_MAX_WAIT_MS = 60_000;
 /** Most passes that may be active at once. Renewing a review's pass does not count again. */
 export const MAX_ACTIVE_GUEST_PASSES = 256;
-/**
- * Legacy mode lets Session Share call guest RPCs without a pass for a review
- * that was never issued one, and lets a guest move the owner's panel through
- * `navigateLiveTarget`. Turn it off once Session Share sends a pass on every
- * guest call.
- */
-export const guestPassPolicy = { allowMissingPass: true };
-
 /**
  * Appended to lib/store.ts `migrations`. A review keeps its thread, preview
  * origin and revoked marker after its pass expires or is revoked, so the
@@ -42,11 +44,11 @@ export const guestPassMigrations = [
   `CREATE INDEX IF NOT EXISTS idx_guest_pass_expiry ON guest_passes(expires_at)`,
 ] as const;
 
-/** What a guest call was allowed with. `passId` is null for a legacy passless call. */
-export interface GuestPassTicket { reviewRef: string; passId: string | null }
+/** The pass a guest call was allowed with. */
+export interface GuestPassTicket { reviewRef: string; passId: string }
 interface ReviewRow { thread_id: string; preview_origin: string; revoked_at: number | null }
 interface PassRow { pass_id: string; pass_hash: string; expires_at: number }
-interface PassScope { threadId: string; url: string; reviewRef: string; pass?: string | undefined }
+interface PassScope { threadId: string; url: string; reviewRef: string; pass: string }
 
 const digest = (pass: string) => createHash("sha256").update(pass).digest();
 /** An expected refusal. Callers receive `code: "forbidden"`. */
@@ -60,9 +62,47 @@ export function requireGuestCaller(context: ExperimentalPluginRpcHandlerContext 
   }
 }
 
-export function requireLegacyGuestCaller(context: ExperimentalPluginRpcHandlerContext | undefined): void {
-  requireGuestCaller(context);
-  if (!guestPassPolicy.allowMissingPass) throw forbidden("Guests cannot move the owner's Pinpoint panel.");
+/** Resolves a host name to every address it has. Injected in tests. */
+export type HostResolver = (hostname: string) => Promise<readonly string[]>;
+export const systemResolver: HostResolver = async (hostname) =>
+  (await lookup(hostname, { all: true, verbatim: true })).map((entry) => entry.address);
+
+/**
+ * Refuses a preview origin that is one of BB's own servers by spelling: the
+ * same server (case, trailing dots and http/https ignored), or any loopback
+ * alias (or BB Connect share) of a loopback BB port.
+ */
+export function assertNotBbServer(previewOrigin: string, bbUrls: readonly string[]): void {
+  const preview = new URL(previewOrigin);
+  if (bbUrls.some((value) => sameServer(preview, new URL(value)))) {
+    throw forbidden("A guest preview cannot use a BB origin.");
+  }
+  const previewPort = localPort(preview);
+  if (previewPort !== null && bbLocalPorts(bbUrls).has(previewPort)) {
+    throw forbidden("A guest preview cannot use BB's own port.");
+  }
+}
+
+/**
+ * The spelling check above, then DNS: a name on one of BB's local ports must
+ * not resolve to a loopback or unspecified address. A name that does not
+ * resolve on such a port is refused too. Other ports need no lookup.
+ */
+export async function assertResolvesAwayFromBb(
+  previewOrigin: string, bbUrls: readonly string[], resolve: HostResolver = systemResolver,
+): Promise<void> {
+  assertNotBbServer(previewOrigin, bbUrls);
+  const preview = new URL(previewOrigin);
+  if (isIpLiteral(preview.hostname) || !bbLocalPorts(bbUrls).has(effectivePort(preview))) return;
+  let addresses: readonly string[];
+  try {
+    addresses = await resolve(normalizeHostname(preview.hostname));
+  } catch {
+    throw forbidden("Pinpoint could not resolve this preview host on BB's port.");
+  }
+  if (addresses.length === 0 || addresses.some(isLoopbackHost)) {
+    throw forbidden("A guest preview cannot resolve to BB's own port.");
+  }
 }
 
 /** Every method is synchronous, so a check and the write that follows it cannot interleave with a revoke. */
@@ -72,17 +112,21 @@ export function guestPasses(db: Database) {
   const currentPass = (reviewRef: string, now: number) =>
     db.prepare(`SELECT pass_id, pass_hash, expires_at FROM guest_passes WHERE review_ref=? AND expires_at>?`).get(reviewRef, now) as PassRow | undefined;
 
-  /** True while the pass (or passless legacy access) behind `ticket` still holds. */
+  /** True while the pass behind `ticket` still holds. */
   function holds(ticket: GuestPassTicket, now = Date.now()): boolean {
     const bound = review(ticket.reviewRef);
-    if (ticket.passId === null) return !bound && guestPassPolicy.allowMissingPass;
     return Boolean(bound && bound.revoked_at === null && currentPass(ticket.reviewRef, now)?.pass_id === ticket.passId);
   }
 
   return {
-    /** Issues a new pass. Passing a `reviewRef` renews that review and replaces its old pass. */
-    issue(input: { threadId: string; previewOrigin: string; reviewRef?: string | undefined }, now = Date.now()) {
+    /**
+     * Issues a new pass. Passing a `reviewRef` renews that review and replaces its old pass.
+     * A request after its `deadline` is refused, so its pass expires by deadline + TTL.
+     */
+    issue(input: { threadId: string; previewOrigin: string; reviewRef?: string | undefined; deadline: number }, now = Date.now()) {
       return db.transaction(() => {
+        if (now > input.deadline) throw forbidden("This pass request arrived after its deadline.");
+        if (input.deadline - now > GUEST_PASS_ISSUE_MAX_WAIT_MS) throw forbidden("This pass request's deadline is too far ahead.");
         db.prepare(`DELETE FROM guest_passes WHERE expires_at<=?`).run(now);
         const reviewRef = input.reviewRef ?? `review_${randomBytes(32).toString("hex")}`;
         const bound = review(reviewRef);
@@ -104,7 +148,7 @@ export function guestPasses(db: Database) {
         return { reviewRef, pass, expiresAt };
       })();
     },
-    /** Ends the pass and leaves a tombstone, so the review cannot be renewed or used without a pass. */
+    /** Ends the pass and leaves a tombstone, so the review can never be renewed. */
     revoke(reviewRef: string, now = Date.now()): void {
       db.transaction(() => {
         db.prepare(`DELETE FROM guest_passes WHERE review_ref=?`).run(reviewRef);
@@ -117,13 +161,9 @@ export function guestPasses(db: Database) {
     /** Refuses callers other than Session Share, and any wrong, expired, revoked or out-of-scope pass. */
     check(context: ExperimentalPluginRpcHandlerContext | undefined, scope: PassScope, now = Date.now()): GuestPassTicket {
       requireGuestCaller(context);
+      // Every guest call needs a pass. There is no passless mode.
+      if (typeof scope.pass !== "string" || !scope.pass) throw forbidden("A guest pass is required.");
       const bound = review(scope.reviewRef);
-      if (scope.pass === undefined) {
-        // A review that has, or had, a pass never falls back to passless access.
-        if (bound) throw forbidden("A guest pass is required for this review.");
-        if (!guestPassPolicy.allowMissingPass) throw forbidden("A guest pass is required.");
-        return { reviewRef: scope.reviewRef, passId: null };
-      }
       const stored = currentPass(scope.reviewRef, now);
       const expected = stored ? Buffer.from(stored.pass_hash, "hex") : null;
       const given = digest(scope.pass);
