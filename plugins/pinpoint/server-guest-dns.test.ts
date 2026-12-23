@@ -41,6 +41,9 @@ describe("guest pass DNS boundary", () => {
       ["rebind-any6.example.test", ["::"]],
       ["rebind-mapped.example.test", ["::ffff:127.0.0.1"]],
       ["rebind-nat64.example.test", ["64:ff9b:1::7f00:1"]],
+      // RFC 6052 /56 layout: 127.0.0.1 sits in other bits. Local-use NAT64 fails closed.
+      ["rebind-nat64-56.example.test", ["64:ff9b:1:7f:0:1::"]],
+      ["rebind-nat64-local.example.test", ["64:ff9b:1::808:808"]],
       // One loopback answer among public ones is enough: the client may pick it.
       ["rebind-mixed.example.test", ["203.0.113.7", "127.0.0.1"]],
       ["rebind-empty.example.test", []],
@@ -77,5 +80,14 @@ describe("guest pass DNS boundary", () => {
     await expect(assertResolvesAwayFromBb("http://public.example.test:4000", bb, resolver)).resolves.toBeUndefined();
     await expect(assertResolvesAwayFromBb("http://alias.example.test:4001", bb, resolver)).resolves.toBeUndefined();
     expect(resolver).toHaveBeenCalledTimes(2);
+  });
+
+  it("refuses BB's own host on the other scheme", async () => {
+    // BB is https://bb.example.test. The same host over http is still BB.
+    for (const origin of ["http://bb.example.test", "http://bb.example.test.", "http://bb.example.test:443"]) {
+      await expect(issue(origin), origin).rejects.toMatchObject({ code: "forbidden", message: expect.stringContaining("BB origin") });
+    }
+    await expect(issue("http://bb.example.test:8080")).resolves.toMatchObject({ reviewRef: expect.any(String) });
+    expect(lookup).not.toHaveBeenCalled();
   });
 });

@@ -6,7 +6,7 @@ import {
   type ExperimentalPluginRpcHandlerContext,
 } from "@get-bb/plugin-sdk";
 import {
-  connectSharePort, effectivePort, isIpLiteral, isLoopbackHost, normalizeHostname, normalizedOrigin,
+  bbLocalPorts, effectivePort, isIpLiteral, isLoopbackHost, localPort, normalizeHostname, sameServer,
 } from "./host-names";
 
 type Database = DatabaseNamespace.Database;
@@ -56,37 +56,19 @@ export function requireGuestCaller(context: ExperimentalPluginRpcHandlerContext 
   }
 }
 
-/** The local port a URL reaches on this machine, or null when it is not a loopback name. */
-function localPort(url: URL): string | null {
-  const connectPort = connectSharePort(url.hostname);
-  if (connectPort) return connectPort;
-  if (!isLoopbackHost(url.hostname)) return null;
-  return effectivePort(url);
-}
-
 /** Resolves a host name to every address it has. Injected in tests. */
 export type HostResolver = (hostname: string) => Promise<readonly string[]>;
 export const systemResolver: HostResolver = async (hostname) =>
   (await lookup(hostname, { all: true, verbatim: true })).map((entry) => entry.address);
 
-/** BB's local ports: every BB URL that is a loopback name or a BB Connect share. */
-function bbLocalPorts(bbUrls: readonly string[]): Set<string> {
-  const ports = new Set<string>();
-  for (const value of bbUrls) {
-    const port = localPort(new URL(value));
-    if (port !== null) ports.add(port);
-  }
-  return ports;
-}
-
 /**
  * Refuses a preview origin that is one of BB's own servers by spelling: the
- * same origin (case and trailing dots ignored), or any loopback alias (or BB
- * Connect share) of a loopback BB port.
+ * same server (case, trailing dots and http/https ignored), or any loopback
+ * alias (or BB Connect share) of a loopback BB port.
  */
 export function assertNotBbServer(previewOrigin: string, bbUrls: readonly string[]): void {
   const preview = new URL(previewOrigin);
-  if (bbUrls.some((value) => normalizedOrigin(new URL(value)) === normalizedOrigin(preview))) {
+  if (bbUrls.some((value) => sameServer(preview, new URL(value)))) {
     throw forbidden("A guest preview cannot use a BB origin.");
   }
   const previewPort = localPort(preview);
