@@ -166,7 +166,7 @@ export interface GuestShareRegistration {
   /**
    * Ties a guest request to the share's guest actions as they are when the
    * request arrives. The guest server calls it before its first await, so a
-   * rotate or lockout during a slow body still ends the request.
+   * rotate or revoke during a slow body still ends the request.
    */
   bindGuestRequest?(stillAllowed: StillAllowed): StillAllowed;
   getState(participantRef: string, stillAllowed: StillAllowed): Promise<GuestState>;
@@ -662,8 +662,8 @@ export async function createGuestServer(
       // every await, and right before every queued write.
       const shareLive = (at: number) =>
         shares.get(shareId) === share && (share.expiresAt === null || share.expiresAt > at);
-      // Bound before the first await: a body that arrives after a lockout
-      // belongs to the guest actions that the lockout ended.
+      // Bound before the first await: a body that arrives after a rotate or
+      // revoke belongs to the guest actions that it ended.
       const bind = (allowed: StillAllowed) => share.bindGuestRequest?.(allowed) ?? allowed;
       const stillAllowed = bind(() => {
         const at = Date.now();
@@ -738,7 +738,12 @@ export async function createGuestServer(
           sendJson(response, 401, { error: INVITE_FAILED_MESSAGE });
           return;
         }
-        store.clearAttempts(shareId, client);
+        // The invite is spent now. Nothing may stop the cookie from going out.
+        try {
+          store.clearAttempts(shareId, client);
+        } catch {
+          // Old attempts expire on their own.
+        }
         setSessionCookie(response, shareId, newToken, expiresAt, redeemedAt);
         sendJson(response, 200, { ok: true });
         return;

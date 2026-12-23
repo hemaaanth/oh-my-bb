@@ -2258,6 +2258,9 @@ describe("persistent session shares", () => {
       expect((await fetch(`${restored.localUrl}api/state`, { headers: { cookie } })).status).toBe(200);
       expect((await unlock(restored, "wrong-code-0000")).status).toBe(401);
       expect((await unlock(restored, share.accessCode)).status).toBe(200);
+      // Old code shares keep their code only. A later rotate would strand a named guest.
+      await expect(instance.harness.behavior.callRpc("addGuest", { shareId: share.id, name: "Pat", role: "viewer" }))
+        .rejects.toThrow(/access code/);
     } finally {
       await instance.harness.lifecycle.dispose();
     }

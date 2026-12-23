@@ -310,6 +310,22 @@ describe("guest server", () => {
       expect((await unlock(server, status.id, "anything")).status).toBe(403);
     });
 
+    it("still sends the cookie when clearing old attempts fails after a redeem", async () => {
+      const store = testStore();
+      const server = await createGuestServer({ port: 0, store, log: vi.fn() });
+      handles.push(server);
+      const status = shareStatus("share_invite_clear", "view");
+      status.access = "invite";
+      await server.addShare(inviteRegistration(status));
+      const guest = addGuest(store, status.id, "viewer");
+      vi.spyOn(store, "clearAttempts").mockImplementation(() => {
+        throw new Error("database is locked");
+      });
+      const response = await redeem(server, status.id, guest.secret);
+      expect(response.status).toBe(200);
+      expect(response.headers.get("set-cookie")).toContain("bb_session_share=");
+    });
+
     it("does not redeem an invite on another share", async () => {
       const store = testStore();
       const server = await createGuestServer({ port: 0, store, log: vi.fn() });

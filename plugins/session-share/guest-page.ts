@@ -24,16 +24,17 @@ const GUEST_STYLE = String.raw`
 `;
 
 const GUEST_SCRIPT = String.raw`
-const bootStatus=document.getElementById('boot-status'),login=document.getElementById('login'),loginText=document.getElementById('login-text'),guestName=document.getElementById('guest-name'),loginForm=document.getElementById('login-form'),accessCode=document.getElementById('access-code'),loginError=document.getElementById('login-error'),unavailable=document.getElementById('unavailable'),proxyError=document.getElementById('proxy-error'),sharedSession=document.getElementById('shared-session'),timeline=document.getElementById('timeline'),title=document.getElementById('title'),expiry=document.getElementById('expiry'),activeDot=document.getElementById('active-dot'),pinpointStage=document.getElementById('pinpoint-stage'),pinpointRoot=document.getElementById('pinpoint-root'),newActivity=document.getElementById('new-activity');
-let csrf='',lastMaxSeq=-1,hasLoaded=false,stopped=false,knownExpiresAt=0,inviteError='';
+const bootStatus=document.getElementById('boot-status'),login=document.getElementById('login'),loginText=document.getElementById('login-text'),guestName=document.getElementById('guest-name'),loginForm=document.getElementById('login-form'),joinButton=document.getElementById('join'),accessCode=document.getElementById('access-code'),loginError=document.getElementById('login-error'),unavailable=document.getElementById('unavailable'),proxyError=document.getElementById('proxy-error'),sharedSession=document.getElementById('shared-session'),timeline=document.getElementById('timeline'),title=document.getElementById('title'),expiry=document.getElementById('expiry'),activeDot=document.getElementById('active-dot'),pinpointStage=document.getElementById('pinpoint-stage'),pinpointRoot=document.getElementById('pinpoint-root'),newActivity=document.getElementById('new-activity');
+let csrf='',lastMaxSeq=-1,hasLoaded=false,stopped=false,knownExpiresAt=0,inviteError='',joining=false;
 // The invite secret is in the fragment, so it never reaches a server log.
-// Take it out of the address bar at once. Opening the page spends nothing.
+// Take it out of the address bar at once. Opening the page spends nothing:
+// only a click on Join redeems it, so a link scanner cannot use it up.
 const inviteMatch=location.hash.match(/(?:^#|&)invite=([A-Za-z0-9_-]+)/);
 let invite=inviteMatch?inviteMatch[1]:'';
 if(inviteMatch)history.replaceState(null,'',location.pathname+location.search);
 const reducedMotion=window.matchMedia('(prefers-reduced-motion: reduce)');
 function finishBoot(){document.body.classList.remove('booting')}
-function showSignIn(password){sharedSession.classList.add('hidden');pinpointStage.classList.add('hidden');guestName.classList.add('hidden');loginText.textContent=inviteError||(password?'Enter the access code that came with this link.':'This share uses personal invite links. Ask the owner for a new link.');loginForm.classList.toggle('hidden',!password);login.classList.remove('hidden');finishBoot()}
+function showSignIn(password){sharedSession.classList.add('hidden');pinpointStage.classList.add('hidden');guestName.classList.add('hidden');loginText.textContent=invite?(inviteError||'You were invited to this shared session. This link works once.'):inviteError||(password?'Enter the access code that came with this link.':'This share uses personal invite links. Ask the owner for a new link.');loginForm.classList.toggle('hidden',!password||!!invite);joinButton.classList.toggle('hidden',!invite);login.classList.remove('hidden');finishBoot()}
 async function redeem(code){const response=await fetch('./api/redeem',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({invite:code})});if(response.ok)return true;if(response.status===404||response.status===410){showUnavailable();return false}const data=await response.json().catch(()=>({}));inviteError=data.error||'This invite link was already used or is not valid.';return false}
 function showUnavailable(){stopped=true;login.classList.add('hidden');sharedSession.classList.add('hidden');pinpointStage.classList.add('hidden');newActivity.classList.add('hidden');unavailable.classList.remove('hidden');document.title='Shared session unavailable';finishBoot()}
 function atBottom(){return window.innerHeight+window.scrollY>=document.documentElement.scrollHeight-120}
@@ -47,7 +48,6 @@ async function loadState(){
   if(response.status===404||response.status===410){showUnavailable();return}
   if(response.status===401){
     const info=await response.json().catch(()=>({}));
-    if(invite){const code=invite;invite='';if(await redeem(code))return loadState();if(stopped)return}
     showSignIn(info.access==='password');return;
   }
   if(!response.ok)throw new Error('Unable to load the shared session.');
@@ -82,6 +82,7 @@ async function loadState(){
   finishBoot();
 }
 async function poll(){try{await loadState()}catch{if(knownExpiresAt>0&&Date.now()>=knownExpiresAt)showUnavailable();else if(document.body.classList.contains('booting'))bootStatus.textContent='Reconnecting…';else expiry.textContent='Reconnecting…'}finally{if(!stopped)setTimeout(poll,2000)}}
+joinButton.addEventListener('click',async()=>{if(joining||!invite)return;joining=true;joinButton.disabled=true;const code=invite;invite='';try{if(await redeem(code)){hasLoaded=false;await loadState()}else if(!stopped)showSignIn(false)}catch{invite=code;inviteError='Could not reach the shared session. Try again.';showSignIn(false)}finally{joining=false;joinButton.disabled=false}});
 loginForm.addEventListener('submit',async(event)=>{event.preventDefault();loginError.textContent='';const response=await fetch('./api/unlock',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({accessCode:accessCode.value.trim()})});if(!response.ok){const data=await response.json().catch(()=>({error:'Could not unlock this session.'}));loginError.textContent=data.error;return}accessCode.value='';hasLoaded=false;await loadState()});
 poll();
 `;
@@ -181,6 +182,7 @@ ${reviewEnabled ? '<link rel="stylesheet" href="./pinpoint-styles.css" />' : ""}
 <div id="boot" class="boot" role="status"><span id="boot-status">Opening shared session…</span></div>
 <div id="login" class="login hidden">
   <div class="login-inner"><h1>Private session</h1><p id="login-text">Enter the access code that came with this link.</p>
+  <button id="join" class="primary hidden" type="button">Join</button>
   <form id="login-form" class="hidden">
     <label class="field" for="access-code"><span>Access code</span><input id="access-code" name="accessCode" type="text" autocomplete="one-time-code" autocapitalize="none" spellcheck="false" required autofocus placeholder="quiet-river-4821" /></label>
     <button class="primary" type="submit">Continue</button><div id="login-error" class="login-error" role="alert"></div>

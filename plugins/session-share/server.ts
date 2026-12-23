@@ -1229,8 +1229,9 @@ export default async function plugin(bb: BbPluginApi) {
         : null;
       // One counter for owner and guest moves, so the newest move wins.
       let navigationRevision = 0;
-      // Each guest session's own position. Rotate, lockout, revoke and expiry
-      // start a new epoch and clear every position.
+      // Each guest session's own position. Rotate, revoke and expiry start a
+      // new epoch and clear every position. A lockout does not: it stops
+      // guessing only.
       const guestNavigation = new Map<string, GuestNavigation>();
       let guestEpoch = 0;
       const navigationFor = (participantRef: string): GuestNavigation | null => {
@@ -1663,6 +1664,11 @@ export default async function plugin(bb: BbPluginApi) {
     const stored = storedShare(input.shareId);
     if (!stored || !persistentShareIsCurrent(stored)) {
       throw new Error("This share is not live. Start a new share first.");
+    }
+    // Old access-code shares keep their code only. A rotate there would end
+    // a named guest's session for good, because its link is already spent.
+    if (stored.accessCredentials) {
+      throw new Error("This share uses an access code. Start a new share to add named guests.");
     }
     const secret = randomBytes(32).toString("base64url");
     // Pinpoint accepts [A-Za-z0-9._:-] in a participant id, so no underscore.
