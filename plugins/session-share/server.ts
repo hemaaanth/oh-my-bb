@@ -2281,6 +2281,7 @@ export default async function plugin(bb: BbPluginApi) {
           return { exitCode: 0, stdout: rows.length ? rows.map(formatAuditRow).join("\n") : "No audit rows for that thread." };
         }
         if (command === "guest") {
+          if ("login" in flags) return { exitCode: 2, stderr: "--login was removed in 0.8.0. Use --name to make an invite link.\n" };
           const threadId = positionals[0] ?? ctx.threadId;
           if (!threadId) return { exitCode: 1, stderr: "No thread id." };
           const name = (flags.name ?? "").trim();

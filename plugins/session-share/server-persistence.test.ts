@@ -2307,6 +2307,21 @@ describe("persistent session shares", () => {
     }
   });
 
+  it("refuses the removed guest --login flag and creates no invite", async () => {
+    const instance = quickHost(await availablePort());
+    try {
+      await plugin(instance.bb);
+      const share = await start(instance, "thr_login");
+      const cli = await instance.harness.behavior.runCli(["guest", "thr_login", "--name", "Lin", "--login", "lin@example.test"], {} as never);
+      expect(cli).toMatchObject({ exitCode: 2, stderr: "--login was removed in 0.8.0. Use --name to make an invite link.\n" });
+      expect(cli.stdout ?? "").not.toContain("#invite=");
+      const { guests } = (await instance.harness.behavior.callRpc("guests", { shareId: share.id })) as { guests: unknown[] };
+      expect(guests).toEqual([]);
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
   it("accepts each invite once", async () => {
     const instance = quickHost(await availablePort());
     try {
