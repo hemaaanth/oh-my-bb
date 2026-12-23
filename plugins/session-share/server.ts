@@ -2,7 +2,16 @@ import { randomBytes } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { guestRoleSchema, rpcContract, type ShareMode, type ShareStatus, type TunnelMode } from "./contract.js";
+import {
+  guestRoleSchema,
+  rpcContract,
+  tailnetLoginSchema,
+  tunnelModeSchema,
+  type ShareMode,
+  type ShareStatus,
+  type TunnelMode,
+  type WayInAvailability,
+} from "./contract.js";
 import { AUDIT_EVENT_LABELS } from "./audit-labels.js";
 import type { GuestRole } from "./guest-role.js";
 import {
@@ -33,6 +42,7 @@ import {
   renderSharedMarkdown,
 } from "./markdown.js";
 import { startCloudflareTunnel, type TunnelHandle } from "./tunnel.js";
+import { startTailscaleWayIn, tailscaleAvailability } from "./tailscale.js";
 import {
   SHARE_MIGRATIONS,
   createShareStore,
@@ -72,6 +82,13 @@ interface TunnelState {
 
 const pinpointGuestPassOutputSchema = z.object({ reviewRef: z.string(), pass: z.string(), expiresAt: z.number() });
 const pinpointOkOutputSchema = z.object({ ok: z.literal(true) });
+/** Ways in anyone on the internet can reach. Each needs the owner's confirm. */
+const PUBLIC_WAYS_IN: ReadonlySet<TunnelMode> = new Set(["quick", "custom", "funnel"]);
+const ADDRESS_CHANGED_NOTE = "The address changed after a restart. Links you have not sent yet name the old address: resend them.";
+export const PUBLIC_CONFIRM_RENDERER = "public-share-confirm";
+const PUBLIC_CONFIRM_TIMEOUT_MS = 5 * 60_000;
+const isApproval = (value: unknown): boolean =>
+  value !== null && typeof value === "object" && (value as { approve?: unknown }).approve === true;
 /** Renew a Pinpoint guest pass when less than this much of its hour is left. */
 const GUEST_PASS_RENEW_MS = 5 * 60_000;
 /** One preview position per guest session, at most. Matches the guest session cap. */
@@ -170,6 +187,13 @@ function threadTitle(thread: {
   return thread.title?.trim() || thread.titleFallback?.trim() || "Shared session";
 }
 
+interface TunnelConfiguration {
+  cloudflaredPath: string;
+  tailscalePath: string;
+  customHostname: string;
+  tunnelToken: string;
+}
+
 function sharePath(shareId: string): string {
   return `/s/${encodeURIComponent(shareId)}/`;
 }
@@ -178,13 +202,11 @@ function normalizeTunnelConfiguration(configuration: {
   cloudflaredPath: string;
   customHostname: string;
   tunnelToken?: string;
-}): {
-  cloudflaredPath: string;
-  customHostname: string;
-  tunnelToken: string;
-} {
+  tailscalePath?: string;
+}): TunnelConfiguration {
   return {
     cloudflaredPath: configuration.cloudflaredPath.trim() || "cloudflared",
+    tailscalePath: configuration.tailscalePath?.trim() || "tailscale",
     customHostname: configuration.customHostname
       .trim()
       .replace(/^https?:\/\//, "")
@@ -666,6 +688,12 @@ export default async function plugin(bb: BbPluginApi) {
       description: "Executable name or full path.",
       default: "cloudflared",
     },
+    tailscalePath: {
+      type: "string",
+      label: "tailscale executable",
+      description: "Executable name or full path. Used for Tailscale Funnel and Serve.",
+      default: "tailscale",
+    },
     viewerPort: {
       type: "string",
       label: "Viewer port",
@@ -683,6 +711,8 @@ export default async function plugin(bb: BbPluginApi) {
   const tunnelState: Record<TunnelMode, TunnelState> = {
     quick: { handle: null, ready: false, retryCount: 0 },
     custom: { handle: null, ready: false, retryCount: 0 },
+    funnel: { handle: null, ready: false, retryCount: 0 },
+    serve: { handle: null, ready: false, retryCount: 0 },
   };
   // Owner actions (start, revoke, rotate, restore) share one queue. Guest
   // requests use a queue per share, so a busy guest never delays a revoke.
@@ -862,30 +892,38 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
 
+  /** Start the tunnel for one way in. Each way in points at its own listener. */
   async function ensureTunnel(
     mode: TunnelMode,
-    configuration: {
-      cloudflaredPath: string;
-      customHostname: string;
-      tunnelToken: string;
-    },
-    localUrl: string,
+    configuration: TunnelConfiguration,
+    server: GuestServerHandle,
   ): Promise<TunnelHandle> {
     const state = tunnelState[mode];
     if (state.handle) return state.handle;
-    const tunnel = await startCloudflareTunnel({
-      cloudflaredPath: configuration.cloudflaredPath,
-      localUrl,
-      mode,
-      ...(mode === "custom"
-        ? {
-            customHostname: configuration.customHostname,
-            tunnelToken: configuration.tunnelToken,
-          }
-        : {}),
-      log: (message) => bb.log.info(`[cloudflared:${mode}] ${message}`),
-    });
+    const target = server.wayInTargets[mode];
+    if (!target) throw new Error(`The ${mode} way in is not available on this platform.`);
+    const tunnel = mode === "funnel" || mode === "serve"
+      ? await startTailscaleWayIn({ tailscalePath: configuration.tailscalePath, wayIn: mode, target })
+      : await startCloudflareTunnel({
+          cloudflaredPath: configuration.cloudflaredPath,
+          localUrl: target,
+          mode,
+          ...(mode === "custom"
+            ? {
+                customHostname: configuration.customHostname,
+                tunnelToken: configuration.tunnelToken,
+              }
+            : {}),
+          log: (message) => bb.log.info(`[cloudflared:${mode}] ${message}`),
+        });
     state.handle = tunnel;
+    // Tailscale handlers live in tailscaled. There is nothing to recover.
+    if (mode === "funnel" || mode === "serve") {
+      void tunnel.reachable.then(() => {
+        if (state.handle === tunnel) markTunnelReady(mode);
+      });
+      return tunnel;
+    }
     void tunnel.reachable.then(
       () => {
         if (state.handle === tunnel) markTunnelReady(mode);
@@ -927,10 +965,12 @@ export default async function plugin(bb: BbPluginApi) {
     const replacement = await ensureTunnel(
       "quick",
       normalizeTunnelConfiguration(await settings.get()),
-      guestServer.tunnelUrl,
+      guestServer,
     );
     for (const share of quickShares) {
       share.status.publicUrl = `${replacement.publicUrl}${sharePath(share.status.id)}`;
+      // Links sent before this point name the old address.
+      share.status.addressChanged = true;
       shareStore.updatePublicUrl(share.status.id, share.status.publicUrl);
       share.status.ready = false;
       bb.realtime.publish("session-share", {
@@ -973,7 +1013,7 @@ export default async function plugin(bb: BbPluginApi) {
         await ensureTunnel(
           "custom",
           tunnelConfiguration,
-          guestServer.tunnelUrl,
+          guestServer,
         );
       } catch (error) {
         bb.log.warn(`could not restart custom tunnel: ${String(error)}`);
@@ -1279,7 +1319,7 @@ export default async function plugin(bb: BbPluginApi) {
       const tunnel = await ensureTunnel(
         input.tunnelMode,
         tunnelConfiguration,
-        server.tunnelUrl,
+        server,
       );
 
       const startedAt = restored?.startedAt ?? Date.now();
@@ -1306,6 +1346,8 @@ export default async function plugin(bb: BbPluginApi) {
         startedAt,
         expiresAt,
         lockedUntil: null,
+        // A restart gave this quick share a new address. Old links fail.
+        ...(restored && restored.publicUrl !== `${tunnel.publicUrl}${path}` ? { addressChanged: true } : {}),
       };
       const serializeGuest = createQueue();
       // The owner's Pinpoint panel position. Every guest follows it until the
@@ -1489,6 +1531,7 @@ export default async function plugin(bb: BbPluginApi) {
 
       await server.addShare({
         id: shareId,
+        wayIn: input.tunnelMode,
         publicHost: () => new URL(status.publicUrl).host,
         accessCredentials,
         expiresAt,
@@ -1753,6 +1796,51 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
 
+  /**
+   * Ask the owner in the thread composer before a public way in opens.
+   * No answer in five minutes, a cancel, or anything but `approve: true` is no.
+   * shortcut: an agent in the thread can answer this form with
+   * `bb thread interactions respond`, or call the RPC through
+   * `bb plugin rpc call`. Closing that needs an owner-only answer in BB Core.
+   */
+  /** Which ways in can start now, and why not. */
+  async function waysIn(configuration: TunnelConfiguration): Promise<Record<TunnelMode, WayInAvailability>> {
+    const cloudflared = await executableAvailable(configuration.cloudflaredPath);
+    const missing = { available: false, reason: "cloudflared is not installed." };
+    const ok = { available: true, reason: null };
+    const [funnel, serve] = await Promise.all([
+      tailscaleAvailability(configuration.tailscalePath, "funnel"),
+      tailscaleAvailability(configuration.tailscalePath, "serve"),
+    ]);
+    return {
+      quick: cloudflared ? ok : missing,
+      custom: !cloudflared
+        ? missing
+        : configuration.customHostname && configuration.tunnelToken
+          ? ok
+          : { available: false, reason: "Add a custom hostname and tunnel token in settings." },
+      funnel,
+      serve,
+    };
+  }
+
+  async function confirmPublicStart(threadId: string, tunnelMode: TunnelMode): Promise<void> {
+    if (!PUBLIC_WAYS_IN.has(tunnelMode)) return;
+    const result = await bb.ui.requestInput({
+      threadId,
+      rendererId: PUBLIC_CONFIRM_RENDERER,
+      title: "Open a public share link",
+      payload: { tunnelMode },
+      timeoutMs: PUBLIC_CONFIRM_TIMEOUT_MS,
+      describeSubmission: (value) => ({
+        title: isApproval(value) ? "Approved a public share link" : "Denied a public share link",
+      }),
+    });
+    if (result.outcome !== "submitted" || !isApproval(result.value)) {
+      throw new Error("The owner did not approve a public link.");
+    }
+  }
+
   async function rotateShareCode(shareId: string): Promise<{ share: ShareStatus; warning?: string }> {
     const active = shares.get(shareId);
     if (!active || !guestServer) {
@@ -1790,9 +1878,9 @@ export default async function plugin(bb: BbPluginApi) {
    * Add a named guest and return its one-time link. The secret is in the
    * URL fragment, so it never reaches a server log. Only its hash is stored.
    */
-  function addGuest(input: { shareId: string; name: string; role: GuestRole }): {
+  function addGuest(input: { shareId: string; name: string; role: GuestRole; login?: string }): {
     guest: ShareGuest;
-    link: string;
+    link: string | null;
   } {
     const stored = storedShare(input.shareId);
     if (!stored || !persistentShareIsCurrent(stored)) {
@@ -1803,20 +1891,35 @@ export default async function plugin(bb: BbPluginApi) {
     if (stored.accessCredentials) {
       throw new Error("This share uses an access code. Start a new share to add named guests.");
     }
+    // A Serve share admits tailnet logins only. Other ways in use invite links.
+    const tailnet = stored.tunnelMode === "serve";
+    if (tailnet && !input.login) throw new Error("This share is tailnet-only. Add the guest's Tailscale login.");
+    if (!tailnet && input.login) throw new Error("Only a Tailscale Serve share admits guests by login.");
+    const login = input.login?.toLowerCase() ?? null;
+    if (login && shareStore.listGuests(input.shareId).some((guest) => guest.login === login)) {
+      throw new Error(`${login} is already a guest of this share. Remove it first to change its role.`);
+    }
+    // A tailnet guest gets a random invite hash that no link carries. Redeem
+    // also skips rows with a login, so it can never be spent.
     const secret = randomBytes(32).toString("base64url");
     // Pinpoint accepts [A-Za-z0-9._:-] in a participant id, so no underscore.
     const guest: ShareGuest = {
       id: `guest-${randomBytes(16).toString("hex")}`,
       name: input.name,
       role: input.role,
+      login,
       createdAt: Date.now(),
       redeemedAt: null,
     };
     shareStore.addGuest({ ...guest, shareId: input.shareId, inviteHash: hashSecret(secret) });
     const { publicUrl } = persistentShareStatus(stored);
     bb.log.info(`added guest ${guest.id} to shared session ${input.shareId}`);
-    writeAudit(input.shareId, stored.threadId, "invite_created", { guestId: guest.id, guestName: guest.name, reason: guest.role });
-    return { guest, link: `${publicUrl}#invite=${secret}` };
+    writeAudit(input.shareId, stored.threadId, "invite_created", {
+      guestId: guest.id,
+      guestName: login ? `${guest.name} <${login}>` : guest.name,
+      reason: guest.role,
+    });
+    return { guest, link: login ? null : `${publicUrl}#invite=${secret}` };
   }
 
   /**
@@ -1903,6 +2006,7 @@ export default async function plugin(bb: BbPluginApi) {
         cloudflaredAvailable: await executableAvailable(
           tunnelConfiguration.cloudflaredPath,
         ),
+        waysIn: await waysIn(tunnelConfiguration),
         pinpointTargetUrl: currentThreadShare(threadId)?.previewUrl ?? null,
       };
     },
@@ -1919,7 +2023,9 @@ export default async function plugin(bb: BbPluginApi) {
     share({ threadId }) {
       return { share: currentThreadShare(threadId) };
     },
-    start(input) {
+    async start(input) {
+      // Outside the owner queue: the confirm may wait five minutes.
+      await confirmPublicStart(input.threadId, input.tunnelMode);
       return serialize(async () => ({ share: await startShare(input) }));
     },
     list() {
@@ -1970,7 +2076,10 @@ export default async function plugin(bb: BbPluginApi) {
     return [
       `"${share.title}" (${share.mode} · ${share.tunnelMode})`,
       `  URL:  ${share.publicUrl}`,
-      ...(share.access === "invite"
+      ...(share.addressChanged ? [`  ${ADDRESS_CHANGED_NOTE}`] : []),
+      ...(share.tunnelMode === "serve"
+        ? ["  Access: tailnet members you allow by login. Run `bb session-share guest --name <name> --login <login>` to add one."]
+        : share.access === "invite"
         ? ["  Access: one personal invite link per guest. Run `bb session-share guest --name <name>` to add one."]
         : [share.accessCode
           ? `  Code: ${share.accessCode}  (shown once; it is not stored)`
@@ -1978,7 +2087,7 @@ export default async function plugin(bb: BbPluginApi) {
       ...locked,
       `  ${share.ready ? "Ready" : "Restoring…"} · ${expiry}`,
       ...guests.map((guest) =>
-        `  Guest: ${guest.name} (${guest.role}) · ${guest.redeemedAt ? "joined" : "link not opened yet"}${guest.watching ? " · watching now" : ""} · ${guest.id}`),
+        `  Guest: ${guest.name}${guest.login ? ` <${guest.login}>` : ""} (${guest.role}) · ${guest.redeemedAt ? "joined" : guest.login ? "not seen yet" : "link not opened yet"}${guest.watching ? " · watching now" : ""} · ${guest.id}`),
     ].join("\n");
   }
 
@@ -1989,14 +2098,14 @@ export default async function plugin(bb: BbPluginApi) {
       {
         name: "start",
         summary: "Start a share for a thread; prints its public URL. Add guests to get links.",
-        usage: "bb session-share start [<thread-id>] [--minutes N|0] [--mode view|review] [--tunnel quick|custom]",
+        usage: "bb session-share start [<thread-id>] [--minutes N|0] [--mode view|review] [--tunnel quick|custom|funnel|serve]",
       },
       { name: "list", summary: "List stored shares with their URLs.", usage: "bb session-share list" },
       { name: "status", summary: "Show the stored share for a thread and its guests.", usage: "bb session-share status [<thread-id>]" },
       {
         name: "guest",
         summary: "Add a named guest and print its one-time link, or `guest remove` one guest; its sessions, preview and unused link end at once.",
-        usage: "bb session-share guest [<thread-id>] --name <name> [--role viewer|reviewer] | bb session-share guest remove [<thread-id>] <guest-id-or-name>",
+        usage: "bb session-share guest [<thread-id>] --name <name> [--role viewer|reviewer] [--login <tailnet-login>] | bb session-share guest remove [<thread-id>] <guest-id-or-name>",
       },
       { name: "audit", summary: "Show the audit log of a thread's shares, newest first.", usage: "bb session-share audit [<thread-id>]" },
       {
@@ -2024,10 +2133,10 @@ export default async function plugin(bb: BbPluginApi) {
         "Session Share: private links to a bb session, one invite per guest",
         "",
         "Usage:",
-        "  bb session-share start [<thread-id>] [--minutes N|0] [--mode view|review] [--tunnel quick|custom]",
+        "  bb session-share start [<thread-id>] [--minutes N|0] [--mode view|review] [--tunnel quick|custom|funnel|serve]",
         "  bb session-share list",
         "  bb session-share status [<thread-id>]",
-        "  bb session-share guest [<thread-id>] --name <name> [--role viewer|reviewer]",
+        "  bb session-share guest [<thread-id>] --name <name> [--role viewer|reviewer] [--login <tailnet-login>]",
         "  bb session-share guest remove [<thread-id>] <guest-id-or-name>",
         "  bb session-share audit [<thread-id>]",
         "  bb session-share rotate [<thread-id>]",
@@ -2036,6 +2145,8 @@ export default async function plugin(bb: BbPluginApi) {
         "Thread id defaults to the current thread. Duration is 15–525600 minutes, or 0 for until revoked (default 60).",
         "Each guest link works once and is shown once. Only its hash is stored. Role defaults to viewer.",
         "Old password shares keep their code until v1.0.0; rotate shows a new code once.",
+        "quick, custom and funnel are public and wait for the owner to approve in the thread. serve is tailnet-only.",
+        "On a serve share, each guest is a tailnet login (--login); no link is made.",
       ].join("\n");
       try {
         if (!command || command === "help" || command === "--help" || command === "-h") {
@@ -2053,8 +2164,12 @@ export default async function plugin(bb: BbPluginApi) {
               : Math.min(525_600, Math.max(15, parsedMinutes))
             : 60;
           const mode: ShareMode = flags.mode === "review" ? "review" : "view";
-          const tunnelMode: TunnelMode = flags.tunnel === "custom" ? "custom" : "quick";
-          const share = await serialize(() => startShare({ threadId, durationMinutes, mode, tunnelMode }));
+          const tunnelMode = tunnelModeSchema.safeParse(flags.tunnel ?? "quick");
+          if (!tunnelMode.success) {
+            return { exitCode: 2, stderr: "--tunnel must be quick, custom, funnel or serve.\n" };
+          }
+          await confirmPublicStart(threadId, tunnelMode.data);
+          const share = await serialize(() => startShare({ threadId, durationMinutes, mode, tunnelMode: tunnelMode.data }));
           return { exitCode: 0, stdout: `Share started.\n${describeShare(share)}` };
         }
         if (command === "list") {
@@ -2069,9 +2184,12 @@ export default async function plugin(bb: BbPluginApi) {
             persisted && persistentShareIsCurrent(persisted)
               ? persistentShareStatus(persisted)
               : null;
+          const available = await waysIn(normalizeTunnelConfiguration(await settings.get()));
+          const wayInLines = (Object.keys(available) as TunnelMode[]).map((wayIn) =>
+            `  ${wayIn}: ${available[wayIn].available ? "available" : `not available. ${available[wayIn].reason}`}`);
           return {
             exitCode: 0,
-            stdout: status ? describeShare(status, listGuests(status.id)) : "No stored share for that thread.",
+            stdout: `${status ? describeShare(status, listGuests(status.id)) : "No stored share for that thread."}\nWays in:\n${wayInLines.join("\n")}`,
           };
         }
         if (command === "guest" && positionals[0] === "remove") {
@@ -2102,10 +2220,18 @@ export default async function plugin(bb: BbPluginApi) {
           if (!role.success) return { exitCode: 1, stderr: "--role must be viewer or reviewer." };
           const shareId = shareIdForThread(threadId);
           if (!shareId) return { exitCode: 1, stderr: "No stored share for that thread." };
-          const { guest, link } = addGuest({ shareId, name, role: role.data });
+          let login: string | undefined;
+          if (flags.login !== undefined) {
+            const parsed = tailnetLoginSchema.safeParse(flags.login);
+            if (!parsed.success) return { exitCode: 1, stderr: "--login must be a Tailscale login like name@example.com." };
+            login = parsed.data;
+          }
+          const { guest, link } = addGuest({ shareId, name, role: role.data, ...(login ? { login } : {}) });
           return {
             exitCode: 0,
-            stdout: `Guest added: ${guest.name} (${guest.role})\n  Link: ${link}\n  The link works once and is shown once. Send it only to ${guest.name}.`,
+            stdout: link
+              ? `Guest added: ${guest.name} (${guest.role})\n  Link: ${link}\n  The link works once and is shown once. Send it only to ${guest.name}.`
+              : `Guest added: ${guest.name} <${guest.login}> (${guest.role})\n  They open the share URL while signed in to the tailnet as ${guest.login}.`,
           };
         }
         if (command === "rotate") {

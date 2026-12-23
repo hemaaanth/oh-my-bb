@@ -1,6 +1,6 @@
 # Session Share
 
-Share temporary BB session viewers with named guests and one-time invite links through Cloudflare Tunnel.
+Share temporary BB session viewers with named guests through Cloudflare Tunnel, Tailscale Funnel or your tailnet.
 
 ## Package-local development
 
@@ -27,6 +27,7 @@ Use BB's native Session Share Configuration form. Existing setting IDs are uncha
 | `customHostname` | Exact subdomain routed to that named tunnel, such as `share.example.com`. |
 | `cloudflaredPath` | Existing executable name or path. Defaults to `cloudflared`. |
 | `viewerPort` | Loopback port for tunnel traffic only. Defaults to `43127`. |
+| `tailscalePath` | Existing tailscale executable name or path, for Funnel and Tailnet. Defaults to `tailscale`. |
 
 Install cloudflared yourself on the BB server machine. Session Share does not download it, install it, or change Cloudflare ingress. In Custom mode, route the configured hostname only to the viewer port. Never route it to BB's server port. The tunnel and the guest viewer stop when no share is live, and start again with the next share. A fresh install with no settings or stored shares starts no tunnel. cloudflared receives only `PATH`, `HOME` and, for a named tunnel, `TUNNEL_TOKEN` from the BB environment.
 
@@ -34,7 +35,7 @@ The guest server has two loopback listeners. The tunnel listener on `viewerPort`
 
 Known limit: cloudflared quick tunnels cannot target a Unix socket, so the tunnel listener is a TCP port. A local process can reach it and set `cf-connecting-ip`. That changes only per-address attempt budgets. The share-wide lock does not use that header.
 
-**More** contains collapsed **Shared sessions** management and the **Setup guide**. Section headings have no subtitles. Session Share is a single action in the same thread-menu group as Scripts, with no standalone header button or divider. It opens a compact sharing dialog. Revoke confirmation identifies the session and focuses Cancel first.
+**More** contains collapsed **Shared sessions** management and a link to the **Setup guide** page. The guide is a hidden plugin page at the standard 760px width. Each "not available" warning in the dialog links to it too. Section headings have no subtitles. Session Share is a single action in the same thread-menu group as Scripts, with no standalone header button or divider. It opens a compact sharing dialog. Revoke confirmation identifies the session and focuses Cancel first.
 
 ## Sharing and lifecycle
 
@@ -60,6 +61,28 @@ Every guest POST, including redeem and unlock, needs an Origin header that match
 
 The guest page uses a hash-based Content Security Policy with no `'unsafe-inline'`. The link preview image and page title name no project or thread before the guest signs in. Guest sessions, attempt counters and screenshot receipts have size caps that evict the oldest entries. At most 100 shares can be live at once. The same limit applies when stored shares are restored; extra stored shares stay saved but do not start.
 
+## Ways in
+
+A share starts with one way in. Each way in has its own guest listener. A share answers only on its own way in. The same share path on another way in's listener gets 404.
+
+| Way in | Dialog name | Listener | Who can reach it | How guests get in |
+| --- | --- | --- | --- | --- |
+| `quick` / `custom` | Cloudflare | TCP `viewerPort` (custom) or a random loopback port (quick) | Anyone with the link. Cloudflare can read the traffic. | One-time invite links |
+| `funnel` | Funnel | Unix socket `funnel.sock`, mode 0600 | Anyone with the link. Tailscale cannot read the traffic. | One-time invite links |
+| `serve` | Tailnet | Unix socket `serve.sock`, mode 0600 | Only tailnet members | Listed Tailscale logins |
+
+The dialog picks Cloudflare (custom when a hostname is set, else quick), Funnel or Tailnet. It says in one line that Cloudflare can read the traffic and points to Funnel or Tailnet.
+
+The sockets live in a new private `bb-session-share-*` temporary directory owned by the BB user. Session Share points Tailscale at them with `tailscale serve --bg --yes --https=443 unix:<socket>` and `tailscale funnel --bg --yes --https=8443 unix:<socket>`, and turns that port off when the share stops. Use a dedicated Tailscale node: this replaces other Serve or Funnel setup on ports 443 and 8443. Session Share never runs `tailscale up`, signs in, or changes tailnet policy.
+
+**Identity.** Only the Tailnet listener reads the `Tailscale-User-Login` header. tailscaled sets it and strips any copy a client sends. The Cloudflare and Funnel listeners ignore every Tailscale header, so a forged header there gives no identity and no access. The Tailnet listener fails closed: it refuses a request with the `Tailscale-Funnel-Request` marker, a missing or empty login, or a login that is not a plain `name@domain`. Logins are compared case-insensitively. Each login has one role per share, Viewer or Reviewer. An unlisted login gets 403 and an activity log row. Remove ends that login's sessions at once. Invite redeem and old access codes are refused on the Tailnet listener.
+
+**Public confirm.** Starting a Cloudflare or Funnel share asks the owner to approve in the thread composer, through `bb.ui.requestInput`. The request expires after 5 minutes. No answer, Deny, or any other answer means no, and the share does not start. Tailnet needs no confirm. Restoring a stored share after a restart asks no confirm; the owner approved it when it started.
+
+**Availability.** Status reports each way in as available or not, with a reason. Cloudflare is not available when cloudflared is missing, or (custom) when the hostname or token is incomplete. Funnel and Tailnet are not available when tailscale is missing, not running or signed out, has no MagicDNS name, or (Funnel) when the tailnet policy does not allow Funnel. The other ways in still work.
+
+**New address.** A quick tunnel gets a new URL after a restart. The share then carries `addressChanged`. The dialog and `bb session-share status` show the new URL with a note to resend links to guests.
+
 ## Optional Pinpoint review
 
 Opening the sharing dialog checks for an active Pinpoint preview in that thread and selects Pinpoint review when one is available. A manual Conversation selection is not overwritten by a late response. Missing or inactive Pinpoint defaults to Conversation. Pinpoint is not probed at plugin startup or while the dialog is closed. Restoring a previously selected Review share is also an authorized integration use. Session Share never installs or enables Pinpoint.
@@ -77,17 +100,17 @@ Review deliberately uses the full browser viewport so the reviewed page retains 
 ## CLI
 
 ```sh
-bb session-share start [<thread-id>] [--minutes N|0] [--mode view|review] [--tunnel quick|custom]
+bb session-share start [<thread-id>] [--minutes N|0] [--mode view|review] [--tunnel quick|custom|funnel|serve]
 bb session-share list
 bb session-share status [<thread-id>]
-bb session-share guest [<thread-id>] --name <name> [--role viewer|reviewer]
+bb session-share guest [<thread-id>] --name <name> [--role viewer|reviewer] [--login <tailnet-login>]
 bb session-share guest remove [<thread-id>] <guest-id-or-name>
 bb session-share audit [<thread-id>]
 bb session-share rotate [<thread-id>]
 bb session-share stop [<thread-id>]
 ```
 
-The thread defaults to the caller's current thread. Zero minutes means Until revoked. `start` prints the public URL and no secret. `guest` prints one invite link once; the role defaults to `viewer`. `guest remove` ends one guest's access; the name match ignores case. `status` lists guests, whether each joined and who is watching now. `audit` prints the activity log, newest first. `rotate` works only for old password shares and prints the new code once. `list` and `status` never show a secret. Do not paste `guest` or `rotate` output into public logs or tickets. Starting a share creates an external tunnel and must be an intentional owner action.
+The thread defaults to the caller's current thread. Zero minutes means Until revoked. `start` prints the public URL and no secret. `guest` prints one invite link once; the role defaults to `viewer`. On a `serve` share, `guest` needs `--login` and prints no link; other shares refuse `--login`. `start` with `quick`, `custom` or `funnel` waits for the owner to approve in the composer. `guest remove` ends one guest's access; the name match ignores case. `status` lists guests, whether each joined and who is watching now. `audit` prints the activity log, newest first. `rotate` works only for old password shares and prints the new code once. `list` and `status` never show a secret. Do not paste `guest` or `rotate` output into public logs or tickets. Starting a share creates an external tunnel and must be an intentional owner action. Known limit: an agent with CLI or plugin RPC access can answer or skip the composer confirm; closing that needs BB Core.
 
 ## Assets and licensing
 

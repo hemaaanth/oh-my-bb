@@ -76,12 +76,42 @@ export const SHARE_MIGRATIONS = [
   );
   CREATE INDEX share_audit_share ON share_audit (share_id, id);
   CREATE INDEX share_audit_thread ON share_audit (thread_id, id)`,
+  // Allow the Tailscale ways in. SQLite cannot change a CHECK in place, so
+  // this rebuilds the table with the same columns.
+  `CREATE TABLE persistent_shares_next (
+    id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    mode TEXT NOT NULL CHECK (mode IN ('view', 'review')),
+    tunnel_mode TEXT NOT NULL CHECK (tunnel_mode IN ('quick', 'custom', 'funnel', 'serve')),
+    public_url TEXT NOT NULL,
+    access_code TEXT NOT NULL,
+    access_code_salt BLOB NOT NULL,
+    access_code_hash BLOB NOT NULL,
+    preview_url TEXT,
+    started_at INTEGER NOT NULL,
+    expires_at INTEGER,
+    review_ref TEXT NOT NULL DEFAULT ''
+  );
+  INSERT INTO persistent_shares_next
+    SELECT id, thread_id, title, mode, tunnel_mode, public_url, access_code, access_code_salt,
+      access_code_hash, preview_url, started_at, expires_at, review_ref
+    FROM persistent_shares;
+  DROP TABLE persistent_shares;
+  ALTER TABLE persistent_shares_next RENAME TO persistent_shares;
+  CREATE INDEX persistent_shares_started_at ON persistent_shares (started_at DESC)`,
+  // Tailnet guests of a Serve share are let in by Tailscale login, lowercased.
+  // They have no invite link; their invite_hash is a random placeholder.
+  `ALTER TABLE share_guests ADD COLUMN login TEXT;
+  CREATE UNIQUE INDEX share_guests_login ON share_guests (share_id, login) WHERE login IS NOT NULL`,
 ] as const;
 
 /** Password sessions kept per share. Older ones end first. Invite sessions never do. */
 export const MAX_PASSWORD_SESSIONS_PER_SHARE = 500;
 export const MAX_ATTEMPT_ROWS = 10_000;
 export const MAX_GUESTS_PER_SHARE = 100;
+/** Sessions kept per tailnet guest. Older ones end first. */
+export const MAX_SESSIONS_PER_TAILNET_GUEST = 20;
 /** Audit rows of a share that ended are dropped after this age. */
 export const AUDIT_KEEP_MS = 30 * 24 * 60 * 60_000;
 /** Audit rows kept per share. Older rows go first, so refusal floods stay bounded. */
@@ -173,6 +203,8 @@ export interface ShareGuest {
   role: GuestRole;
   createdAt: number;
   redeemedAt: number | null;
+  /** Serve shares only: the Tailscale login, lowercased. */
+  login: string | null;
 }
 
 interface PersistentShareRow {
@@ -250,19 +282,32 @@ export function createShareStore(database: Database.Database) {
   const removeSessions = database.prepare(`DELETE FROM guest_sessions WHERE share_id = ?`);
   const removeAttempts = database.prepare(`DELETE FROM guest_attempts WHERE share_id = ?`);
   const insertGuest = database.prepare(`
-    INSERT INTO share_guests (id, share_id, name, role, invite_hash, created_at)
-    VALUES (?, ?, ?, ?, ?, ?)
+    INSERT INTO share_guests (id, share_id, name, role, invite_hash, created_at, login)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
   `);
   const countGuests = database.prepare(`SELECT count(*) AS count FROM share_guests WHERE share_id = ?`);
   const selectGuests = database.prepare(`
-    SELECT id, name, role, created_at, redeemed_at FROM share_guests
+    SELECT id, name, role, created_at, redeemed_at, login FROM share_guests
     WHERE share_id = ? ORDER BY created_at, rowid
   `);
-  // Spends an invite once. A second redeem matches no row.
+  // Spends an invite once. A second redeem matches no row. Tailnet guests
+  // have no invite, so their placeholder hash never redeems.
   const redeem = database.prepare(`
     UPDATE share_guests SET redeemed_at = ?
-    WHERE share_id = ? AND invite_hash = ? AND redeemed_at IS NULL
+    WHERE share_id = ? AND invite_hash = ? AND redeemed_at IS NULL AND login IS NULL
     RETURNING id, name
+  `);
+  const selectTailnetGuest = database.prepare(`
+    SELECT id, name, role FROM share_guests WHERE share_id = ? AND login = ?
+  `);
+  const markSeen = database.prepare(`
+    UPDATE share_guests SET redeemed_at = ? WHERE id = ? AND redeemed_at IS NULL
+  `);
+  const capGuestSessions = database.prepare(`
+    DELETE FROM guest_sessions WHERE token_hash IN (
+      SELECT token_hash FROM guest_sessions WHERE share_id = ? AND guest_id = ?
+      ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET ${MAX_SESSIONS_PER_TAILNET_GUEST}
+    )
   `);
   const insertSession = database.prepare(`
     INSERT INTO guest_sessions (token_hash, proxy_hash, share_id, guest_id, participant_ref, created_at, expires_at)
@@ -394,12 +439,14 @@ export function createShareStore(database: Database.Database) {
     },
     /** Add a named guest. Throws when the share has too many. */
     addGuest(guest: ShareGuest & { shareId: string; inviteHash: Buffer }): void {
+      // shortcut: the unique index turns a repeated login into a raw SQLite
+      // error; the server checks the list first, so only a race reaches it.
       database.transaction(() => {
         const { count } = countGuests.get(guest.shareId) as { count: number };
         if (count >= MAX_GUESTS_PER_SHARE) {
           throw new Error(`A share can have at most ${MAX_GUESTS_PER_SHARE} guests.`);
         }
-        insertGuest.run(guest.id, guest.shareId, guest.name, guest.role, guest.inviteHash, guest.createdAt);
+        insertGuest.run(guest.id, guest.shareId, guest.name, guest.role, guest.inviteHash, guest.createdAt, guest.login);
       })();
     },
     /**
@@ -433,9 +480,9 @@ export function createShareStore(database: Database.Database) {
     },
     listGuests(shareId: string): ShareGuest[] {
       return (selectGuests.all(shareId) as Array<{
-        id: string; name: string; role: GuestRole; created_at: number; redeemed_at: number | null;
+        id: string; name: string; role: GuestRole; created_at: number; redeemed_at: number | null; login: string | null;
       }>).map((row) => ({
-        id: row.id, name: row.name, role: row.role, createdAt: row.created_at, redeemedAt: row.redeemed_at,
+        id: row.id, name: row.name, role: row.role, createdAt: row.created_at, redeemedAt: row.redeemed_at, login: row.login,
       }));
     },
     /** Delete expired shares with their guests and sessions. */
@@ -468,6 +515,18 @@ export function createShareStore(database: Database.Database) {
           // The guest id is also the Pinpoint participant, so rows name the guest.
           insertSession.run(input.tokenHash, input.proxyHash, input.shareId, guest.id, guest.id, now, input.expiresAt);
           return { id: guest.id, name: guest.name };
+        })();
+      },
+      tailnetGuest(shareId, login) {
+        const row = selectTailnetGuest.get(shareId, login.toLowerCase()) as { id: string; name: string; role: GuestRole } | undefined;
+        return row ?? null;
+      },
+      createGuestSession(input, now) {
+        database.transaction(() => {
+          removeExpiredSessions.run(now);
+          markSeen.run(now, input.guestId);
+          insertSession.run(input.tokenHash, input.proxyHash, input.shareId, input.guestId, input.guestId, now, input.expiresAt);
+          capGuestSessions.run(input.shareId, input.guestId);
         })();
       },
       findSession(by, hash, now) {

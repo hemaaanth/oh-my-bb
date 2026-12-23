@@ -1,7 +1,6 @@
 import { useEffect, useState } from "react";
 import {
   experimental_copyToClipboard,
-  UrlLink,
   useBbNavigate,
   useRpc,
 } from "@get-bb/plugin-sdk/app";
@@ -20,6 +19,7 @@ import {
   keepLiveCodes,
   RevokeConfirmation,
   SETTINGS_REFRESH_MS,
+  SETUP_PANEL_PATH,
   useShareSignals,
 } from "./share-shared";
 
@@ -203,20 +203,15 @@ function SessionShareSettings() {
 }
 
 function SetupGuide() {
+  const navigate = useBbNavigate();
   return (
-    <details className="group rounded-lg border border-border bg-card px-4 py-3">
-      <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-sm [&::-webkit-details-marker]:hidden">
-        Setup guide<Icon name="ChevronDown" className="size-4 shrink-0 transition-transform group-open:rotate-180" />
-      </summary>
-      <div className="mt-3 space-y-3 border-t border-border pt-3 text-sm text-muted-foreground">
-        <p>Install cloudflared on the BB server machine. Session Share never downloads or installs it. Set its path in Configuration if it is not on PATH.</p>
-        <p>A configured custom hostname is used automatically. Otherwise, Session Share creates a temporary Cloudflare hostname. For a named tunnel, configure its token and route only the isolated viewer port, not BB.</p>
-        <p>Open Session Share beside Scripts in a thread&apos;s ⋯ menu. Choose what to share and a duration, then Start sharing. Add each guest by name and role. Each guest gets a personal link. Send it privately. Stored shares restore after restart; temporary hostnames may change. The tunnel stops when no share is live.</p>
-        <p>The dialog checks for an active Pinpoint preview and selects Review when one is available. Review requires a compatible Pinpoint installation and a site open in that thread. Session Share never installs or enables Pinpoint. <UrlLink href="/settings/plugins/pinpoint" className="underline">Pinpoint settings</UrlLink></p>
-        <p>Each invite link is shown once and works once. The secret is after the # in the link, so it is not sent when the page loads. The plugin keeps only a hash. A Viewer can watch. A Reviewer can also leave Pinpoint feedback. Guest sign-ins survive a restart and end with the share, at most 30 days later. Until revoked links have no automatic share expiry.</p>
-        <p>Shares created before version 0.5.0 keep their access code until version 1.0.0. Use Rotate code if that code is lost or the link locks after too many wrong codes. Their guest cookies expire after four hours.</p>
+    <div className="flex flex-wrap items-center justify-between gap-4 rounded-md border border-border bg-card px-3 py-3">
+      <div className="min-w-0">
+        <p className="text-sm text-foreground">Setup guide</p>
+        <p className="mt-0.5 text-xs leading-snug text-muted-foreground">Cloudflare, Tailscale Funnel and Tailnet sharing, and the Require sign-in check.</p>
       </div>
-    </details>
+      <Button onClick={() => navigate.toPluginPanel(SETUP_PANEL_PATH)} size="sm" type="button" variant="outline">Open setup guide</Button>
+    </div>
   );
 }
 

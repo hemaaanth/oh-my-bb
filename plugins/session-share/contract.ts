@@ -11,6 +11,8 @@ export const shareGuestSchema = z
     createdAt: z.number(),
     /** Set once the guest opened the link. Each link works once. */
     redeemedAt: z.number().nullable(),
+    /** Serve shares only: the guest's Tailscale login, lowercased. Null for invite guests. */
+    login: z.string().nullable(),
     /** True while the guest's page is open now. Kept in memory only. */
     watching: z.boolean().optional(),
   })
@@ -30,7 +32,16 @@ export const auditRowSchema = z
     reason: z.string(),
   })
   .strict();
-export const tunnelModeSchema = z.enum(["quick", "custom"]);
+/** The way in. Cloudflare quick or custom, Tailscale Funnel (public) or Tailscale Serve (tailnet only). */
+export const tunnelModeSchema = z.enum(["quick", "custom", "funnel", "serve"]);
+export const wayInAvailabilitySchema = z.object({ available: z.boolean(), reason: z.string().nullable() }).strict();
+/** A Tailscale login as sent in Tailscale-User-Login: plain ASCII, one @, no spaces. */
+export const tailnetLoginSchema = z
+  .string()
+  .trim()
+  .max(254)
+  .regex(/^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+$/, "Use a Tailscale login like name@example.com.")
+  .transform((login) => login.toLowerCase());
 
 export const shareStatusSchema = z
   .object({
@@ -51,6 +62,8 @@ export const shareStatusSchema = z
     expiresAt: z.number().nullable(),
     /** Set while the link is locked after too many wrong codes. */
     lockedUntil: z.number().nullable(),
+    /** Quick tunnel only: set when a restart gave the share a new address. Links not yet sent must be resent. */
+    addressChanged: z.boolean().optional(),
   })
   .strict();
 
@@ -62,6 +75,12 @@ export const rpcContract = defineRpcContract({
       customHostname: z.string(),
       customConfigured: z.boolean(),
       cloudflaredAvailable: z.boolean(),
+      waysIn: z.object({
+        quick: wayInAvailabilitySchema,
+        custom: wayInAvailabilitySchema,
+        funnel: wayInAvailabilitySchema,
+        serve: wayInAvailabilitySchema,
+      }),
       pinpointTargetUrl: z.string().nullable(),
     }),
   },
@@ -103,10 +122,12 @@ export const rpcContract = defineRpcContract({
         shareId: z.string(),
         name: z.string().trim().min(1).max(60),
         role: guestRoleSchema,
+        /** Required on Serve shares and refused elsewhere. The guest is let in by this login, not a link. */
+        login: tailnetLoginSchema.optional(),
       })
       .strict(),
-    /** The link holds the invite secret. It is shown once and stored only as a hash. */
-    output: z.object({ guest: shareGuestSchema, link: z.string() }),
+    /** The link holds the invite secret. It is shown once and stored only as a hash. Null for tailnet guests. */
+    output: z.object({ guest: shareGuestSchema, link: z.string().nullable() }),
   },
   guests: {
     input: z.object({ shareId: z.string() }).strict(),
@@ -142,4 +163,5 @@ export type ShareMode = z.infer<typeof shareModeSchema>;
 export type TunnelMode = z.infer<typeof tunnelModeSchema>;
 export type ShareStatus = z.infer<typeof shareStatusSchema>;
 export type ShareGuestStatus = z.infer<typeof shareGuestSchema>;
+export type WayInAvailability = z.infer<typeof wayInAvailabilitySchema>;
 export type AuditRowStatus = z.infer<typeof auditRowSchema>;
