@@ -287,6 +287,14 @@ export const WATCHING_MS = 10_000;
 export const STREAM_CHECK_MS = 1_000;
 /** A comment line this often keeps proxies and the tunnel from closing an idle stream. */
 const STREAM_HEARTBEAT_MS = 15_000;
+/** A bigger event closes the stream. The page then polls api/state. */
+export const STREAM_MAX_FRAME_BYTES = 4 * 1024 * 1024;
+/** More unsent bytes than this close the stream. A slow reader cannot grow memory. */
+export const STREAM_MAX_QUEUE_BYTES = 8 * 1024 * 1024;
+/** A stream whose reader stays blocked this long is closed. */
+export const STREAM_BLOCKED_MS = 15_000;
+/** Live streams one guest may hold at once, for example in several tabs. */
+export const MAX_STREAMS_PER_GUEST = 3;
 
 export interface WatchingGuest {
   /** Null for a password guest of an old share. */
@@ -313,6 +321,8 @@ interface GuestServerOptions {
   unlockBodyTimeoutMs?: number;
   /** How often a live stream checks access. Tests shorten it. */
   streamCheckMs?: number;
+  /** How long a stream may stay blocked. Tests shorten it. */
+  streamBlockedMs?: number;
 }
 
 interface RegisteredGuestShare extends GuestShareRegistration {
@@ -710,23 +720,34 @@ export async function createGuestServer(
     let closed = false;
     let leave = () => {};
     let lastWrite = Date.now();
+    // When the reader stopped taking data. Zero while it keeps up.
+    let blockedAt = 0;
     const write = (text: string) => {
       if (closed) return;
+      if (response.writableLength + Buffer.byteLength(text) > STREAM_MAX_QUEUE_BYTES) {
+        stream.end(false);
+        return;
+      }
       lastWrite = Date.now();
-      response.write(text);
+      if (!response.write(text) && !blockedAt) blockedAt = Date.now();
     };
     const stream = {
       shareId: share.id,
       participantRef: session.participantRef,
       end(notify: boolean) {
         if (closed) return;
-        // The page reads `ended`, then asks api/state why.
-        if (notify) write("event: ended\ndata: {}\n\n");
+        // The page reads `ended`, then asks api/state why. Only an empty
+        // queue takes it, so nothing older is sent after a cut-off.
+        const ended = notify && response.writableLength === 0;
+        if (ended) response.write("event: ended\ndata: {}\n\n");
         closed = true;
         clearInterval(timer);
         streams.delete(stream);
         leave();
-        response.end();
+        // Destroy, not end: data still queued for this guest is dropped.
+        // Node sends a chunk on the next tick, so `ended` waits one turn.
+        if (ended) setImmediate(() => response.destroy());
+        else response.destroy();
       },
     };
     const timer = setInterval(() => {
@@ -734,10 +755,15 @@ export async function createGuestServer(
         stream.end(true);
         return;
       }
+      if (blockedAt && Date.now() - blockedAt >= (options.streamBlockedMs ?? STREAM_BLOCKED_MS)) {
+        stream.end(false);
+        return;
+      }
       markSeen(session, Date.now());
       if (Date.now() - lastWrite >= STREAM_HEARTBEAT_MS) write(": keepalive\n\n");
     }, options.streamCheckMs ?? STREAM_CHECK_MS);
     streams.add(stream);
+    response.on("drain", () => { blockedAt = 0; });
     response.on("close", () => stream.end(false));
     markSeen(session, Date.now());
     const follow = share.follow!({
@@ -747,7 +773,10 @@ export async function createGuestServer(
           stream.end(true);
           return;
         }
-        write(`id: ${event.id}\nevent: ${event.type}\ndata: ${JSON.stringify(event.data)}\n\n`);
+        const frame = `id: ${event.id}\nevent: ${event.type}\ndata: ${JSON.stringify(event.data)}\n\n`;
+        // Too big for a stream. The page reconnects later and polls meanwhile.
+        if (Buffer.byteLength(frame) > STREAM_MAX_FRAME_BYTES) stream.end(false);
+        else write(frame);
       },
       fail: () => stream.end(false),
     }, lastEventId);
@@ -1134,8 +1163,10 @@ export async function createGuestServer(
           sendJson(response, 403, { error: "Cross-origin guest action is not allowed." });
           return;
         }
-        if (!share.follow || streams.size >= MAX_SESSIONS) {
-          // The page falls back to polling.
+        let own = 0;
+        for (const stream of streams) if (stream.shareId === share.id && stream.participantRef === session.participantRef) own += 1;
+        if (!share.follow || streams.size >= MAX_SESSIONS || own >= MAX_STREAMS_PER_GUEST) {
+          // The page falls back to polling. A guest over the limit polls in that tab.
           sendJson(response, 503, { error: "Live updates are not available." });
           return;
         }

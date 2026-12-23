@@ -81,6 +81,11 @@ export interface FollowerListener {
 export interface Follower {
   /** Adds a guest stream. Returns the function that removes it. */
   join(listener: FollowerListener, lastEventId: string | null): () => void;
+  /**
+   * Starts the follower if needed and waits for its first load, so a page
+   * load costs no extra BB reads. Null when the follower cannot load.
+   */
+  load(): Promise<FollowedConversation | null>;
   /** The current conversation, or null when the follower has not loaded. */
   conversation(): FollowedConversation | null;
   listenerCount(): number;
@@ -96,15 +101,39 @@ interface Draft {
 
 const PAGE_SIZE = 100;
 const MAX_PAGES_PER_READ = 20;
+/** At most this many messages stream at once. Others wait for the timeline. */
+export const MAX_DRAFTS = 4;
+/** A longer draft stops, and the guest waits for the timeline. */
+export const MAX_DRAFT_CHARS = 100_000;
+/** Failed reads in a row before the streams close and the pages poll. */
+export const MAX_RETRIES = 3;
 
 function record(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" ? value as Record<string, unknown> : null;
 }
 
-function agentItem(event: FollowedEvent): { id: string; type: string } | null {
-  const item = record(record(event.data)?.item);
+function agentItem(event: FollowedEvent): { id: string; type: string; nested: boolean } | null {
+  const data = record(event.data);
+  const item = record(data?.item);
   if (!item || typeof item.id !== "string" || typeof item.type !== "string") return null;
-  return { id: item.id, type: item.type };
+  return { id: item.id, type: item.type, nested: Boolean(data?.parentToolCallId || item.parentToolCallId) };
+}
+
+/**
+ * The id of an agent message that api/state would show, or null. The
+ * timeline is read without nested rows, and it hides suppressed items.
+ */
+function shownAgentMessage(event: FollowedEvent): string | null {
+  const item = agentItem(event);
+  if (item?.type !== "agentMessage" || item.nested) return null;
+  const presentation = record(record(record(event.data)?.item)?.presentation);
+  return presentation?.suppress === true ? null : item.id;
+}
+
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolve = () => {};
+  const promise = new Promise<void>((done) => { resolve = done; });
+  return { promise, resolve };
 }
 
 export function createFollower(
@@ -134,6 +163,9 @@ export function createFollower(
   let reading: Promise<void> | null = null;
   let idleTimer: ReturnType<typeof setTimeout> | null = null;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let failures = 0;
+  // Settles when a load ends, or when the follower stops or drops its copy.
+  let ready = deferred();
 
   const currentId = () => `${instance}.${version}`;
 
@@ -176,9 +208,10 @@ export function createFollower(
     for (const event of events) {
       cursor = Math.max(cursor, event.seq);
       if (event.type === "item/started") {
-        const item = agentItem(event);
-        if (item?.type === "agentMessage" && !drafts.has(item.id)) {
-          drafts.set(item.id, { startedSeq: event.seq, text: "", html: "" });
+        // Only messages the timeline shows get a draft, and only a few at once.
+        const id = shownAgentMessage(event);
+        if (id && !drafts.has(id) && drafts.size < MAX_DRAFTS) {
+          drafts.set(id, { startedSeq: event.seq, text: "", html: "" });
         }
       } else if (event.type === "item/agentMessage/delta") {
         const data = record(event.data);
@@ -188,13 +221,20 @@ export function createFollower(
         // starts in the middle of a message.
         const draft = drafts.get(itemId);
         if (draft && delta) {
-          draft.text += delta;
-          changed.add(itemId);
+          if (draft.text.length + delta.length > MAX_DRAFT_CHARS) {
+            // Too long to stream. Stop the draft; the timeline shows the text.
+            drafts.delete(itemId);
+            changed.delete(itemId);
+            reload = true;
+          } else {
+            draft.text += delta;
+            changed.add(itemId);
+          }
         }
       } else if (event.type === "item/completed") {
         const item = agentItem(event);
         if (item && drafts.delete(item.id)) changed.delete(item.id);
-        if (item?.type === "agentMessage" || item?.type === "userMessage") reload = true;
+        if (item && !item.nested && (item.type === "agentMessage" || item.type === "userMessage")) reload = true;
       } else {
         // Turn changes and user messages change the conversation.
         if (event.type === "turn/completed" || event.type === "system/thread/interrupted") drafts.clear();
@@ -215,9 +255,12 @@ export function createFollower(
   }
 
   async function fullLoad(gen: number) {
-    // The cursor comes from the events read here, so the next read starts
-    // right after them. A row the timeline already has may be reloaded once.
-    const [recent, conversation] = await Promise.all([source.recentEvents(), source.loadConversation()]);
+    // Events first, then the timeline. So the timeline has every completion
+    // in these events, and the cursor never skips one. A message that started
+    // before these events gets no draft; the timeline shows it.
+    const recent = await source.recentEvents();
+    if (gen !== generation) return;
+    const conversation = await source.loadConversation();
     if (gen !== generation) return;
     drafts.clear();
     cursor = 0;
@@ -229,14 +272,17 @@ export function createFollower(
   async function readEvents(gen: number): Promise<{ changed: Set<string>; reload: boolean }> {
     const changed = new Set<string>();
     let reload = false;
-    for (let page = 0; page < MAX_PAGES_PER_READ; page += 1) {
+    let more = true;
+    for (let page = 0; more && page < MAX_PAGES_PER_READ; page += 1) {
       const events = await source.listEvents(cursor);
       if (gen !== generation) return { changed, reload: false };
       const result = apply(events);
       for (const id of result.changed) changed.add(id);
       reload ||= result.reload;
-      if (events.length < PAGE_SIZE) break;
+      more = events.length >= PAGE_SIZE;
     }
+    // The last page was full. Read the rest in the next batch.
+    if (more) wantEvents = true;
     for (const id of [...changed]) if (!drafts.has(id)) changed.delete(id);
     return { changed, reload };
   }
@@ -250,6 +296,7 @@ export function createFollower(
         wantEvents = false;
         await fullLoad(gen);
         if (gen !== generation) return;
+        ready.resolve();
         version += 1;
         broadcast(snapshotEvent());
         continue;
@@ -283,22 +330,26 @@ export function createFollower(
   }
 
   function schedule() {
-    if (reading || !unsubscribe) return;
+    // While a retry waits, only its timer reads again.
+    if (reading || retryTimer || !unsubscribe) return;
     const gen = generation;
     reading = drain()
-      .catch((error: unknown) => {
+      .then(() => {
+        if (gen === generation) failures = 0;
+      }, (error: unknown) => {
         if (gen !== generation) return;
         options.log?.(`live updates read failed: ${String(error)}`);
-        // Read everything again after a failure. A failed first load tells
-        // the waiting guests, so their pages fall back to polling.
+        // Read everything again after a failure.
         wantFull = true;
-        if (!snapshot) {
+        failures += 1;
+        if (!snapshot || failures > MAX_RETRIES) {
+          // Close the streams. The pages fall back to polling.
           for (const listener of [...listeners]) listener.fail();
           listeners.clear();
           stop();
           return;
         }
-        retryTimer ??= setTimeout(() => {
+        retryTimer = setTimeout(() => {
           retryTimer = null;
           if (gen === generation) schedule();
         }, retryMs);
@@ -310,10 +361,39 @@ export function createFollower(
       });
   }
 
+  /** Drops the copy at once. A read that started before is dropped too. */
+  function reset() {
+    generation += 1;
+    snapshot = null;
+    cursor = 0;
+    drafts.clear();
+    reading = null;
+    failures = 0;
+    if (retryTimer) clearTimeout(retryTimer);
+    retryTimer = null;
+    wantFull = true;
+    wantConversation = wantEvents = false;
+    ready.resolve();
+    ready = deferred();
+  }
+
+  function copy(): FollowedConversation | null {
+    return snapshot ? { ...snapshot, messages: [...snapshot.messages] } : null;
+  }
+
+  function armIdle() {
+    if (idleTimer) clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => {
+      idleTimer = null;
+      if (listeners.size === 0) stop();
+    }, idleMs);
+  }
+
   function onChange(change: FollowerChange) {
     if (change.reconnected) wantFull = true;
     for (const kind of change.changes) {
-      if (kind === "history-compacted" || kind === "history-rewritten") wantFull = true;
+      // Removed text must not reach a guest, so the old copy goes now.
+      if (kind === "history-compacted" || kind === "history-rewritten") reset();
       else if (kind === "events-appended") wantEvents = true;
       else if (kind === "status-changed" || kind === "title-changed") wantConversation = true;
     }
@@ -323,13 +403,9 @@ export function createFollower(
   }
 
   function start() {
-    generation += 1;
     instance = randomBytes(6).toString("base64url");
     version = 0;
-    snapshot = null;
-    cursor = 0;
-    drafts.clear();
-    wantFull = true;
+    reset();
     unsubscribe = source.subscribe(onChange);
     schedule();
   }
@@ -345,6 +421,7 @@ export function createFollower(
     if (idleTimer) clearTimeout(idleTimer);
     if (retryTimer) clearTimeout(retryTimer);
     idleTimer = retryTimer = null;
+    ready.resolve();
   }
 
   return {
@@ -371,15 +448,25 @@ export function createFollower(
       }
       return () => {
         if (!listeners.delete(listener) || listeners.size > 0 || !unsubscribe) return;
-        idleTimer = setTimeout(() => {
-          idleTimer = null;
-          if (listeners.size === 0) stop();
-        }, idleMs);
+        armIdle();
       };
     },
-    conversation() {
-      return snapshot ? { ...snapshot, messages: [...snapshot.messages] } : null;
+    async load() {
+      if (!unsubscribe) {
+        try {
+          start();
+        } catch (error) {
+          options.log?.(`live updates could not start: ${String(error)}`);
+          stop();
+          return null;
+        }
+      }
+      // A polling page keeps the follower alive. It stops when pages stop asking.
+      if (listeners.size === 0) armIdle();
+      while (!snapshot && unsubscribe) await ready.promise;
+      return copy();
     },
+    conversation: copy,
     listenerCount: () => listeners.size,
     running: () => unsubscribe !== null,
     stop() {

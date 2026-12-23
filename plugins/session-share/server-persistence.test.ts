@@ -414,6 +414,64 @@ describe("persistent session shares", () => {
     return { ...share!, accessCode };
   }
 
+  // A host whose thread can be followed live. It counts subscriptions.
+  function followHost(port: number) {
+    const subscriptions = { open: 0, closed: 0 };
+    const instance = quickHost(port, {
+      subscribe: () => {
+        subscriptions.open += 1;
+        return () => { subscriptions.closed += 1; };
+      },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, title: `Session ${threadId}`, environmentId: null }),
+        timeline: async () => ({ rows: [], maxSeq: 0 }) as never,
+        events: { list: async () => [] as never },
+      },
+    });
+    const reads = () => ["threads.get", "threads.timeline", "threads.events.list"]
+      .map((path) => instance.harness.inspection.sdk.callsTo(path).length);
+    return { instance, subscriptions, reads };
+  }
+
+  it("reads BB as often for 5 cold page loads as for 1", async () => {
+    const { instance, reads } = followHost(await availablePort());
+    const counts: number[][] = [];
+    try {
+      await plugin(instance.bb);
+      for (const count of [1, 5]) {
+        const share = await start(instance, `thr_cold_${count}`);
+        const cookies = [];
+        for (let index = 0; index < count; index += 1) cookies.push((await inviteCookie(instance, share, "viewer")).cookie);
+        const before = reads();
+        const states = await Promise.all(cookies.map((cookie) => fetch(`${share.localUrl}api/state`, { headers: { cookie } })));
+        for (const state of states) expect(state.status).toBe(200);
+        counts.push(reads().map((after, index) => after - before[index]!));
+      }
+      expect(counts[1]).toEqual(counts[0]);
+      // One thread read, one timeline read and one event read. Every page shares them.
+      expect(counts[0]).toEqual([1, 1, 1]);
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
+  it("stops every follower when the plugin is disposed", async () => {
+    const { instance, subscriptions } = followHost(await availablePort());
+    try {
+      await plugin(instance.bb);
+      for (const threadId of ["thr_follow_a", "thr_follow_b"]) {
+        const share = await start(instance, threadId);
+        const { cookie } = await inviteCookie(instance, share, "viewer");
+        expect((await fetch(`${share.localUrl}api/state`, { headers: { cookie } })).status).toBe(200);
+      }
+      expect(subscriptions.open).toBeGreaterThan(0);
+      expect(subscriptions.closed).toBe(0);
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+    expect(subscriptions.closed).toBe(subscriptions.open);
+  });
+
   it("shows the access code once, never lists it, and rotates it", async () => {
     const instance = quickHost(await availablePort());
     try {

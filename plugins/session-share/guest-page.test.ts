@@ -279,7 +279,8 @@ describe("guest page live updates", () => {
       const document = dom.window.document;
       const live = opened[0]!;
       live.onopen!();
-      live.emit("snapshot", "a.7", { messages: [], drafts: [], status: "idle", maxSeq: 7 });
+      live.emit("snapshot", "a.7", { messages: [], drafts: [{ id: "m1", html: "<p>Half</p>" }], status: "idle", maxSeq: 7 });
+      expect(document.getElementById("draft-m1")).not.toBeNull();
       const before = stateCalls(calls);
       await new Promise((resolve) => setTimeout(resolve, 2_200));
       expect(stateCalls(calls)).toBe(before);
@@ -290,9 +291,12 @@ describe("guest page live updates", () => {
       await new Promise((resolve) => setTimeout(resolve, 2_200));
       expect(stateCalls(calls)).toBeGreaterThan(before);
       expect(document.getElementById("message-polled")!.textContent).toContain("From polling");
-      // It tries the stream again and resumes after the last event it saw.
+      // Polling drew the timeline without the draft.
+      expect(document.getElementById("draft-m1")).toBeNull();
+      // So the stream starts over with no resume id, and the server sends
+      // the whole state, draft included.
       expect(opened.length).toBeGreaterThan(1);
-      expect(opened.at(-1)!.url).toBe("./api/stream?after=a.7");
+      expect(opened.at(-1)!.url).toBe("./api/stream");
     } finally {
       dom.window.close();
     }

@@ -1,4 +1,5 @@
 import { request as httpRequest } from "node:http";
+import { connect } from "node:net";
 import { z } from "zod";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -7,6 +8,8 @@ import {
   formatExpiryLabel,
   hashAccessCode,
   hashSecret,
+  MAX_STREAMS_PER_GUEST,
+  STREAM_MAX_FRAME_BYTES,
   type GuestServerHandle,
   type GuestShareRegistration,
 } from "./guest-server.js";
@@ -1439,16 +1442,16 @@ describe("live stream", () => {
     return response.headers.get("set-cookie")!.split(";", 1)[0]!;
   }
 
-  async function setup(options: { streamCheckMs?: number; expiresInMs?: number; shareIds?: string[] } = {}) {
+  async function setup(options: { streamCheckMs?: number; streamBlockedMs?: number; expiresInMs?: number; shareIds?: string[]; text?: string } = {}) {
     const store = testStore();
-    const server = await createGuestServer({ port: 0, store, log: vi.fn(), streamCheckMs: options.streamCheckMs });
+    const server = await createGuestServer({ port: 0, store, log: vi.fn(), streamCheckMs: options.streamCheckMs, streamBlockedMs: options.streamBlockedMs });
     handles.push(server);
     const threads: Record<string, ReturnType<typeof followedThread>> = {};
     for (const shareId of options.shareIds ?? ["share_live"]) {
       const status = shareStatus(shareId, "view");
       status.access = "invite";
       if (options.expiresInMs !== undefined) status.expiresAt = Date.now() + options.expiresInMs;
-      const thread = followedThread(`Thread of ${shareId}`);
+      const thread = followedThread(options.text ?? `Thread of ${shareId}`);
       threads[shareId] = thread;
       const { accessCode: _accessCode, ...rest } = registration(status);
       await server.addShare({ ...rest, follow: (listener, lastEventId) => thread.follower.join(listener, lastEventId) });
@@ -1637,6 +1640,95 @@ describe("live stream", () => {
     await stream.finished;
     expect(stream.events.at(-1)!.event).toBe("ended");
     expect((await listen(server, status.id, { cookie })).response.status).toBe(401);
+  });
+
+  /** A guest whose browser opens the stream and then reads nothing. */
+  function stalledReader(server: GuestServerHandle, shareId: string, cookie: string) {
+    const url = new URL(shareUrl(server, shareId));
+    const socket = connect(Number(url.port), url.hostname);
+    socket.write(`GET ${url.pathname}api/stream HTTP/1.1\r\nhost: ${url.host}\r\ncookie: ${cookie}\r\n\r\n`);
+    // Read the first bytes only, then stop, so the server's writes back up.
+    socket.once("data", () => socket.pause());
+    socket.on("error", () => {});
+    /** Reads the rest. Resolves with everything after the first chunk, at close. */
+    const drain = () => new Promise<string>((resolve) => {
+      let rest = "";
+      socket.on("data", (chunk) => { rest += String(chunk); });
+      socket.on("close", () => resolve(rest));
+      socket.resume();
+    });
+    return { socket, drain };
+  }
+
+  /** Makes the thread send several snapshots of about 3 MB (id, text and html). */
+  async function pushSnapshots(thread: ReturnType<typeof followedThread>, count: number) {
+    for (let index = 0; index < count; index += 1) {
+      thread.append("turn/started", {});
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  }
+
+  it("drops a guest who stops reading, so queued data does not grow", async () => {
+    const { server, store, threads } = await setup({ streamCheckMs: 20, streamBlockedMs: 200, text: "x".repeat(1_000_000) });
+    const thread = threads.share_live!;
+    const cookie = await signIn(server, "share_live", addGuest(store, "share_live", "Robin").secret);
+    const reader = stalledReader(server, "share_live", cookie);
+    await waitFor(() => thread.follower.listenerCount() === 1);
+    await pushSnapshots(thread, 4);
+    await waitFor(() => thread.follower.listenerCount() === 0);
+    reader.socket.destroy();
+  });
+
+  it("cuts off a guest who is not reading at once and drops what was queued", async () => {
+    const { server, store, threads } = await setup({ text: "x".repeat(1_000_000) });
+    const thread = threads.share_live!;
+    const guest = addGuest(store, "share_live", "Robin");
+    const reader = stalledReader(server, "share_live", await signIn(server, "share_live", guest.secret));
+    await waitFor(() => thread.follower.listenerCount() === 1);
+    await pushSnapshots(thread, 2);
+    store.removeGuest("share_live", guest.id);
+    server.endGuest("share_live", guest.id);
+    expect(thread.follower.listenerCount()).toBe(0);
+    // end() would send all queued snapshots and close the response cleanly.
+    // destroy() drops the queue, so the response stops short.
+    const rest = await reader.drain();
+    expect(rest).not.toContain("\r\n0\r\n\r\n");
+    expect(rest.length).toBeLessThan(3 * 3_000_000);
+  });
+
+  it("closes a stream instead of sending an event that is too big", async () => {
+    const text = "x".repeat(STREAM_MAX_FRAME_BYTES / 2 + 10);
+    const { server, store, threads } = await setup({ text });
+    const stream = await listen(server, "share_live", { cookie: await signIn(server, "share_live", addGuest(store, "share_live", "Robin").secret) });
+    expect(stream.response.status).toBe(200);
+    await stream.finished;
+    expect(stream.events).toEqual([]);
+    await waitFor(() => threads.share_live!.follower.listenerCount() === 0);
+  });
+
+  it("gives one guest a few streams at most, so one guest cannot fill the server", async () => {
+    const { server, store } = await setup();
+    const cookie = await signIn(server, "share_live", addGuest(store, "share_live", "Robin").secret);
+    const own = [];
+    for (let index = 0; index < MAX_STREAMS_PER_GUEST; index += 1) {
+      const stream = await listen(server, "share_live", { cookie });
+      expect(stream.response.status).toBe(200);
+      own.push(stream);
+    }
+    expect((await listen(server, "share_live", { cookie })).response.status).toBe(503);
+    // Another guest is not affected.
+    const other = await listen(server, "share_live", { cookie: await signIn(server, "share_live", addGuest(store, "share_live", "Sam").secret) });
+    expect(other.response.status).toBe(200);
+    other.close();
+    // A closed tab frees its place.
+    own[0]!.close();
+    await own[0]!.finished;
+    await waitFor(() => true);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const again = await listen(server, "share_live", { cookie });
+    expect(again.response.status).toBe(200);
+    again.close();
+    for (const stream of own) stream.close();
   });
 
   it("answers 503 when a share has no live updates, so the page keeps polling", async () => {

@@ -103,7 +103,8 @@ async function loadState(){
   pinpointStage.classList.add('hidden');sharedSession.classList.remove('hidden');
   title.textContent=data.share.title;expiry.textContent=data.expiresIn;
   activeDot.classList.toggle('hidden',data.thread.status!=='active');
-  if(!streaming&&data.maxSeq!==lastMaxSeq){lastMaxSeq=data.maxSeq;renderMessages(data.messages)}
+  // Polling drew the timeline without drafts, so the stream must resend everything.
+  if(!streaming&&data.maxSeq!==lastMaxSeq){lastMaxSeq=data.maxSeq;lastEventId='';renderMessages(data.messages)}
   finishBoot();
   if(!stream&&!streamTimer)startStream();
 }

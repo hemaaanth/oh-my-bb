@@ -1638,9 +1638,10 @@ export default async function plugin(bb: BbPluginApi) {
           const allowed = guestAllowed(stillAllowed);
           return serializeGuest(async () => {
             await syncOwnerNavigation();
-            // While guests stream, the follower already holds the conversation.
-            // Their header polls then read nothing from BB.
-            const followed = follower?.conversation() ?? null;
+            // The follower holds one copy of the conversation for every guest.
+            // A cold page load starts it, so 5 guests read BB as often as 1.
+            // Null when it cannot start; then this reads BB directly.
+            const followed = follower ? await follower.load() : null;
             const [latestThread, pinpointRows, conversationState] = await Promise.all([
               followed || !previewUrl ? null : bb.sdk.threads.get({ threadId: input.threadId }),
               loadGuestRows(participantRef, allowed),
@@ -2056,6 +2057,8 @@ export default async function plugin(bb: BbPluginApi) {
   async function stopAll(reason: string): Promise<void> {
     for (const share of shares.values()) {
       if (share.expiryTimer) clearTimeout(share.expiryTimer);
+      // A follower holds a BB subscription. None may outlive the plugin.
+      share.follower?.stop();
     }
     shares.clear();
     shareIdByThread.clear();

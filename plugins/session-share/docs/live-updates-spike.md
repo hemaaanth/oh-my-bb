@@ -17,7 +17,10 @@ Checked against Plugin SDK 0.6.255 and BB 0.52.0. Line numbers point into
   After a reconnect, missed wake-ups are possible, so the follower reloads.
 - This repo already uses the same call: `plugins/traces/server.ts:201`.
 - `bb.events.on` (line 25936) has thread lifecycle events only, such as
-  `thread.idle`. It is not fine-grained enough for streaming text.
+  `thread.idle`. Its event-feed callback is debounced. It is not fine-grained
+  enough for streaming text. It is the fallback wake-up if `thread:changed`
+  goes away: the follower would then read after each debounced callback,
+  and drafts would arrive less often.
 
 ## How to read after a saved seq
 
@@ -27,9 +30,13 @@ Checked against Plugin SDK 0.6.255 and BB 0.52.0. Line numbers point into
 - Result `ThreadEventRow[]` (line 22530). Each row has `id, scope, threadId,
   seq, createdAt, type, data` (lines 5115-5131).
 - `seq` is per thread and has no gaps (checked on a 189-event thread log).
-- Cursor: the follower uses the newest `seq` that `events.list` returned
-  (read with `order: "desc", limit: 1` at load). It does not use
+- Cursor: the follower uses the newest `seq` that `events.list` returned.
+  At load it reads the newest 100 followed events (`order: "desc",
+  limit: 100`) first, then the timeline. So the timeline holds every
+  completion in those events. A message that started before those 100
+  events gets no draft; the timeline shows it. The follower does not use
   `timeline.maxSeq`, because the types do not say both use the same counter.
+- Each read takes pages of 100. After 20 full pages, the next batch reads on.
 - `bb.sdk.threads.timeline` (lines 23093-23103) gives the final conversation
   rows. Assistant rows (lines 13995-14005) have `id, text, sourceSeqStart,
   sourceSeqEnd`. There is no row status, so a row may cover a message that
@@ -49,8 +56,16 @@ Checked against Plugin SDK 0.6.255 and BB 0.52.0. Line numbers point into
 ## How history changes show up
 
 - `changes` contains `"history-compacted"` or `"history-rewritten"`
-  (lines 529-546). The follower then drops its drafts and cursor and reloads
-  from the start.
+  (lines 529-546). The follower then drops its copy, drafts and cursor at
+  once, ignores any read that started before, and reloads from the start.
+
+## What a draft shows
+
+- Only an agent message the timeline would show gets a draft. The timeline
+  is read without nested rows, so an item with `parentToolCallId` gets none.
+  An item with `presentation.suppress` gets none.
+- At most 4 drafts stream at once, and a draft stops at 100,000 characters.
+  Past a cap, the guest waits for the timeline.
 
 ## Result
 

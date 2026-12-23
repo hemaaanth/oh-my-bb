@@ -1,6 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createFollower,
+  MAX_DRAFT_CHARS,
+  MAX_DRAFTS,
+  MAX_RETRIES,
   type FollowedConversation,
   type FollowedEvent,
   type FollowerChange,
@@ -15,6 +18,10 @@ function fakeThread() {
   let notify: ((change: FollowerChange) => void) | null = null;
   const calls = { subscribe: 0, unsubscribe: 0, listEvents: 0, recentEvents: 0, loadConversation: 0 };
   let failLoads = 0;
+  // While set, a read waits for it. The test then changes the thread under it.
+  let hold: Promise<void> | null = null;
+  const order: string[] = [];
+  let afterRecent: (() => void) | null = null;
   const source = {
     subscribe(onChange: (change: FollowerChange) => void) {
       calls.subscribe += 1;
@@ -30,15 +37,22 @@ function fakeThread() {
     },
     async recentEvents() {
       calls.recentEvents += 1;
-      return events.slice(-100);
+      order.push("recentEvents");
+      const recent = events.slice(-100);
+      afterRecent?.();
+      afterRecent = null;
+      return recent;
     },
     async loadConversation() {
       calls.loadConversation += 1;
+      order.push("loadConversation");
       if (failLoads > 0) {
         failLoads -= 1;
         throw new Error("BB is away");
       }
-      return { ...conversation, messages: [...conversation.messages] };
+      const loaded = { ...conversation, messages: [...conversation.messages] };
+      if (hold) await hold;
+      return loaded;
     },
     render: (_id: string, markdown: string) => `<p>${markdown}</p>`,
   };
@@ -60,6 +74,17 @@ function fakeThread() {
       failLoads = count;
     },
     subscribed: () => notify !== null,
+    order,
+    /** Reads of the timeline wait until the returned function runs. */
+    holdLoads() {
+      let release = () => {};
+      hold = new Promise((resolve) => { release = resolve; });
+      return () => { hold = null; release(); };
+    },
+    /** Runs once, right after the next tail read and before the timeline read. */
+    afterRecentEvents(run: () => void) {
+      afterRecent = run;
+    },
   };
 }
 
@@ -344,5 +369,155 @@ describe("thread follower", () => {
     expect(viewer.received).toEqual([]);
     expect(follower.conversation()).toBeNull();
     expect(thread.calls.unsubscribe).toBe(1);
+  });
+  it("streams no draft for a nested or suppressed message, like the timeline", async () => {
+    const thread = fakeThread();
+    const follower = createFollower(thread.source);
+    const viewer = guest();
+    follower.join(viewer.listener, null);
+    await settle();
+    const loads = thread.calls.loadConversation;
+    thread.append("item/started", { parentToolCallId: "call-1", item: { type: "agentMessage", id: "sub1", text: "" } });
+    thread.append("item/started", { item: { type: "agentMessage", id: "sub2", text: "", parentToolCallId: "call-2" } });
+    thread.append("item/started", { item: { type: "agentMessage", id: "hidden", text: "", presentation: { suppress: true } } });
+    for (const itemId of ["sub1", "sub2", "hidden"]) thread.append("item/agentMessage/delta", { itemId, delta: "secret" });
+    thread.append("item/completed", { parentToolCallId: "call-1", item: { type: "agentMessage", id: "sub1", text: "secret" } });
+    thread.wake();
+    await settle();
+    expect(viewer.received.filter((event) => event.type === "draft")).toEqual([]);
+    expect(JSON.stringify(viewer.received)).not.toContain("secret");
+    // A nested message ending does not change the timeline, so nothing reloads.
+    expect(thread.calls.loadConversation).toBe(loads);
+    follower.stop();
+  });
+
+  it("streams at most a few drafts, and stops a draft that grows too long", async () => {
+    const thread = fakeThread();
+    const follower = createFollower(thread.source);
+    const viewer = guest();
+    follower.join(viewer.listener, null);
+    await settle();
+    for (let index = 0; index < MAX_DRAFTS + 2; index += 1) {
+      thread.append("item/started", { item: { type: "agentMessage", id: `m${index}`, text: "" } });
+      thread.append("item/agentMessage/delta", { itemId: `m${index}`, delta: "x" });
+    }
+    thread.wake();
+    await settle();
+    const streamed = new Set(viewer.received.filter((event) => event.type === "draft").map((event) => (event.data as { id: string }).id));
+    expect(streamed.size).toBe(MAX_DRAFTS);
+    const loads = thread.calls.loadConversation;
+    thread.append("item/agentMessage/delta", { itemId: "m0", delta: "y".repeat(MAX_DRAFT_CHARS) });
+    thread.wake();
+    await settle();
+    // The long draft is gone. The guest waits for the timeline.
+    expect(thread.calls.loadConversation).toBe(loads + 1);
+    expect(viewer.last()).toMatchObject({ type: "snapshot" });
+    const drafts = (viewer.last()!.data as { drafts: { id: string }[] }).drafts.map((draft) => draft.id);
+    expect(drafts).not.toContain("m0");
+    expect(JSON.stringify(viewer.received)).not.toContain("yyyy");
+    follower.stop();
+  });
+
+  it("drops its copy at once after a rewrite, and drops a read that started before", async () => {
+    const thread = fakeThread();
+    const follower = createFollower(thread.source);
+    const viewer = guest();
+    follower.join(viewer.listener, null);
+    await settle();
+    // A read starts and sees the old history. BB is slow to answer.
+    const release = thread.holdLoads();
+    thread.setConversation({ messages: [row("old", "assistant", "Removed text", 1)] });
+    thread.wake(["status-changed"]);
+    await settle();
+    // BB rewrites history while that read waits.
+    thread.setConversation({ messages: [row("summary", "assistant", "Summary", 1)] });
+    thread.wake(["history-rewritten"]);
+    expect(follower.conversation()).toBeNull();
+    release();
+    await settle();
+    expect(JSON.stringify(viewer.received)).not.toContain("Removed text");
+    expect(viewer.last()).toMatchObject({ type: "snapshot", data: { messages: [{ id: "summary" }] } });
+    expect(follower.conversation()!.messages.map((message) => message.id)).toEqual(["summary"]);
+    follower.stop();
+  });
+
+  it("reads the event tail before the timeline, so a message that ends between them is not missed", async () => {
+    const thread = fakeThread();
+    thread.append("item/started", { item: { type: "agentMessage", id: "m1", text: "" } });
+    thread.append("item/agentMessage/delta", { itemId: "m1", delta: "Almost" });
+    // The message ends after the tail read and before the timeline read.
+    thread.afterRecentEvents(() => {
+      const done = thread.append("item/completed", { item: { type: "agentMessage", id: "m1", text: "Almost done" } });
+      thread.setConversation({ messages: [row("row-m1", "assistant", "Almost done", 1, done)], maxSeq: done });
+    });
+    const follower = createFollower(thread.source);
+    const viewer = guest();
+    follower.join(viewer.listener, null);
+    await settle();
+    expect(thread.order.slice(0, 2)).toEqual(["recentEvents", "loadConversation"]);
+    // The completion is after the cursor, so the next read finds it.
+    thread.wake();
+    await settle();
+    expect(viewer.last()).toMatchObject({ type: "snapshot", data: { drafts: [], messages: [{ id: "row-m1" }] } });
+    follower.stop();
+  });
+
+  it("reads on in a new batch when the last page was full", async () => {
+    const thread = fakeThread();
+    const follower = createFollower(thread.source);
+    const viewer = guest();
+    follower.join(viewer.listener, null);
+    await settle();
+    thread.append("item/started", { item: { type: "agentMessage", id: "m1", text: "" } });
+    // More events than one batch reads (20 pages of 100).
+    for (let index = 0; index < 2_100; index += 1) thread.append("item/agentMessage/delta", { itemId: "m1", delta: "a" });
+    thread.wake();
+    await settle();
+    await settle();
+    expect(viewer.last()).toMatchObject({ type: "draft", data: { id: "m1", html: `<p>${"a".repeat(2_100)}</p>` } });
+    follower.stop();
+  });
+
+  it("retries only from its timer, and closes the streams after a few failures", async () => {
+    const thread = fakeThread();
+    const follower = createFollower(thread.source, { retryMs: 20 });
+    const viewer = guest();
+    follower.join(viewer.listener, null);
+    await settle();
+    const loads = thread.calls.loadConversation;
+    thread.failNextLoads(100);
+    thread.wake(["status-changed"]);
+    await settle();
+    // One failed read, and no second read before the timer.
+    expect(thread.calls.loadConversation).toBe(loads + 1);
+    thread.wake(["status-changed"]);
+    await settle();
+    expect(thread.calls.loadConversation).toBe(loads + 1);
+    await new Promise((resolve) => setTimeout(resolve, 20 * (MAX_RETRIES + 2)));
+    await settle();
+    expect(thread.calls.loadConversation).toBe(loads + 1 + MAX_RETRIES);
+    expect(viewer.failed).toHaveBeenCalledOnce();
+    expect(follower.running()).toBe(false);
+    expect(follower.listenerCount()).toBe(0);
+  });
+
+  it("shares its first load with every page load", async () => {
+    const thread = fakeThread();
+    thread.setConversation({ messages: [row("hello", "user", "Hello", 1)] });
+    const follower = createFollower(thread.source);
+    const loaded = await Promise.all(Array.from({ length: 5 }, () => follower.load()));
+    for (const conversation of loaded) expect(conversation!.messages.map((message) => message.id)).toEqual(["hello"]);
+    expect(thread.calls).toMatchObject({ subscribe: 1, recentEvents: 1, loadConversation: 1 });
+    await follower.load();
+    expect(thread.calls).toMatchObject({ subscribe: 1, recentEvents: 1, loadConversation: 1 });
+    follower.stop();
+  });
+
+  it("answers null from load when BB cannot be read, so api/state reads directly", async () => {
+    const thread = fakeThread();
+    thread.failNextLoads(1);
+    const follower = createFollower(thread.source);
+    expect(await follower.load()).toBeNull();
+    expect(follower.running()).toBe(false);
   });
 });
