@@ -52,9 +52,10 @@ vi.mock("./share-store.js", async (importOriginal) => {
   };
 });
 
+import { rpcContract } from "./contract.js";
 import { PREVIEW_ERROR_HEADERS } from "./preview-contract.js";
 import plugin, {
-  MAX_PASS_REVOKES_IN_FLIGHT, MAX_PENDING_PASS_REVOKES, PASS_ISSUE_DEADLINE_MS, PASS_REVOKE_MAX_AGE_MS, PASS_REVOKE_NOT_SAVED_WARNING,
+  CUT_OFF_NOT_CONFIRMED_WARNING, MAX_PASS_REVOKES_IN_FLIGHT, MAX_PENDING_PASS_REVOKES, PASS_ISSUE_DEADLINE_MS, PASS_NOT_CONFIRMED_WARNING, PASS_REVOKE_MAX_AGE_MS, PASS_REVOKE_NOT_SAVED_WARNING,
   PINPOINT_PASS_TTL_MS, REVOKE_NOT_SAVED_WARNING,
 } from "./server.js";
 import { hashAccessCode } from "./guest-server.js";
@@ -741,7 +742,7 @@ describe("persistent session shares", () => {
     }
   });
 
-  it("revokes the pass after the cut-off, and a hanging Pinpoint does not delay the cut-off", async () => {
+  it("revokes the pass after the cut-off, and a hanging Pinpoint delays only the stop result", async () => {
     const previewUrl = "http://preview.example.test/";
     const instance = await reviewHost(async (method) => {
       if (method === "liveTarget") return { url: previewUrl };
@@ -754,17 +755,20 @@ describe("persistent session shares", () => {
       const reviewRef = callsOf(instance.pinpoint, "issueGuestPass")[0]!.reviewRef!;
 
       const startedAt = performance.now();
-      // The revoke is on disk, so the owner sees no warning.
-      expect(await instance.harness.behavior.callRpc("revoke", { shareId: share.id })).toEqual({ stopped: true });
-      // The last share closes the guest server, so a refused connection (0) also counts as cut off.
+      const revoked = instance.harness.behavior.callRpc("revoke", { shareId: share.id });
+      // Access closes at once. The last share closes the guest server, so a
+      // refused connection (0) also counts as cut off.
       const state = await fetch(`${share.localUrl}api/state`, { headers: { cookie } }).then((response) => response.status, () => 0);
       expect(performance.now() - startedAt).toBeLessThan(1_000);
       expect([0, 401, 404]).toContain(state);
       expect(callsOf(instance.pinpoint, "revokeGuestPass")).toEqual([{ reviewRef }]);
+      // Pinpoint never confirms the revoke, so the owner is warned after the wait.
+      expect(await revoked).toEqual({ stopped: true, warning: PASS_NOT_CONFIRMED_WARNING });
+      expect(performance.now() - startedAt).toBeLessThan(7_000);
     } finally {
       await instance.harness.lifecycle.dispose();
     }
-  });
+  }, 15_000);
 
   it("revokes the pass when the review expires", async () => {
     const port = await availablePort();
@@ -1076,7 +1080,7 @@ describe("persistent session shares", () => {
   // Pinpoint as it behaves: a renewal replaces the pass and the old one is
   // refused at once. Every pass is inside the renewal window, so each guest
   // call renews it. `hold` pauses the next call to a method.
-  function renewingPinpoint(previewUrl: string) {
+  function renewingPinpoint(previewUrl: string, passTtlMs = 60_000) {
     const base = fullPinpoint(previewUrl);
     const gates = new Map<string, { started: () => void; gate: Promise<void> }>();
     const state = { issued: 0, live: "", results: [] as Array<{ method: string; pass: string | undefined; ok: boolean }> };
@@ -1106,7 +1110,7 @@ describe("persistent session shares", () => {
         await pause("issueGuestPass");
         state.issued += 1;
         state.live = `pass_${state.issued}`;
-        return { reviewRef: input.reviewRef, pass: state.live, expiresAt: Date.now() + 60_000 };
+        return { reviewRef: input.reviewRef, pass: state.live, expiresAt: Date.now() + passTtlMs };
       },
     };
   }
@@ -2374,6 +2378,329 @@ describe("persistent session shares", () => {
       service.controller.abort();
       await service.done;
       expect(tunnel.start).toHaveBeenCalledTimes(1);
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
+  // ---- Remove a guest, audit log, who is watching (0.6.0) ---------------------
+
+  type AuditRow = { at: number; shareId: string; guestId: string | null; guestName: string | null; event: string; reason: string };
+  async function auditOf(instance: FakePluginHost, threadId: string): Promise<AuditRow[]> {
+    return ((await instance.harness.behavior.callRpc("audit", { threadId })) as { rows: AuditRow[] }).rows;
+  }
+  type ListedGuest = AddedGuest["guest"] & { watching?: boolean };
+  async function guestsOf(instance: FakePluginHost, shareId: string) {
+    return (await instance.harness.behavior.callRpc("guests", { shareId })) as { guests: ListedGuest[]; watchingWithCode: number };
+  }
+
+  it("removes one guest while two are signed in: only that guest loses state, preview and Pinpoint", async () => {
+    const previewUrl = "http://preview.example.test/";
+    const pinpoint = renewingPinpoint(previewUrl);
+    const instance = await reviewHost(pinpoint.handler, { issue: pinpoint.issue, hostRpc: () => hostFetch() });
+    try {
+      await plugin(instance.bb);
+      const removed = await startReview(instance);
+      const { share } = removed;
+      const kept = await joinGuest(share, (await invite(instance, share, "reviewer", "Kept")).secret);
+      const unused = await invite(instance, share, "viewer", "Unused");
+      const removedToken = await proxyTokenOf(share, removed.cookie);
+      const keptToken = await proxyTokenOf(share, kept.cookie);
+      expect((await fetch(`${share.localUrl}preview/${removedToken}/`)).status).toBe(200);
+
+      expect(await instance.harness.behavior.callRpc("removeGuest", { shareId: share.id, guestId: removed.guest.id })).toEqual({ removed: true });
+      expect(await instance.harness.behavior.callRpc("removeGuest", { shareId: share.id, guestId: unused.guest.id })).toEqual({ removed: true });
+      // Removing a guest that is gone is a no-op.
+      expect(await instance.harness.behavior.callRpc("removeGuest", { shareId: share.id, guestId: removed.guest.id })).toEqual({ removed: false });
+      const captures = resultsOf(pinpoint, "captureGuest").length;
+
+      // The removed guest: no state, no preview, no Pinpoint write, no unused link.
+      expect((await fetch(`${share.localUrl}api/state`, { headers: { cookie: removed.cookie } })).status).toBe(401);
+      expect((await fetch(`${share.localUrl}preview/${removedToken}/`)).status).not.toBe(200);
+      expect((await guestPost(share, removed.cookie, removed.csrfToken, "api/feedback", {
+        comment: "Bigger", pinpoint: { url: previewUrl, comment: "Bigger", clientId: "cap_removed" },
+      })).status).toBe(401);
+      expect((await redeem(share, unused.secret)).status).toBe(401);
+      expect(resultsOf(pinpoint, "captureGuest")).toHaveLength(captures);
+
+      // The other guest keeps everything.
+      expect((await fetch(`${share.localUrl}api/state`, { headers: { cookie: kept.cookie } })).status).toBe(200);
+      expect((await fetch(`${share.localUrl}preview/${keptToken}/`)).status).toBe(200);
+      expect((await guestPost(share, kept.cookie, kept.csrfToken, "api/feedback", {
+        comment: "Smaller", pinpoint: { url: previewUrl, comment: "Smaller", clientId: "cap_kept" },
+      })).status).toBe(200);
+      expect((await guestsOf(instance, share.id)).guests.map((guest) => guest.name)).toEqual(["Kept"]);
+      expect(instance.harness.inspection.realtimeSignals).toContainEqual(expect.objectContaining({
+        channel: "session-share", payload: expect.objectContaining({ shareId: share.id, state: "guest-removed" }),
+      }));
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
+  it("stores nothing from a capture that is in flight when its guest is removed", async () => {
+    const previewUrl = "http://preview.example.test/";
+    const pinpoint = renewingPinpoint(previewUrl);
+    const instance = await reviewHost(pinpoint.handler, { issue: pinpoint.issue, hostRpc: () => hostFetch() });
+    try {
+      await plugin(instance.bb);
+      const { share, guest, cookie, csrfToken } = await startReview(instance);
+      const held = pinpoint.hold("captureGuest");
+      const capture = guestPost(share, cookie, csrfToken, "api/feedback", {
+        comment: "Bigger", pinpoint: { url: previewUrl, comment: "Bigger", clientId: "cap_1" },
+      }).then((response) => response.status, () => 0);
+      await held.started;
+      // The capture is inside Pinpoint. Remove returns after the pass it holds is dead.
+      expect(await instance.harness.behavior.callRpc("removeGuest", { shareId: share.id, guestId: guest.id })).toEqual({ removed: true });
+      held.release();
+      expect(await capture).not.toBe(200);
+      expect(resultsOf(pinpoint, "captureGuest").map((result) => result.ok)).toEqual([false]);
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
+  it("warns when Pinpoint cannot confirm the cut-off of a removed guest", async () => {
+    const previewUrl = "http://preview.example.test/";
+    let issues = 0;
+    const instance = await reviewHost(fullPinpoint(previewUrl), {
+      hostRpc: () => hostFetch(),
+      issue: async (input) => {
+        issues += 1;
+        if (issues > 1) throw new Error("Pinpoint is unavailable");
+        return { reviewRef: input.reviewRef, pass: "pass_1", expiresAt: Date.now() + 3_600_000 };
+      },
+    });
+    try {
+      await plugin(instance.bb);
+      const { share, guest, cookie } = await startReview(instance);
+      expect(await instance.harness.behavior.callRpc("removeGuest", { shareId: share.id, guestId: guest.id }))
+        .toEqual({ removed: true, warning: CUT_OFF_NOT_CONFIRMED_WARNING });
+      // Access is closed either way.
+      expect((await fetch(`${share.localUrl}api/state`, { headers: { cookie } })).status).toBe(401);
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
+  it("keeps the newest pass when two renewals would finish in reverse order", async () => {
+    const previewUrl = "http://preview.example.test/";
+    // A long pass, so Session Share keeps it cached between calls.
+    const pinpoint = renewingPinpoint(previewUrl, 3_600_000);
+    const instance = await reviewHost(pinpoint.handler, { issue: pinpoint.issue, hostRpc: () => hostFetch() });
+    try {
+      await plugin(instance.bb);
+      const first = await startReview(instance);
+      const { share } = first;
+      const second = await invite(instance, share, "viewer", "Second");
+      await joinGuest(share, second.secret);
+      const kept = await joinGuest(share, (await invite(instance, share, "reviewer", "Kept")).secret);
+      // The first removal's renewal stays inside Pinpoint. The second one
+      // would reach Pinpoint first if it did not wait for it.
+      const held = pinpoint.hold("issueGuestPass");
+      const removeFirst = instance.harness.behavior.callRpc("removeGuest", { shareId: share.id, guestId: first.guest.id });
+      await held.started;
+      const removeSecond = instance.harness.behavior.callRpc("removeGuest", { shareId: share.id, guestId: second.guest.id });
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      held.release();
+      expect(await removeFirst).toEqual({ removed: true });
+      expect(await removeSecond).toEqual({ removed: true });
+
+      // The other guest's next calls use the pass Pinpoint holds.
+      const before = pinpoint.state.results.length;
+      for (const clientId of ["cap_a", "cap_b"]) {
+        expect((await guestPost(share, kept.cookie, kept.csrfToken, "api/feedback", {
+          comment: "Smaller", pinpoint: { url: previewUrl, comment: "Smaller", clientId },
+        })).status).toBe(200);
+      }
+      expect(pinpoint.state.results.slice(before).every((result) => result.ok)).toBe(true);
+
+      // Pinpoint holds another pass. The retry asks for a new one; it does not reuse the cached one.
+      pinpoint.state.live = "pass_elsewhere";
+      const issued = pinpoint.state.issued;
+      const mark = pinpoint.state.results.length;
+      expect((await guestPost(share, kept.cookie, kept.csrfToken, "api/feedback", {
+        comment: "Smaller", pinpoint: { url: previewUrl, comment: "Smaller", clientId: "cap_c" },
+      })).status).toBe(200);
+      expect(pinpoint.state.issued).toBe(issued + 1);
+      const after = pinpoint.state.results.slice(mark);
+      expect(after.map(({ method, ok }) => ({ method, ok }))).toEqual([{ method: "captureGuest", ok: false }, { method: "captureGuest", ok: true }]);
+      expect(after[1]!.pass).toBe(pinpoint.state.live);
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
+  it("warns when a guest is removed before its review is restored", async () => {
+    const previewUrl = "http://preview.example.test/";
+    const pinpoint = renewingPinpoint(previewUrl);
+    const first = await reviewHost(pinpoint.handler, { issue: pinpoint.issue, hostRpc: () => hostFetch() });
+    let instance: FakePluginHost = first;
+    try {
+      await plugin(instance.bb);
+      const { share, guest, cookie } = await startReview(first);
+      instance = await instance.harness.lifecycle.reload(plugin);
+      // The review is not restored, so its pass cannot be renewed yet.
+      expect(await instance.harness.behavior.callRpc("removeGuest", { shareId: share.id, guestId: guest.id }))
+        .toEqual({ removed: true, warning: CUT_OFF_NOT_CONFIRMED_WARNING });
+      await runRestoreOnce(instance);
+      const { share: restored } = (await instance.harness.behavior.callRpc("share", { threadId: "thr_review" })) as { share: StartedShare };
+      expect((await fetch(`${restored.localUrl}api/state`, { headers: { cookie } })).status).toBe(401);
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
+  it("removes a guest by name from the CLI after a restart", async () => {
+    let instance = quickHost(await availablePort());
+    try {
+      await plugin(instance.bb);
+      const share = await start(instance, "thr_remove_restart");
+      const ada = await inviteCookie(instance, share, "viewer");
+      const lin = await invite(instance, share, "viewer", "Lin");
+      const linCookie = (await redeem(share, lin.secret)).headers.get("set-cookie")!.split(";", 1)[0]!;
+      instance = await instance.harness.lifecycle.reload(plugin);
+      await runRestoreOnce(instance);
+      const { share: restored } = (await instance.harness.behavior.callRpc("share", { threadId: "thr_remove_restart" })) as { share: StartedShare };
+
+      const cli = await instance.harness.behavior.runCli(["guest", "remove", "thr_remove_restart", "lin"], {} as never);
+      expect(cli.exitCode).toBe(0);
+      expect(cli.stdout).toContain("Lin");
+      expect((await fetch(`${restored.localUrl}api/state`, { headers: { cookie: linCookie } })).status).toBe(401);
+      expect((await fetch(`${restored.localUrl}api/state`, { headers: { cookie: ada.cookie } })).status).toBe(200);
+
+      const missing = await instance.harness.behavior.runCli(["guest", "remove", "thr_remove_restart", "Nobody"], {} as never);
+      expect(missing.exitCode).toBe(1);
+      expect(missing.stderr).toMatch(/No guest "Nobody"/);
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  }, 15_000);
+
+  it("keeps an audit log of each event, with no secrets, cookies or addresses", async () => {
+    const instance = quickHost(await availablePort());
+    try {
+      await plugin(instance.bb);
+      const share = await start(instance, "thr_audit");
+      const ada = await invite(instance, share, "viewer", "Ada");
+      const joined = await redeem(share, ada.secret);
+      const cookie = joined.headers.get("set-cookie")!.split(";", 1)[0]!;
+      expect((await redeem(share, ada.secret)).status).toBe(401);
+      // A guest call from another site is refused.
+      expect((await fetch(`${share.localUrl}api/navigation`, {
+        method: "POST",
+        headers: { cookie, "content-type": "application/json", origin: "https://attacker.example.test" },
+        body: JSON.stringify({ url: "http://preview.example.test/" }),
+      })).status).toBe(403);
+      await instance.harness.behavior.callRpc("removeGuest", { shareId: share.id, guestId: ada.guest.id });
+      await instance.harness.behavior.callRpc("revoke", { shareId: share.id });
+
+      const rows = await auditOf(instance, "thr_audit");
+      expect(rows.map((row) => row.event).reverse()).toEqual([
+        "share_started", "invite_created", "joined", "redeem_refused", "refused", "guest_removed", "share_stopped",
+      ]);
+      expect(rows.find((row) => row.event === "joined")).toMatchObject({ shareId: share.id, guestId: ada.guest.id, guestName: "Ada" });
+      expect(rows.find((row) => row.event === "refused")).toMatchObject({ reason: "wrong origin" });
+      expect(rows.find((row) => row.event === "guest_removed")).toMatchObject({ guestId: ada.guest.id, guestName: "Ada", reason: "removed by owner" });
+      for (const row of rows) expect(row.at).toBeLessThanOrEqual(Date.now());
+
+      const cli = await instance.harness.behavior.runCli(["audit", "thr_audit"], {} as never);
+      expect(cli.exitCode).toBe(0);
+      expect(cli.stdout).toContain("Guest removed · Ada");
+      expect(cli.stdout).toContain("Share started");
+
+      const database = instance.bb.storage.database() as unknown as Database.Database;
+      const stored = JSON.stringify(database.prepare("SELECT * FROM share_audit").all());
+      for (const text of [JSON.stringify(rows), cli.stdout ?? "", stored]) {
+        expect(text).not.toContain(ada.secret);
+        expect(text).not.toContain(cookie.split("=")[1]!);
+        expect(text).not.toContain("127.0.0.1");
+        expect(text).not.toContain("attacker.example.test");
+      }
+      // The plugin API can only read the log.
+      expect(Object.keys(rpcContract).filter((method) => /audit/i.test(method))).toEqual(["audit"]);
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
+  it("audits a rotate and a lockout of an old password share without the code or addresses", async () => {
+    const viewerPort = await availablePort();
+    const instance = quickHost(viewerPort);
+    try {
+      await plugin(instance.bb);
+      const share = await startPassword(instance, "thr_audit_code");
+      await lockShare(instance, share, viewerPort);
+      const rotated = (await instance.harness.behavior.callRpc("rotate", { shareId: share.id })) as { share: StartedShare };
+      const rows = await auditOf(instance, "thr_audit_code");
+      const events = rows.map((row) => row.event);
+      expect(events).toContain("code_rotated");
+      // Thirty wrong codes write one lockout row, not thirty.
+      expect(rows.filter((row) => row.reason === "lockout after wrong codes")).toHaveLength(1);
+      const text = JSON.stringify(rows);
+      expect(text).not.toContain(share.accessCode);
+      expect(text).not.toContain(rotated.share.accessCode!);
+      expect(text).not.toContain("198.51.100");
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
+  it("audits an expired share", async () => {
+    const port = await availablePort();
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const instance = quickHost(port);
+    try {
+      await plugin(instance.bb);
+      await instance.harness.behavior.callRpc("start", { threadId: "thr_audit_expiry", durationMinutes: 1, mode: "view", tunnelMode: "quick" });
+      await vi.advanceTimersByTimeAsync(60_001);
+      expect((await auditOf(instance, "thr_audit_expiry")).map((row) => row.event)).toEqual(["share_expired", "share_started"]);
+    } finally {
+      await instance.harness.lifecycle.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("shows who is watching now, forgets it after ten seconds, and stores none of it", async () => {
+    let instance = quickHost(await availablePort());
+    try {
+      await plugin(instance.bb);
+      const share = await start(instance, "thr_watching");
+      const ada = await inviteCookie(instance, share, "viewer");
+      await invite(instance, share, "viewer", "Lin");
+      expect((await guestsOf(instance, share.id)).guests.map((guest) => guest.watching)).toEqual([false, false]);
+      expect((await fetch(`${share.localUrl}api/state`, { headers: { cookie: ada.cookie } })).status).toBe(200);
+      expect((await guestsOf(instance, share.id)).guests.map((guest) => [guest.name, guest.watching])).toEqual([["Guest", true], ["Lin", false]]);
+      const status = await instance.harness.behavior.runCli(["status", "thr_watching"], {} as never);
+      expect(status.stdout).toContain("watching now");
+
+      // Nothing about presence is on disk.
+      const database = instance.bb.storage.database() as unknown as Database.Database;
+      const dump = JSON.stringify(database.prepare("SELECT name, sql FROM sqlite_master").all());
+      expect(dump).not.toMatch(/seen|watch|presence/i);
+
+      vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 11_000 });
+      expect((await guestsOf(instance, share.id)).guests.every((guest) => !guest.watching)).toBe(true);
+      vi.useRealTimers();
+
+      expect((await fetch(`${share.localUrl}api/state`, { headers: { cookie: ada.cookie } })).status).toBe(200);
+      instance = await instance.harness.lifecycle.reload(plugin);
+      await runRestoreOnce(instance);
+      expect((await guestsOf(instance, share.id)).guests.every((guest) => !guest.watching)).toBe(true);
+    } finally {
+      vi.useRealTimers();
+      await instance.harness.lifecycle.dispose();
+    }
+  }, 15_000);
+
+  it("counts code guests watching an old password share", async () => {
+    const instance = quickHost(await availablePort());
+    try {
+      await plugin(instance.bb);
+      const share = await startPassword(instance, "thr_watching_code");
+      expect((await guestsOf(instance, share.id)).watchingWithCode).toBe(0);
+      await joinGuest(share, share.accessCode, "code");
+      expect(await guestsOf(instance, share.id)).toEqual({ guests: [], watchingWithCode: 1 });
     } finally {
       await instance.harness.lifecycle.dispose();
     }

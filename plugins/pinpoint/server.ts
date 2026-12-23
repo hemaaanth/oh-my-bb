@@ -2492,7 +2492,7 @@ export default async function plugin(bb: BbPluginApi) {
       passes.check(context, input);
       const updated = db.transaction(() => {
         const row = guestScopedRow(input, input.id);
-        const annotation = appendThreadMessage(annotationFor(row), "human", input.text.trim(), Date.now(), input.reviewRef);
+        const annotation = appendThreadMessage(annotationFor(row), "human", input.text.trim(), Date.now(), input.reviewRef, input.participantRef);
         return storeWriteAnnotation(db, row, annotation, reviewStateSchema.parse(row.review_state), row.summary);
       })();
       publishChange(updated);

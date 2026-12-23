@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.1
+
+- Each guest reply stores the guest's `participantRef` as `guestParticipantRef`, next to its `reviewRef`. The owner panel labels guest comments and replies with a short guest tag, such as `Guest · 3fa9c1`. Session Share shows the same tag in its guest list. Guest views never carry the reference. No RPC input changed.
+
 ## 0.3.0
 
 - Breaking: every guest RPC needs a pass. Passless calls are refused; legacy mode is gone. Use Session Share 0.4.0 or later.

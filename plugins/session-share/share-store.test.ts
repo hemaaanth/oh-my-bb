@@ -206,9 +206,9 @@ describe("persistent share store", () => {
       addGuest(store, "guest-a", "secret-a");
       expect(JSON.stringify(database.prepare("SELECT * FROM share_guests").all())).not.toContain("secret-a");
 
-      expect(store.redeemInvite({ ...session("a"), inviteHash: hashSecret("secret-a") }, now)).toBe(true);
-      expect(store.redeemInvite({ ...session("b"), inviteHash: hashSecret("secret-a") }, now)).toBe(false);
-      expect(store.redeemInvite({ ...session("c"), inviteHash: hashSecret("secret-a"), shareId: "share_other" }, now)).toBe(false);
+      expect(store.redeemInvite({ ...session("a"), inviteHash: hashSecret("secret-a") }, now)).toMatchObject({ id: "guest-a" });
+      expect(store.redeemInvite({ ...session("b"), inviteHash: hashSecret("secret-a") }, now)).toBeNull();
+      expect(store.redeemInvite({ ...session("c"), inviteHash: hashSecret("secret-a"), shareId: "share_other" }, now)).toBeNull();
       expect(store.listGuests("share_one")).toEqual([
         { id: "guest-a", name: "Name guest-a", role: "viewer", createdAt: now, redeemedAt: now },
       ]);

@@ -269,6 +269,37 @@ describe("guest server", () => {
       });
     }
 
+    it("logs refused redeems, unreadable, non-JSON and rate-limited ones too, one row per reason in a flood", async () => {
+      const onAudit = vi.fn();
+      const server = await createGuestServer({ port: 0, store: testStore(), log: vi.fn(), onAudit });
+      handles.push(server);
+      const status = shareStatus("share_redeem_flood", "review");
+      status.access = "invite";
+      await server.addShare(inviteRegistration(status));
+      const unreadable = await fetch(`${shareUrl(server, status.id)}api/redeem`, {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: server.localUrl },
+        body: "{not json",
+      });
+      expect(unreadable.status).toBe(400);
+      const notJson = await fetch(`${shareUrl(server, status.id)}api/redeem`, {
+        method: "POST",
+        headers: { "content-type": "text/plain", origin: server.localUrl },
+        body: "invite",
+      });
+      expect(notJson.status).toBe(415);
+      const statuses = [];
+      for (let index = 0; index < 30; index += 1) {
+        statuses.push((await redeem(server, status.id, `wrong-invite-secret-${index}-0123456789abcdef`)).status);
+      }
+      expect(statuses).toContain(401);
+      expect(statuses.filter((code) => code === 429).length).toBeGreaterThan(5);
+      const rows = onAudit.mock.calls.map(([, entry]) => entry as { event: string; reason: string });
+      expect(rows.every((row) => row.event === "redeem_refused")).toBe(true);
+      expect(rows.map((row) => row.reason).sort()).toEqual(["link unknown or already used", "not JSON", "too many attempts", "unreadable request"]);
+      expect(JSON.stringify(onAudit.mock.calls)).not.toContain("wrong-invite-secret");
+    });
+
     it("serves the page shell without spending the invite, then redeems it once", async () => {
       const store = testStore();
       const server = await createGuestServer({ port: 0, store, log: vi.fn() });
@@ -622,7 +653,8 @@ describe("guest server", () => {
 
   it("answers 403, not 500, when Pinpoint refuses a guest action", async () => {
     const log = vi.fn();
-    const server = await createGuestServer({ port: 0, store: testStore(), log });
+    const onAudit = vi.fn();
+    const server = await createGuestServer({ port: 0, store: testStore(), log, onAudit });
     handles.push(server);
     const feedback = vi.fn(async () => {
       throw Object.assign(new Error("This guest cannot change that annotation."), { code: "forbidden" });
@@ -640,6 +672,10 @@ describe("guest server", () => {
     expect(refused.status).toBe(403);
     expect(feedback).toHaveBeenCalledTimes(1);
     expect(log).not.toHaveBeenCalled();
+    // The audit row names the guest that was refused.
+    expect(onAudit).toHaveBeenCalledWith(status.id, expect.objectContaining({
+      event: "refused", reason: "Pinpoint refused", guestName: expect.any(String),
+    }));
   });
 
   it("reserves the attempt budget before concurrent password checks", async () => {

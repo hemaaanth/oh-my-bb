@@ -63,6 +63,9 @@ export const threadMessageSchema = z.object({
   guestOriginalContent: z.string().optional(),
   // Review that sent a guest reply. Guests of other reviews never see it.
   guestReviewRef: z.string().optional(),
+  // Guest who sent the reply: Session Share's guest id or session reference.
+  // Owner views only; guest projections never carry it.
+  guestParticipantRef: z.string().optional(),
 });
 
 // Scope classification recorded when an item is resolved (R6): how broad the
@@ -374,13 +377,14 @@ export function appendThreadMessage(
   content: string,
   timestamp: number,
   guestReviewRef?: string,
+  guestParticipantRef?: string,
 ): AfsAnnotation {
   const message: ThreadMessage = {
     id: `msg_${timestamp.toString(36)}${Math.random().toString(36).slice(2, 7)}`,
     role,
     content,
     timestamp,
-    ...(guestReviewRef ? { guest: true, pendingOwnerDispatch: true, guestReviewRef } : {}),
+    ...(guestReviewRef ? { guest: true, pendingOwnerDispatch: true, guestReviewRef, ...(guestParticipantRef ? { guestParticipantRef } : {}) } : {}),
   };
   return afsAnnotationSchema.parse({
     ...annotation,

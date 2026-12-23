@@ -371,7 +371,9 @@ describe("guest caller and pass boundary", () => {
     await expect(h.behavior.callRpc("deleteGuest", { ...inB, id: owner.captureId })).rejects.toThrow();
     const ownerRow = (await h.rows())[0]!;
     expect(ownerRow.annotation.thread.map((message) => message.content)).toEqual(["Review A reply"]);
-    expect(ownerRow.annotation.thread[0]).toMatchObject({ guest: true, guestReviewRef: a.reviewRef });
+    expect(ownerRow.annotation.thread[0]).toMatchObject({ guest: true, guestReviewRef: a.reviewRef, guestParticipantRef: inA.participantRef });
+    // The guest's own view never carries the guest id.
+    expect(JSON.stringify(await view(inA))).not.toContain("guestParticipantRef");
   });
 
   const shot = (token: string, reviewRef?: string) => ({ ...uploadScope(reviewRef), isolationVersion: 1, token, kind: "element", mime: "image/png", screenshot: "dGVzdA==" });

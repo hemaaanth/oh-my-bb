@@ -185,6 +185,99 @@ describe("Session Share modal", () => {
     expect(slot.getByText(/Link not used/)).toBeTruthy();
   });
 
+  it("shows who is watching and removes one guest", async () => {
+    let guests = [
+      { id: "guest-aaaaaa11", name: "Sam", role: "reviewer" as const, createdAt: 1, redeemedAt: 2, watching: true },
+      { id: "guest-bbbbbb22", name: "Ana", role: "viewer" as const, createdAt: 1, redeemedAt: 2, watching: false },
+    ];
+    const removeGuest = vi.fn((input: unknown) => {
+      const { guestId } = rpcContract.removeGuest.input.parse(input);
+      guests = guests.filter(guest => guest.id !== guestId);
+      return { removed: true };
+    });
+    const { app, slot } = await mount({
+      status: () => ({ ...configuration, share: makeShare({ mode: "review" }) }),
+      guests: () => ({ guests, watchingWithCode: 0 }),
+      removeGuest,
+      audit: () => ({ rows: [] }),
+    });
+    await openSharing(app);
+    expect(slot.getByText("1 watching now")).toBeTruthy();
+    fireEvent.click(slot.getByRole("button", { name: "Remove Sam" }));
+    await advance();
+    expect(removeGuest).toHaveBeenCalledWith({ shareId: "share-1", guestId: "guest-aaaaaa11" });
+    expect(slot.queryByText("Sam")).toBeNull();
+    expect(slot.getByText("Ana")).toBeTruthy();
+  });
+
+  it("keeps a guest's link that was added while another guest's removal ran", async () => {
+    let guests: Array<{ id: string; name: string; role: "viewer"; createdAt: number; redeemedAt: number | null }> = [];
+    const addGuest = vi.fn((input: unknown) => {
+      const { name } = rpcContract.addGuest.input.parse(input);
+      const guest = { id: `guest-${name}`, name, role: "viewer" as const, createdAt: 1, redeemedAt: null };
+      guests = [...guests, guest];
+      return { guest, link: `https://share.example.test/session#invite=${name}-LINK` };
+    });
+    const removal = Promise.withResolvers<void>();
+    const removeGuest = vi.fn(async (input: unknown) => {
+      const { guestId } = rpcContract.removeGuest.input.parse(input);
+      await removal.promise;
+      guests = guests.filter(guest => guest.id !== guestId);
+      return { removed: true };
+    });
+    const { app, slot } = await mount({
+      status: () => ({ ...configuration, share: makeShare() }),
+      guests: () => ({ guests }),
+      addGuest,
+      removeGuest,
+      audit: () => ({ rows: [] }),
+    });
+    await openSharing(app);
+    const addNamed = async (name: string) => {
+      fireEvent.change(slot.getByRole("textbox", { name: "Guest name" }), { target: { value: name } });
+      fireEvent.click(slot.getByRole("button", { name: "Add" }));
+      await advance();
+    };
+    await addNamed("Ana");
+    fireEvent.click(slot.getByRole("button", { name: "Remove Ana" }));
+    await advance();
+    await addNamed("Ben");
+    expect(slot.getByText("https://share.example.test/session#invite=Ben-LINK")).toBeTruthy();
+    removal.resolve();
+    await advance();
+    expect(removeGuest).toHaveBeenCalledWith({ shareId: "share-1", guestId: "guest-Ana" });
+    expect(slot.getByText("https://share.example.test/session#invite=Ben-LINK")).toBeTruthy();
+  });
+
+  it("keeps a new guest's link when another guest with the same name is removed", async () => {
+    let guests: Array<{ id: string; name: string; role: "viewer"; createdAt: number; redeemedAt: number | null }> = [{ id: "guest-old", name: "Sam", role: "viewer", createdAt: 1, redeemedAt: 2 }];
+    const addGuest = vi.fn(() => {
+      const guest = { id: "guest-new", name: "Sam", role: "viewer" as const, createdAt: 3, redeemedAt: null };
+      guests = [...guests, guest];
+      return { guest, link: "https://share.example.test/session#invite=NEW-LINK" };
+    });
+    const removeGuest = vi.fn((input: unknown) => {
+      const { guestId } = rpcContract.removeGuest.input.parse(input);
+      guests = guests.filter(guest => guest.id !== guestId);
+      return { removed: true };
+    });
+    const { app, slot } = await mount({
+      status: () => ({ ...configuration, share: makeShare() }),
+      guests: () => ({ guests }),
+      addGuest,
+      removeGuest,
+      audit: () => ({ rows: [] }),
+    });
+    await openSharing(app);
+    fireEvent.change(slot.getByRole("textbox", { name: "Guest name" }), { target: { value: "Sam" } });
+    fireEvent.click(slot.getByRole("button", { name: "Add" }));
+    await advance();
+    fireEvent.click(slot.getAllByRole("button", { name: "Remove Sam" })[0]!);
+    await advance();
+    expect(removeGuest).toHaveBeenCalledWith({ shareId: "share-1", guestId: "guest-old" });
+    expect(slot.getByText("https://share.example.test/session#invite=NEW-LINK")).toBeTruthy();
+  });
+
   it("offers only the viewer role on a conversation share", async () => {
     const addGuest = vi.fn(() => ({ guest: { id: "guest-1", name: "Ana", role: "viewer" as const, createdAt: 1, redeemedAt: null }, link: "https://share.example.test/session#invite=X" }));
     const { app, slot } = await mount({ status: () => ({ ...configuration, share: makeShare() }), guests: () => ({ guests: [] }), addGuest });
@@ -236,6 +329,23 @@ describe("Session Share modal", () => {
     await advance();
     expect(rotate).toHaveBeenCalledWith({ shareId: "share-1" });
     expect(slot.getByText("SETTINGS-ROTATED")).toBeTruthy();
+  });
+
+  it("shows the rotate warning in settings when Pinpoint cannot confirm the cut-off", async () => {
+    const app = await loadPluginApp(() => import("./app"));
+    const warning = "Pinpoint could not confirm the cut-off.";
+    const slot = renderSlot(app.settingsSections.find(({ id }) => id === "more")!, {}, {
+      rpc: {
+        list: () => ({ shares: [makeShare({ access: "password" })] }),
+        rotate: () => ({ share: makeShare({ accessCode: "SETTINGS-ROTATED" }), warning }),
+      },
+    });
+    await advance();
+    fireEvent.click(slot.getByText("Shared sessions").closest("summary")!);
+    fireEvent.click(slot.getByRole("button", { name: "Rotate code" }));
+    await advance();
+    expect(slot.getByText(warning)).toBeTruthy();
+    expect(slot.queryByText("New access code created. The old code no longer works.")).toBeNull();
   });
 
   it("forgets a shown code in the modal once its share is gone", async () => {
