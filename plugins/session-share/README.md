@@ -44,9 +44,21 @@ Shares made before 0.5.0 keep their access code until 1.0.0. For them only, the 
 
 ### Remove a guest, watching now and the activity log
 
-The Guests list has a Remove button for each guest. Remove ends that guest's session and preview token at once. Their next call gets 401, and their open page locks at its next poll, within 2 seconds. Their unused link stops working too. Other guests are not affected. In Review mode, Remove also renews the share's Pinpoint guest pass before it returns. Pinpoint checks the pass inside each write, so no capture, reply or delete from the removed guest is stored after that. Other guests' calls that were in flight get refused once and retry with the new pass. Rotate code does the same renewal. If Pinpoint cannot confirm the renewal, the guest is still out of Session Share and the owner sees a warning.
+The Guests list has a Remove button for each guest. Remove ends that guest's session and preview token at once. Their next call gets 401. Their live stream closes at once, and their open page locks within 2 seconds. Their unused link stops working too. Other guests are not affected. In Review mode, Remove also renews the share's Pinpoint guest pass before it returns. Pinpoint checks the pass inside each write, so no capture, reply or delete from the removed guest is stored after that. Other guests' calls that were in flight get refused once and retry with the new pass. Rotate code does the same renewal. If Pinpoint cannot confirm the renewal, the guest is still out of Session Share and the owner sees a warning.
 
 The Guests list shows which guests have the page open now, that is, seen in the last 10 seconds. Old password shares show a count of code guests watching now. This lives in memory only and is not stored.
+
+### Live updates
+
+In Conversation mode the guest page shows the agent's reply while the agent writes it. When the agent finishes, the final message replaces the draft.
+
+Each shared thread has one follower in the plugin. It starts when the first guest opens a live stream. It listens for BB's `thread:changed` signal, reads only the thread events after the last seq it saw, and sends the result to every guest of that share. Five guests cause the same BB reads as one. `api/state` uses the follower's copy while it runs, so polling adds no BB reads either. The follower stops 10 seconds after its last guest leaves, and when the share stops.
+
+The stream is `GET api/stream`, a Server-Sent Events response. It needs the same session cookie as `api/state`. It refuses another Origin or a cross-site request. It carries only the messages `api/state` already sends, plus the reply being written. Each event has an id. A guest that reconnects sends its last id: if nothing changed it gets nothing, otherwise it gets one full snapshot, so no message is missed or repeated. When BB compacts or rewrites history, or its realtime connection comes back, the follower reads everything again and sends a clean snapshot.
+
+Remove, Revoke (stop) and Rotate code close the matching streams at once. Every stream also checks access each second, so expiry and a session removed elsewhere close it within 2 seconds. The page then asks `api/state`, which answers 401 or 404.
+
+Headers `cache-control: no-transform` and `x-accel-buffering: no`, plus a comment every 15 seconds, keep Cloudflare from buffering or closing the stream. If the stream fails, the page polls `api/state` every 2 seconds as before and tries the stream again with backoff. Review mode keeps polling only.
 
 **Activity log** on the share shows an append-only log for the thread: share started, start failed, stopped, stop failed, expired and code rotated; invite created, guest joined, invite refused and guest removed; and guest actions refused by role, wrong origin or lockout. Each row has the time, the share, the guest id and name when known, the event and a short reason. Rows never hold secrets, cookies, invite codes, access codes or IP addresses. Repeated refusals of the same kind are written at most once a minute. The plugin API has no way to edit or delete rows. Rows of shares that ended more than 30 days ago are dropped, and each share keeps at most 1,000 rows.
 
@@ -77,7 +89,7 @@ The dialog uses custom when a hostname is set, else quick.
 
 **New address.** A quick tunnel gets a new URL after a restart. The share then carries `addressChanged`. The dialog and `bb session-share status` show the new URL with a note to resend links to guests.
 
-**Changelog.** 0.8.0 removes the Tailscale Funnel and Tailnet ways in; stored shares that used them stop on upgrade, and their guests lose access.
+**Changelog.** 0.9.0 adds live updates: guests see the agent's reply while it is written, through one follower per shared thread. 0.8.0 removes the Tailscale Funnel and Tailnet ways in; stored shares that used them stop on upgrade, and their guests lose access.
 
 ## Optional Pinpoint review
 

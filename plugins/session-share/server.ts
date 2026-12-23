@@ -42,6 +42,7 @@ import {
   renderSharedMarkdown,
 } from "./markdown.js";
 import { startCloudflareTunnel, type TunnelHandle } from "./tunnel.js";
+import { createFollower, FOLLOWED_EVENT_TYPES, type FollowedConversation, type FollowedEvent, type Follower, type FollowerListener } from "./follower.js";
 import {
   SHARE_MIGRATIONS,
   createShareStore,
@@ -71,6 +72,8 @@ interface ActiveShare {
    * confirm. A view share resolves true at once.
    */
   cutOffGuests(): Promise<boolean>;
+  /** The live-update follower of a view share, or null for a review share. */
+  follower: Follower | null;
 }
 
 interface TunnelState {
@@ -737,30 +740,80 @@ export default async function plugin(bb: BbPluginApi) {
   // requests use a queue per share, so a busy guest never delays a revoke.
   const serialize = createQueue();
 
+  /** The thread's conversation rows and status, as guests may see them. Two BB reads. */
   async function conversation(
     threadId: string,
     renderMessage: (messageId: string, markdown: string) => Promise<string>,
-  ): Promise<{
-    messages: GuestMessage[];
-    maxSeq: number;
-  }> {
-    const timeline = await bb.sdk.threads.timeline({
-      threadId,
-      includeNestedRows: "false",
-      segmentLimit: "100",
-    });
+  ): Promise<FollowedConversation> {
+    const [thread, timeline] = await Promise.all([
+      bb.sdk.threads.get({ threadId }),
+      bb.sdk.threads.timeline({
+        threadId,
+        includeNestedRows: "false",
+        segmentLimit: "100",
+      }),
+    ]);
     const messages = await Promise.all(
       timeline.rows
         .filter((row) => row.kind === "conversation")
-        .map(async (row): Promise<GuestMessage> => ({
+        .map(async (row) => ({
           id: row.id,
           role: row.role,
           text: row.text,
           html: await renderMessage(row.id, row.text),
           createdAt: row.createdAt,
+          sourceSeqStart: row.sourceSeqStart,
+          sourceSeqEnd: row.sourceSeqEnd,
         })),
     );
-    return { messages, maxSeq: timeline.maxSeq };
+    return { messages, maxSeq: timeline.maxSeq, status: thread.status };
+  }
+
+  /** Guests get the same message fields from the stream and from api/state. */
+  function guestMessages(messages: FollowedConversation["messages"]): GuestMessage[] {
+    return messages.map(({ sourceSeqStart: _start, sourceSeqEnd: _end, ...message }) => message);
+  }
+
+  /**
+   * One follower per shared thread. Every guest stream of the share joins it,
+   * so BB reads do not grow with the number of guests.
+   */
+  function threadFollower(
+    threadId: string,
+    renderMessage: (messageId: string, markdown: string) => Promise<string>,
+  ): Follower {
+    const toEvents = (rows: Awaited<ReturnType<typeof bb.sdk.threads.events.list>>): FollowedEvent[] =>
+      rows.map((row) => ({ seq: row.seq, type: row.type, data: row.data }));
+    return createFollower({
+      subscribe(onChange) {
+        const offThread = bb.sdk.subscribe({
+          event: "thread:changed",
+          threadId,
+          callback: (event) => {
+            if (event.id === threadId) onChange({ changes: event.changes });
+          },
+        });
+        const offConnection = bb.sdk.subscribe({
+          event: "realtime:connection",
+          callback: (event) => {
+            // Wake-ups may have been lost while BB was away.
+            if (event.reconnected) onChange({ changes: [], reconnected: true });
+          },
+        });
+        return () => {
+          offThread();
+          offConnection();
+        };
+      },
+      listEvents: async (afterSeq) => toEvents(await bb.sdk.threads.events.list({
+        threadId, afterSeq, limit: 100, types: FOLLOWED_EVENT_TYPES,
+      })),
+      recentEvents: async () => toEvents(await bb.sdk.threads.events.list({
+        threadId, order: "desc", limit: 100, types: FOLLOWED_EVENT_TYPES,
+      })).reverse(),
+      loadConversation: () => conversation(threadId, renderMessage),
+      render: renderMessage,
+    }, { log: (message) => bb.log.warn(`${message} (thread ${threadId})`) });
   }
 
   /** BB's local ports: its loopback port, plus a loopback or BB Connect app URL's port. */
@@ -1101,6 +1154,7 @@ export default async function plugin(bb: BbPluginApi) {
       shares.delete(shareId);
       clearTimeout(current.expiryTimer ?? undefined);
       current.endGuestActions();
+      current.follower?.stop();
     }
     if (shareIdByThread.get(threadId) === shareId) {
       shareIdByThread.delete(threadId);
@@ -1562,6 +1616,8 @@ export default async function plugin(bb: BbPluginApi) {
           return true;
         });
       };
+      // Live updates for a view share. A review share shows no messages.
+      const follower = previewUrl ? null : threadFollower(input.threadId, renderMessage);
       if (previewUrl && !restored) {
         // A new review gets its pass now, so a refused preview fails here, not for guests.
         await currentPass();
@@ -1577,16 +1633,20 @@ export default async function plugin(bb: BbPluginApi) {
         reviewEnabled: input.mode === "review",
         previewUrl,
         bindGuestRequest: guestAllowed,
+        ...(follower ? { follow: (listener: FollowerListener, lastEventId: string | null) => follower.join(listener, lastEventId) } : {}),
         getState(participantRef, stillAllowed) {
           const allowed = guestAllowed(stillAllowed);
           return serializeGuest(async () => {
             await syncOwnerNavigation();
+            // While guests stream, the follower already holds the conversation.
+            // Their header polls then read nothing from BB.
+            const followed = follower?.conversation() ?? null;
             const [latestThread, pinpointRows, conversationState] = await Promise.all([
-              bb.sdk.threads.get({ threadId: input.threadId }),
+              followed || !previewUrl ? null : bb.sdk.threads.get({ threadId: input.threadId }),
               loadGuestRows(participantRef, allowed),
-              previewUrl
-                ? Promise.resolve({ messages: [], maxSeq: 0 })
-                : conversation(input.threadId, renderMessage),
+              followed ?? (previewUrl
+                ? Promise.resolve({ messages: [], maxSeq: 0, status: "" })
+                : conversation(input.threadId, renderMessage)),
             ]);
             const {
               accessCode: _accessCode,
@@ -1600,8 +1660,9 @@ export default async function plugin(bb: BbPluginApi) {
             }
             return {
               share: publicShare,
-              thread: { status: latestThread.status },
-              ...conversationState,
+              thread: { status: latestThread?.status ?? conversationState.status },
+              messages: guestMessages(conversationState.messages),
+              maxSeq: conversationState.maxSeq,
               pinpointRows,
               navigation: (() => { const own = navigationFor(participantRef); return own ? { ...own } : null; })(),
               proxyError: proxyErrors.get(participantRef)?.message ?? null,
@@ -1804,6 +1865,7 @@ export default async function plugin(bb: BbPluginApi) {
           proxyErrors.delete(participantRef);
         },
         cutOffGuests: renewPass,
+        follower,
       });
       shareIdByThread.set(input.threadId, shareId);
       if (!restored) {

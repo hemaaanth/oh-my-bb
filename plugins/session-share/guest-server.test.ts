@@ -14,6 +14,7 @@ import type { ShareStatus } from "./contract.js";
 import Database from "better-sqlite3";
 import { SHARE_MIGRATIONS, createShareStore } from "./share-store.js";
 import { PREVIEW_ERROR_HEADERS, PREVIEW_SANDBOX, preparedPreviewSchema } from "./preview-contract.js";
+import { createFollower, type FollowedEvent, type FollowerChange } from "./follower.js";
 
 const tunnelHost = "guest-test.trycloudflare.com";
 
@@ -1317,5 +1318,376 @@ describe("ways in", () => {
     await server.closeWayIn("quick");
     expect(server.wayInTargets.quick).toBeNull();
     await expect(send(server, "local", "/")).resolves.toMatchObject({ status: expect.any(Number) });
+  });
+});
+
+describe("live stream", () => {
+  type SseEvent = { id: string | null; event: string; data: string };
+
+  /** A small EventSource stand-in that reads the raw SSE text. */
+  async function listen(server: GuestServerHandle, shareId: string, headers: Record<string, string> = {}, query = "") {
+    const controller = new AbortController();
+    const response = await fetch(`${shareUrl(server, shareId)}api/stream${query}`, { headers, signal: controller.signal });
+    const events: SseEvent[] = [];
+    const comments: string[] = [];
+    let open = response.ok;
+    let endedAt = 0;
+    const finished = (async () => {
+      if (!response.ok || !response.body) return;
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      try {
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          for (let index = buffer.indexOf("\n\n"); index >= 0; index = buffer.indexOf("\n\n")) {
+            const block = buffer.slice(0, index);
+            buffer = buffer.slice(index + 2);
+            const event: SseEvent = { id: null, event: "message", data: "" };
+            let fields = 0;
+            for (const line of block.split("\n")) {
+              if (line.startsWith(":")) comments.push(line);
+              else if (line.startsWith("id: ")) (event.id = line.slice(4), fields += 1);
+              else if (line.startsWith("event: ")) (event.event = line.slice(7), fields += 1);
+              else if (line.startsWith("data: ")) (event.data = line.slice(6), fields += 1);
+            }
+            if (fields > 0) events.push(event);
+          }
+        }
+      } catch {
+        // Aborted by the test.
+      }
+      open = false;
+      endedAt = Date.now();
+    })();
+    return {
+      response,
+      events,
+      comments,
+      finished,
+      get open() { return open; },
+      get endedAt() { return endedAt; },
+      close: () => controller.abort(),
+    };
+  }
+
+  async function waitFor(check: () => boolean, timeoutMs = 3_000) {
+    const until = Date.now() + timeoutMs;
+    while (!check()) {
+      if (Date.now() > until) throw new Error("Timed out waiting.");
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  }
+
+  /** One fake BB thread behind a real follower. It counts BB reads. */
+  function followedThread(text: string) {
+    const calls = { subscribe: 0, listEvents: 0, recentEvents: 0, loadConversation: 0 };
+    const events: FollowedEvent[] = [];
+    let messages = [{ id: `row-${text}`, role: "assistant" as const, text, html: `<p>${text}</p>`, createdAt: 1, sourceSeqStart: 0, sourceSeqEnd: 0 }];
+    let notify: ((change: FollowerChange) => void) | null = null;
+    const follower = createFollower({
+      subscribe(onChange) {
+        calls.subscribe += 1;
+        notify = onChange;
+        return () => { notify = null; };
+      },
+      async listEvents(afterSeq) {
+        calls.listEvents += 1;
+        return events.filter((event) => event.seq > afterSeq);
+      },
+      async recentEvents() {
+        calls.recentEvents += 1;
+        return [...events];
+      },
+      async loadConversation() {
+        calls.loadConversation += 1;
+        return { messages: [...messages], maxSeq: events.length, status: "active" };
+      },
+      render: (_id, markdown) => `<p>${markdown}</p>`,
+    }, { idleMs: 50 });
+    const append = (type: string, data: unknown) => {
+      events.push({ seq: events.length + 1, type, data });
+      notify?.({ changes: ["events-appended"] });
+    };
+    return {
+      follower,
+      calls,
+      append,
+      finish(itemId: string, final: string) {
+        messages = [...messages, { id: `row-${itemId}`, role: "assistant", text: final, html: `<p>${final}</p>`, createdAt: 2, sourceSeqStart: events.length - 1, sourceSeqEnd: events.length + 1 }];
+        append("item/completed", { item: { type: "agentMessage", id: itemId, text: final } });
+      },
+    };
+  }
+
+  function addGuest(store: ReturnType<typeof testStore>, shareId: string, name: string) {
+    const secret = `${shareId}-${name}-secret-value-0123456789abcdef`;
+    const id = `guest-${name}-${shareId.replace(/_/g, "-")}`;
+    store.addGuest({ id, shareId, name, role: "viewer", createdAt: 1, redeemedAt: null, inviteHash: hashSecret(secret) });
+    return { id, secret };
+  }
+
+  async function signIn(server: GuestServerHandle, shareId: string, secret: string) {
+    const response = await fetch(`${shareUrl(server, shareId)}api/redeem`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: server.localUrl },
+      body: JSON.stringify({ invite: secret }),
+    });
+    expect(response.status).toBe(200);
+    return response.headers.get("set-cookie")!.split(";", 1)[0]!;
+  }
+
+  async function setup(options: { streamCheckMs?: number; expiresInMs?: number; shareIds?: string[] } = {}) {
+    const store = testStore();
+    const server = await createGuestServer({ port: 0, store, log: vi.fn(), streamCheckMs: options.streamCheckMs });
+    handles.push(server);
+    const threads: Record<string, ReturnType<typeof followedThread>> = {};
+    for (const shareId of options.shareIds ?? ["share_live"]) {
+      const status = shareStatus(shareId, "view");
+      status.access = "invite";
+      if (options.expiresInMs !== undefined) status.expiresAt = Date.now() + options.expiresInMs;
+      const thread = followedThread(`Thread of ${shareId}`);
+      threads[shareId] = thread;
+      const { accessCode: _accessCode, ...rest } = registration(status);
+      await server.addShare({ ...rest, follow: (listener, lastEventId) => thread.follower.join(listener, lastEventId) });
+    }
+    return { server, store, threads };
+  }
+
+  it("streams snapshots and drafts with headers that stop tunnel buffering", async () => {
+    const { server, store, threads } = await setup();
+    const thread = threads.share_live!;
+    const cookie = await signIn(server, "share_live", addGuest(store, "share_live", "Robin").secret);
+    const stream = await listen(server, "share_live", { cookie });
+    expect(stream.response.status).toBe(200);
+    expect(stream.response.headers.get("content-type")).toBe("text/event-stream; charset=utf-8");
+    expect(stream.response.headers.get("cache-control")).toBe("no-store, no-cache, no-transform");
+    expect(stream.response.headers.get("x-accel-buffering")).toBe("no");
+    await waitFor(() => stream.events.length === 1);
+    expect(stream.events[0]!.event).toBe("snapshot");
+    expect(JSON.parse(stream.events[0]!.data).messages).toEqual([
+      { id: "row-Thread of share_live", role: "assistant", text: "Thread of share_live", html: "<p>Thread of share_live</p>", createdAt: 1 },
+    ]);
+
+    thread.append("item/started", { item: { type: "agentMessage", id: "m1" } });
+    thread.append("item/agentMessage/delta", { itemId: "m1", delta: "Typing" });
+    await waitFor(() => stream.events.some((event) => event.event === "draft"));
+    expect(JSON.parse(stream.events.find((event) => event.event === "draft")!.data)).toEqual({ id: "m1", html: "<p>Typing</p>" });
+    thread.finish("m1", "Typing done");
+    await waitFor(() => stream.events.at(-1)!.event === "snapshot" && stream.events.length > 2);
+    const final = JSON.parse(stream.events.at(-1)!.data);
+    expect(final.drafts).toEqual([]);
+    expect(final.messages.at(-1)).toMatchObject({ id: "row-m1", html: "<p>Typing done</p>" });
+    stream.close();
+  });
+
+  it("makes the same BB reads for five guests as for one", async () => {
+    const run = async (guests: number) => {
+      const { server, store, threads } = await setup();
+      const thread = threads.share_live!;
+      const streams: Awaited<ReturnType<typeof listen>>[] = [];
+      for (let index = 0; index < guests; index += 1) {
+        const cookie = await signIn(server, "share_live", addGuest(store, "share_live", `guest${index}`).secret);
+        streams.push(await listen(server, "share_live", { cookie }));
+      }
+      await waitFor(() => streams.every((stream) => stream.events.length === 1));
+      thread.append("item/started", { item: { type: "agentMessage", id: "m1" } });
+      thread.append("item/agentMessage/delta", { itemId: "m1", delta: "Hi" });
+      await waitFor(() => streams.every((stream) => stream.events.some((event) => event.event === "draft")));
+      thread.finish("m1", "Hi all");
+      await waitFor(() => streams.every((stream) => JSON.parse(stream.events.at(-1)!.data).messages?.length === 2));
+      for (const stream of streams) stream.close();
+      return { ...thread.calls };
+    };
+    const one = await run(1);
+    const five = await run(5);
+    expect(five).toEqual(one);
+    expect(one.subscribe).toBe(1);
+  });
+
+  it("resumes from the last event id with no repeats", async () => {
+    const { server, store, threads } = await setup();
+    const thread = threads.share_live!;
+    const cookie = await signIn(server, "share_live", addGuest(store, "share_live", "Robin").secret);
+    const first = await listen(server, "share_live", { cookie });
+    await waitFor(() => first.events.length === 1);
+    thread.append("item/started", { item: { type: "agentMessage", id: "m1" } });
+    thread.append("item/agentMessage/delta", { itemId: "m1", delta: "One" });
+    await waitFor(() => first.events.length === 2);
+    const lastId = first.events.at(-1)!.id!;
+    first.close();
+    await first.finished;
+
+    // Nothing new: the reconnect gets no events at all.
+    const same = await listen(server, "share_live", { cookie, "last-event-id": lastId });
+    // Something new while away: one snapshot covers the gap.
+    thread.append("item/agentMessage/delta", { itemId: "m1", delta: " two" });
+    await waitFor(() => same.events.length === 1);
+    expect(same.events[0]).toMatchObject({ event: "draft" });
+    expect(JSON.parse(same.events[0]!.data)).toEqual({ id: "m1", html: "<p>One two</p>" });
+    same.close();
+    const behind = await listen(server, "share_live", { cookie }, `?after=${encodeURIComponent(lastId)}`);
+    await waitFor(() => behind.events.length === 1);
+    expect(behind.events[0]!.event).toBe("snapshot");
+    expect(JSON.parse(behind.events[0]!.data).drafts).toEqual([{ id: "m1", html: "<p>One two</p>" }]);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(behind.events).toHaveLength(1);
+    behind.close();
+  });
+
+  it("refuses a stream without a session, from another origin, or cross-site", async () => {
+    const onAudit = vi.fn();
+    const store = testStore();
+    const server = await createGuestServer({ port: 0, store, log: vi.fn(), onAudit });
+    handles.push(server);
+    const status = shareStatus("share_live", "view");
+    status.access = "invite";
+    const thread = followedThread("secret thread");
+    const { accessCode: _accessCode, ...rest } = registration(status);
+    await server.addShare({ ...rest, follow: (listener, lastEventId) => thread.follower.join(listener, lastEventId) });
+    const cookie = await signIn(server, "share_live", addGuest(store, "share_live", "Robin").secret);
+
+    expect((await listen(server, "share_live")).response.status).toBe(401);
+    expect((await listen(server, "share_live", { cookie: "bb_session_share=not-a-session" })).response.status).toBe(401);
+    expect((await listen(server, "share_live", { cookie, origin: "https://evil.example" })).response.status).toBe(403);
+    expect((await listen(server, "share_live", { cookie, "sec-fetch-site": "cross-site" })).response.status).toBe(403);
+    expect(onAudit).toHaveBeenCalledWith("share_live", expect.objectContaining({ event: "refused", reason: "wrong origin" }));
+    expect(thread.calls.subscribe).toBe(0);
+    const allowed = await listen(server, "share_live", { cookie, origin: server.localUrl, "sec-fetch-site": "same-origin" });
+    expect(allowed.response.status).toBe(200);
+    allowed.close();
+  });
+
+  it("gives a guest of share A nothing from share B", async () => {
+    const { server, store, threads } = await setup({ shareIds: ["share_a", "share_b"] });
+    const cookieA = await signIn(server, "share_a", addGuest(store, "share_a", "Robin").secret);
+    expect((await listen(server, "share_b", { cookie: cookieA })).response.status).toBe(401);
+    expect(threads.share_b!.calls.subscribe).toBe(0);
+    const streamA = await listen(server, "share_a", { cookie: cookieA });
+    await waitFor(() => streamA.events.length === 1);
+    threads.share_b!.append("turn/started", {});
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(streamA.events).toHaveLength(1);
+    expect(streamA.events[0]!.data).toContain("Thread of share_a");
+    expect(streamA.events[0]!.data).not.toContain("share_b");
+    streamA.close();
+  });
+
+  it("closes a removed guest's stream at once and leaves the others open", async () => {
+    const { server, store } = await setup();
+    const kept = addGuest(store, "share_live", "Kept");
+    const removed = addGuest(store, "share_live", "Removed");
+    const keptStream = await listen(server, "share_live", { cookie: await signIn(server, "share_live", kept.secret) });
+    const removedStream = await listen(server, "share_live", { cookie: await signIn(server, "share_live", removed.secret) });
+    await waitFor(() => keptStream.events.length === 1 && removedStream.events.length === 1);
+    const removedAt = Date.now();
+    store.removeGuest("share_live", removed.id);
+    server.endGuest("share_live", removed.id);
+    await removedStream.finished;
+    expect(removedStream.endedAt - removedAt).toBeLessThan(2_000);
+    expect(removedStream.events.at(-1)!.event).toBe("ended");
+    expect(keptStream.open).toBe(true);
+    keptStream.close();
+  });
+
+  it("closes a stream within the check interval when the session is gone from the store", async () => {
+    const { server, store } = await setup();
+    const guest = addGuest(store, "share_live", "Robin");
+    const stream = await listen(server, "share_live", { cookie: await signIn(server, "share_live", guest.secret) });
+    await waitFor(() => stream.events.length === 1);
+    const removedAt = Date.now();
+    // Another process removed the guest. Only the timed check can see it.
+    store.removeGuest("share_live", guest.id);
+    await stream.finished;
+    expect(stream.endedAt - removedAt).toBeLessThan(2_000);
+    expect(stream.events.at(-1)!.event).toBe("ended");
+  });
+
+  it("closes every stream when the share stops", async () => {
+    const { server, store, threads } = await setup();
+    const stream = await listen(server, "share_live", { cookie: await signIn(server, "share_live", addGuest(store, "share_live", "Robin").secret) });
+    await waitFor(() => stream.events.length === 1);
+    server.removeShare("share_live");
+    await stream.finished;
+    expect(stream.events.at(-1)!.event).toBe("ended");
+    // The follower stops shortly after its last guest leaves.
+    await waitFor(() => !threads.share_live!.follower.running());
+  });
+
+  it("closes a stream when the share expires", async () => {
+    const { server, store } = await setup({ streamCheckMs: 50, expiresInMs: 1_000 });
+    const stream = await listen(server, "share_live", { cookie: await signIn(server, "share_live", addGuest(store, "share_live", "Robin").secret) });
+    await waitFor(() => stream.events.length === 1);
+    await stream.finished;
+    expect(stream.events.at(-1)!.event).toBe("ended");
+  });
+
+  it("closes a password guest's stream when the code rotates", async () => {
+    const server = await createGuestServer({ port: 0, store: testStore(), log: vi.fn() });
+    handles.push(server);
+    const status = shareStatus("share_rotate", "view");
+    const thread = followedThread("rotating");
+    await server.addShare({ ...registration(status), follow: (listener, lastEventId) => thread.follower.join(listener, lastEventId) });
+    const cookie = (await unlock(server, status.id, codeFor(status))).headers.get("set-cookie")!.split(";", 1)[0]!;
+    const stream = await listen(server, status.id, { cookie });
+    await waitFor(() => stream.events.length === 1);
+    server.replaceAccessCredentials(status.id, await hashAccessCode("a-new-code-5678"));
+    await stream.finished;
+    expect(stream.events.at(-1)!.event).toBe("ended");
+    expect((await listen(server, status.id, { cookie })).response.status).toBe(401);
+  });
+
+  it("answers 503 when a share has no live updates, so the page keeps polling", async () => {
+    const server = await createGuestServer({ port: 0, store: testStore(), log: vi.fn() });
+    handles.push(server);
+    const status = shareStatus("share_poll", "view");
+    await server.addShare(registration(status));
+    const cookie = (await unlock(server, status.id, codeFor(status))).headers.get("set-cookie")!.split(";", 1)[0]!;
+    expect((await listen(server, status.id, { cookie })).response.status).toBe(503);
+    expect((await fetch(`${shareUrl(server, status.id)}api/state`, { headers: { cookie } })).status).toBe(200);
+  });
+
+  it("serves the stream through the Cloudflare way in", async () => {
+    const store = testStore();
+    const server = await createGuestServer({ port: 0, store, log: vi.fn() });
+    handles.push(server);
+    const status = shareStatus("share_tunnel", "view");
+    status.access = "invite";
+    const thread = followedThread("tunnel");
+    const { accessCode: _accessCode, ...rest } = registration(status);
+    await server.addShare({ ...rest, follow: (listener, lastEventId) => thread.follower.join(listener, lastEventId) });
+    const guest = addGuest(store, status.id, "Robin");
+    const target = new URL(server.wayInTargets.quick!);
+    const post = (path: string, body: string, headers: Record<string, string>) => new Promise<{ status: number; cookie: string }>((resolve, reject) => {
+      const outgoing = httpRequest({ host: "127.0.0.1", port: Number(target.port), path, method: "POST", headers: { host: tunnelHost, "content-type": "application/json", origin: `https://${tunnelHost}`, ...headers } }, (incoming) => {
+        incoming.resume();
+        incoming.on("end", () => resolve({ status: incoming.statusCode ?? 0, cookie: String(incoming.headers["set-cookie"] ?? "").split(";", 1)[0]! }));
+      });
+      outgoing.on("error", reject);
+      outgoing.end(body);
+    });
+    const redeemed = await post(`/s/${status.id}/api/redeem`, JSON.stringify({ invite: guest.secret }), { "cf-connecting-ip": "203.0.113.9" });
+    expect(redeemed.status).toBe(200);
+    const head = await new Promise<{ status: number; headers: Record<string, unknown>; first: string }>((resolve, reject) => {
+      const outgoing = httpRequest({ host: "127.0.0.1", port: Number(target.port), path: `/s/${status.id}/api/stream`, headers: { host: tunnelHost, cookie: redeemed.cookie, "sec-fetch-site": "same-origin", "cf-connecting-ip": "203.0.113.9" } }, (incoming) => {
+        let text = "";
+        incoming.on("data", (chunk: Buffer) => {
+          text += chunk.toString();
+          if (text.includes("event: snapshot")) {
+            resolve({ status: incoming.statusCode ?? 0, headers: incoming.headers, first: text });
+            outgoing.destroy();
+          }
+        });
+      });
+      outgoing.on("error", (error) => { if (!String(error).includes("socket hang up")) reject(error); });
+      outgoing.end();
+    });
+    expect(head.status).toBe(200);
+    expect(head.headers["x-accel-buffering"]).toBe("no");
+    expect(head.headers["cache-control"]).toBe("no-store, no-cache, no-transform");
+    expect(head.first).toContain("retry: 3000");
+    expect(head.first).toContain("tunnel");
   });
 });
