@@ -391,6 +391,7 @@ export default async function plugin(bb: BbPluginApi) {
     if (entry) {
       entry.rowGone = true;
       finishRevoke(entry);
+      capPassRevokes();
     }
     return true;
   };
@@ -439,6 +440,9 @@ export default async function plugin(bb: BbPluginApi) {
       entry.sending = false;
       entry.passGone = true;
       finishRevoke(entry);
+      // The row delete and the marker write both failed. Warn at once; a
+      // finished entry already resolved true, so this does not change it.
+      if (!entry.saved && !entry.saving) entry.durable.resolve(false);
       // A slot is free. Send the next waiting revoke now.
       if ([...revokes.values()].some((other) => !other.passGone && !other.sending)) scheduleRevokes(0);
     } catch (error) {
@@ -563,6 +567,8 @@ export default async function plugin(bb: BbPluginApi) {
           entry.rowGone = true;
           finishRevoke(entry);
         }
+        // Those entries may now wait for their pass only. Keep the cap.
+        capPassRevokes();
       } catch (error) {
         bb.log.warn(`could not remove revoked shared sessions from disk; retrying: ${String(error)}`);
         revokeFailed();
@@ -1439,7 +1445,7 @@ export default async function plugin(bb: BbPluginApi) {
           const allowed = guestAllowed(stillAllowed);
           return serializeGuest(async () => {
             if (!(await loadGuestRows(participantRef, allowed)).some((row) => row.annotation.id === id)) {
-              throw new Error("This Pinpoint screenshot does not belong to the shared review page.");
+              throw Object.assign(new Error("This Pinpoint screenshot does not belong to the shared review page."), { code: "forbidden" });
             }
             const scope = await guestScope(participantRef, allowed);
             return (

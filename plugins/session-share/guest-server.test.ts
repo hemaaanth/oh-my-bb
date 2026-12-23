@@ -326,6 +326,30 @@ describe("guest server", () => {
       expect(response.headers.get("set-cookie")).toContain("bb_session_share=");
     });
 
+    it("redeems a new invite while the browser still holds another guest's session", async () => {
+      const store = testStore();
+      const server = await createGuestServer({ port: 0, store, log: vi.fn() });
+      handles.push(server);
+      const status = shareStatus("share_invite_switch", "review");
+      status.access = "invite";
+      await server.addShare(inviteRegistration(status));
+      const viewer = addGuest(store, status.id, "viewer");
+      const reviewer = addGuest(store, status.id, "reviewer");
+      const oldCookie = (await redeem(server, status.id, viewer.secret)).headers.get("set-cookie")!.split(";", 1)[0]!;
+      const switched = await fetch(`${shareUrl(server, status.id)}api/redeem`, {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: server.localUrl, cookie: oldCookie },
+        body: JSON.stringify({ invite: reviewer.secret }),
+      });
+      expect(switched.status).toBe(200);
+      // Same cookie name and path, so the browser replaces the old session.
+      const newCookie = switched.headers.get("set-cookie")!;
+      expect(newCookie.split("=", 1)[0]).toBe(oldCookie.split("=", 1)[0]);
+      expect(newCookie).toContain(`Path=/s/${status.id}/`);
+      const state = await fetch(`${shareUrl(server, status.id)}api/state`, { headers: { cookie: newCookie.split(";", 1)[0]! } });
+      expect(await state.json()).toMatchObject({ guest: { name: "Pat reviewer", role: "reviewer" } });
+    });
+
     it("does not redeem an invite on another share", async () => {
       const store = testStore();
       const server = await createGuestServer({ port: 0, store, log: vi.fn() });

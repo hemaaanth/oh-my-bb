@@ -932,6 +932,19 @@ describe("persistent session shares", () => {
     return ((await (await fetch(`${share.localUrl}api/state`, { headers: { cookie } })).json()) as { proxyError: string | null }).proxyError;
   }
 
+  it("answers 403, not 500, for a screenshot outside the guest's review page", async () => {
+    const instance = await reviewHost(fullPinpoint("http://preview.example.test/"));
+    try {
+      await plugin(instance.bb);
+      const { share, cookie } = await startReview(instance);
+      const other = await fetch(`${share.localUrl}api/pinpoint-screenshot?id=ann_other&kind=element`, { headers: { cookie } });
+      expect(other.status).toBe(403);
+      expect(callsOf(instance.pinpoint, "screenshotGuest")).toEqual([]);
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
   it("sends the review's pass on every Pinpoint guest call, including preview, assets and screenshot upload", async () => {
     const previewUrl = "http://preview.example.test/";
     const hostCalls: Array<{ method: string; input: unknown }> = [];
@@ -1343,6 +1356,28 @@ describe("persistent session shares", () => {
       await vi.waitFor(async () => {
         expect((await instance.bb.storage.kv.list("pass-revoke:")).sort()).toEqual(keys.slice(3));
       });
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  }, 20_000);
+
+  it("keeps the cap when a row delete leaves revokes that wait for their pass only", async () => {
+    const instance = await reviewHost(async () => ({ ok: true }), {
+      revoke: async () => { throw new Error("Pinpoint is unavailable"); },
+    });
+    try {
+      const passKeys = Array.from({ length: MAX_PENDING_PASS_REVOKES }, (_, index) => `pass-revoke:review_${String(index).padStart(5, "0")}`);
+      for (const key of passKeys) await instance.bb.storage.kv.set(key, { queuedAt: Date.now() });
+      // Three revoked shares whose rows the first batch deletes. Each still has a pass to end.
+      for (const index of [0, 1, 2]) {
+        await instance.bb.storage.kv.set(`revoked-share:share_cap_${index}`, { revokedAt: Date.now() - 1_000, reviewRef: `review_cap_${index}` });
+      }
+      await plugin(instance.bb);
+      // The batch turns them into pass-only revokes. The cap drops the oldest, so the total stays at the limit.
+      await vi.waitFor(async () => {
+        expect(await instance.bb.storage.kv.list("revoked-share:")).toEqual([]);
+        expect((await instance.bb.storage.kv.list("pass-revoke:")).sort()).toEqual(passKeys);
+      }, { timeout: 5_000 });
     } finally {
       await instance.harness.lifecycle.dispose();
     }
@@ -1865,6 +1900,30 @@ describe("persistent session shares", () => {
         expect(storedIds(instance)).toEqual([]);
         expect(await instance.bb.storage.kv.list("revoked-share:")).toEqual([]);
       }, { timeout: 5_000, interval: 100 });
+    } finally {
+      storeFaults.failDelete = false;
+      await instance.harness.lifecycle.dispose();
+    }
+  }, 15_000);
+
+  it("warns at once when the row delete and the marker write fail but Pinpoint ends the pass", async () => {
+    const instance = await reviewHost(async (method) => (method === "liveTarget" ? { url: "http://preview.example.test/" } : { rows: [] }), {
+      // Pinpoint answers after the failed marker write.
+      revoke: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        return { ok: true };
+      },
+    });
+    const faults = kvFaults(instance);
+    try {
+      await plugin(instance.bb);
+      const { share } = await startReview(instance);
+      storeFaults.failDelete = true;
+      faults.failSet = true;
+      const startedAt = performance.now();
+      expect(await instance.harness.behavior.callRpc("revoke", { shareId: share.id })).toEqual({ stopped: true, warning: REVOKE_NOT_SAVED_WARNING });
+      expect(performance.now() - startedAt).toBeLessThan(1_000);
+      expect(callsOf(instance.pinpoint, "revokeGuestPass")).toHaveLength(1);
     } finally {
       storeFaults.failDelete = false;
       await instance.harness.lifecycle.dispose();
