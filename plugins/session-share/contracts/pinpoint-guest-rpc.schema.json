@@ -1,0 +1,773 @@
+{
+  "$comment": "Generated from Pinpoint's rpcContract by guest-rpc-contract.test.ts. Do not edit. Session Share keeps an identical copy.",
+  "guestMethods": [
+    "captureGuest",
+    "deleteGuest",
+    "listGuest",
+    "prepareGuestPickerLibrary",
+    "prepareGuestProxy",
+    "publicReviewController",
+    "publicReviewStyles",
+    "replyGuest",
+    "screenshotGuest",
+    "uploadGuestScreenshot"
+  ],
+  "methods": {
+    "captureGuest": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "threadId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "comment": {
+            "type": "string",
+            "maxLength": 4000
+          },
+          "url": {
+            "type": "string",
+            "format": "uri"
+          },
+          "pathname": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "selector": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "elementPath": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "fullPath": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "element": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cssClasses": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reactComponents": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "computedStyles": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "accessibility": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "nearbyText": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "nearbyElements": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "selectedText": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "isFixed": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "isMultiSelect": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "x": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "y": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "anchorOffsetX": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "anchorOffsetY": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "screenshotExpected": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "boundingBox": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "x": {
+                    "type": "number"
+                  },
+                  "y": {
+                    "type": "number"
+                  },
+                  "width": {
+                    "type": "number"
+                  },
+                  "height": {
+                    "type": "number"
+                  }
+                },
+                "required": [
+                  "x",
+                  "y",
+                  "width",
+                  "height"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "clientId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "intent": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "fix",
+                  "change",
+                  "question",
+                  "approve"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "severity": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "blocking",
+                  "important",
+                  "suggestion"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "kind": {
+            "default": null,
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "feedback",
+                  "placement",
+                  "rearrange",
+                  "text-edit"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "textOld": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "textNew": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reviewRef": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9._:-]+$"
+          },
+          "participantRef": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9._:-]+$"
+          },
+          "isolationVersion": {
+            "type": "number",
+            "const": 1
+          },
+          "pass": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          }
+        },
+        "required": [
+          "threadId",
+          "comment",
+          "url",
+          "reviewRef",
+          "participantRef",
+          "isolationVersion",
+          "pass"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "deleteGuest": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "reviewRef": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9._:-]+$"
+          },
+          "participantRef": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9._:-]+$"
+          },
+          "isolationVersion": {
+            "type": "number",
+            "const": 1
+          },
+          "threadId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "url": {
+            "type": "string",
+            "format": "uri"
+          },
+          "pass": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "id": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "reviewRef",
+          "participantRef",
+          "isolationVersion",
+          "threadId",
+          "url",
+          "pass",
+          "id"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "listGuest": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "reviewRef": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9._:-]+$"
+          },
+          "participantRef": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9._:-]+$"
+          },
+          "isolationVersion": {
+            "type": "number",
+            "const": 1
+          },
+          "threadId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "url": {
+            "type": "string",
+            "format": "uri"
+          },
+          "pass": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          }
+        },
+        "required": [
+          "reviewRef",
+          "participantRef",
+          "isolationVersion",
+          "threadId",
+          "url",
+          "pass"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "prepareGuestPickerLibrary": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "threadId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "reviewRef": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9._:-]+$"
+          },
+          "pass": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "isolationVersion": {
+            "type": "number",
+            "const": 1
+          },
+          "targetUrl": {
+            "type": "string",
+            "format": "uri"
+          },
+          "proxyBase": {
+            "type": "string",
+            "format": "uri"
+          }
+        },
+        "required": [
+          "threadId",
+          "reviewRef",
+          "pass",
+          "isolationVersion",
+          "targetUrl",
+          "proxyBase"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "prepareGuestProxy": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "threadId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "reviewRef": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9._:-]+$"
+          },
+          "pass": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "isolationVersion": {
+            "type": "number",
+            "const": 1
+          },
+          "targetUrl": {
+            "type": "string",
+            "format": "uri"
+          },
+          "proxyBase": {
+            "type": "string",
+            "format": "uri"
+          },
+          "contentType": {
+            "type": "string"
+          },
+          "bodyBase64": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "threadId",
+          "reviewRef",
+          "pass",
+          "isolationVersion",
+          "targetUrl",
+          "proxyBase",
+          "contentType",
+          "bodyBase64"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "publicReviewController": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "threadId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "reviewRef": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9._:-]+$"
+          },
+          "pass": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "url": {
+            "type": "string",
+            "format": "uri"
+          }
+        },
+        "required": [
+          "threadId",
+          "reviewRef",
+          "pass",
+          "url"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "publicReviewStyles": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "threadId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "reviewRef": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9._:-]+$"
+          },
+          "pass": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "url": {
+            "type": "string",
+            "format": "uri"
+          }
+        },
+        "required": [
+          "threadId",
+          "reviewRef",
+          "pass",
+          "url"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "replyGuest": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "reviewRef": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9._:-]+$"
+          },
+          "participantRef": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9._:-]+$"
+          },
+          "isolationVersion": {
+            "type": "number",
+            "const": 1
+          },
+          "threadId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "url": {
+            "type": "string",
+            "format": "uri"
+          },
+          "pass": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "text": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4000
+          }
+        },
+        "required": [
+          "reviewRef",
+          "participantRef",
+          "isolationVersion",
+          "threadId",
+          "url",
+          "pass",
+          "id",
+          "text"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "screenshotGuest": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "reviewRef": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9._:-]+$"
+          },
+          "participantRef": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9._:-]+$"
+          },
+          "isolationVersion": {
+            "type": "number",
+            "const": 1
+          },
+          "threadId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "url": {
+            "type": "string",
+            "format": "uri"
+          },
+          "pass": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "element",
+              "viewport"
+            ]
+          }
+        },
+        "required": [
+          "reviewRef",
+          "participantRef",
+          "isolationVersion",
+          "threadId",
+          "url",
+          "pass",
+          "id",
+          "kind"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "uploadGuestScreenshot": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "threadId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "reviewRef": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9._:-]+$"
+          },
+          "pass": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "url": {
+            "type": "string",
+            "format": "uri"
+          },
+          "isolationVersion": {
+            "type": "number",
+            "const": 1
+          },
+          "token": {
+            "type": "string",
+            "minLength": 1
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "element",
+              "viewport"
+            ]
+          },
+          "mime": {
+            "type": "string",
+            "enum": [
+              "image/webp",
+              "image/png",
+              "image/jpeg"
+            ]
+          },
+          "screenshot": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2097152
+          }
+        },
+        "required": [
+          "threadId",
+          "reviewRef",
+          "pass",
+          "url",
+          "isolationVersion",
+          "token",
+          "kind",
+          "mime",
+          "screenshot"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "issueGuestPass": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "threadId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "previewOrigin": {
+            "type": "string",
+            "format": "uri"
+          },
+          "reviewRef": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9._:-]+$"
+          }
+        },
+        "required": [
+          "threadId",
+          "previewOrigin"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "revokeGuestPass": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "reviewRef": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9._:-]+$"
+          }
+        },
+        "required": [
+          "reviewRef"
+        ],
+        "additionalProperties": false
+      }
+    }
+  }
+}

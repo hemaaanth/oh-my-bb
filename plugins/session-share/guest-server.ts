@@ -159,13 +159,13 @@ export interface GuestShareRegistration {
   publicHost?(): string | null;
   getState(participantRef: string, stillAllowed: StillAllowed): Promise<GuestState>;
   submitFeedback(input: GuestFeedback, participantRef: string, stillAllowed: StillAllowed): Promise<GuestCaptureResult | void>;
-  uploadScreenshot?(input: { token: string; url: string; kind: "element" | "viewport"; mime: "image/png" | "image/webp" | "image/jpeg"; screenshot: string }): Promise<void>;
+  uploadScreenshot?(input: { token: string; url: string; kind: "element" | "viewport"; mime: "image/png" | "image/webp" | "image/jpeg"; screenshot: string }, stillAllowed: StillAllowed): Promise<void>;
   /** Moves only this guest's own preview. Other guests and the owner keep theirs. */
   navigate?(url: string, participantRef: string, stillAllowed: StillAllowed): Promise<GuestNavigation>;
   loadScreenshot?(input: {
     id: string;
     kind: "element" | "viewport";
-  }, participantRef: string): Promise<{ mime: string; data: string } | null>;
+  }, participantRef: string, stillAllowed: StillAllowed): Promise<{ mime: string; data: string } | null>;
   proxyRequest?(request: GuestProxyRequest): Promise<GuestProxyResponse>;
 }
 
@@ -809,7 +809,7 @@ export async function createGuestServer(
           sendJson(response, 400, { error: "Invalid screenshot request." });
           return;
         }
-        const shot = await share.loadScreenshot({ id, kind }, session.participantRef);
+        const shot = await share.loadScreenshot({ id, kind }, session.participantRef, stillAllowed);
         if (!stillAllowed()) throw new GuestAccessEndedError();
         sendJson(response, 200, { shot });
         return;
@@ -847,7 +847,7 @@ export async function createGuestServer(
         }
         receipt.kinds.add(body.kind);
         try {
-          await share.uploadScreenshot({ token: receipt.token, url: receipt.pageUrl, kind: body.kind, mime: body.mime, screenshot: body.screenshot });
+          await share.uploadScreenshot({ token: receipt.token, url: receipt.pageUrl, kind: body.kind, mime: body.mime, screenshot: body.screenshot }, stillAllowed);
         } catch (error) {
           receipt.kinds.delete(body.kind);
           throw error;

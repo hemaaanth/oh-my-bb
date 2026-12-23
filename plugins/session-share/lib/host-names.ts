@@ -64,8 +64,11 @@ export function isIpLiteral(hostname: string): boolean {
 /**
  * True for every name of this machine: the names above, *.localhost,
  * 127.0.0.0/8, 0.0.0.0/8, [::], [::1], and IPv4-mapped (::ffff:0:0/96),
- * IPv4-compatible (::/96), SIIT (::ffff:0:0:0/96), NAT64 (64:ff9b::/96) and
- * local-use NAT64 (64:ff9b:1::/48, IPv4 in the last 32 bits) forms of those.
+ * IPv4-compatible (::/96), SIIT (::ffff:0:0:0/96) and NAT64 well-known
+ * (64:ff9b::/96) forms of those. NAT64 fails closed: RFC 6052 §2.2 puts the
+ * IPv4 address in different bits for /32, /40, /48, /56 and /64 prefixes, so
+ * every other address in 64:ff9b::/32, including all of local-use NAT64
+ * (64:ff9b:1::/48), counts as possibly this machine.
  * Takes a URL hostname (IPv6 in brackets) or a resolver address (no brackets).
  * WHATWG URL parsing already folds decimal, octal and hex IPv4.
  */
@@ -81,16 +84,44 @@ export function isLoopbackHost(hostname: string): boolean {
   const [a, b, c, d, e, f, g, h] = groups as [number, number, number, number, number, number, number, number];
   const zeroPrefix = a === 0 && b === 0 && c === 0 && d === 0;
   if (zeroPrefix && e === 0 && f === 0 && g === 0 && (h === 0 || h === 1)) return true;
+  if (a === 0x64 && b === 0xff9b) {
+    const wellKnown = c === 0 && d === 0 && e === 0 && f === 0;
+    // Any other NAT64 layout may hide 127.0.0.0/8 in other bits. Fail closed.
+    return !wellKnown || localFirstOctet(g >> 8);
+  }
   const embeds =
     (zeroPrefix && e === 0 && (f === 0 || f === 0xffff)) || // IPv4-compatible, IPv4-mapped
-    (zeroPrefix && e === 0xffff && f === 0) || // SIIT
-    (a === 0x64 && b === 0xff9b && c === 0 && d === 0 && e === 0 && f === 0) || // NAT64
-    (a === 0x64 && b === 0xff9b && c === 1); // local-use NAT64
+    (zeroPrefix && e === 0xffff && f === 0); // SIIT
   return embeds && localFirstOctet(g >> 8);
+}
+
+/** True when two URLs reach the same server: one host and one port, on http or https. */
+export function sameServer(left: URL, right: URL): boolean {
+  if (normalizeHostname(left.hostname) !== normalizeHostname(right.hostname)) return false;
+  // `http://bb` and `https://bb` are one server to a guest: the scheme is not a boundary.
+  return effectivePort(left) === effectivePort(right) || (left.port === "" && right.port === "");
 }
 
 /** BB Connect share names: `<owner>--<port>.getbb.app`. Returns the shared local port, or null. */
 export function connectSharePort(hostname: string): string | null {
   const port = normalizeHostname(hostname).match(/^[a-z0-9-]+--([1-9]\d{0,4})\.getbb\.app$/)?.[1];
   return port && Number(port) <= 65_535 ? port : null;
+}
+
+/** The local port a URL reaches on this machine, or null when it is not a loopback name or a BB Connect share. */
+export function localPort(url: URL): string | null {
+  const connectPort = connectSharePort(url.hostname);
+  if (connectPort) return connectPort;
+  if (!isLoopbackHost(url.hostname)) return null;
+  return effectivePort(url);
+}
+
+/** BB's local ports: the port of every BB URL that is a loopback name or a BB Connect share. */
+export function bbLocalPorts(bbUrls: readonly string[]): Set<string> {
+  const ports = new Set<string>();
+  for (const value of bbUrls) {
+    const port = localPort(new URL(value));
+    if (port !== null) ports.add(port);
+  }
+  return ports;
 }
