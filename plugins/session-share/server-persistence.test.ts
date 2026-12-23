@@ -44,7 +44,7 @@ vi.mock("./share-store.js", async (importOriginal) => {
 });
 
 import { PREVIEW_ERROR_HEADERS } from "./preview-contract.js";
-import plugin, { MAX_PASS_REVOKES_IN_FLIGHT, PASS_REVOKE_MAX_AGE_MS } from "./server.js";
+import plugin, { MAX_PASS_REVOKES_IN_FLIGHT, PASS_ISSUE_DEADLINE_MS, PASS_REVOKE_MAX_AGE_MS, PINPOINT_PASS_TTL_MS } from "./server.js";
 import { SHARE_MIGRATIONS } from "./share-store.js";
 
 async function availablePort(): Promise<number> {
@@ -472,7 +472,7 @@ describe("persistent session shares", () => {
   }, 15_000);
 
   type PinpointInput = {
-    url?: string; reviewRef?: string; pass?: string; participantRef?: string; threadId?: string; previewOrigin?: string;
+    url?: string; reviewRef?: string; pass?: string; participantRef?: string; threadId?: string; previewOrigin?: string; deadline?: number;
   };
   type PinpointCall = { method: string; input: PinpointInput };
   type ReviewHostOptions = {
@@ -637,7 +637,7 @@ describe("persistent session shares", () => {
       await plugin(instance.bb);
       const { share, cookie, csrfToken } = await startReview(instance);
       const issued = callsOf(instance.pinpoint, "issueGuestPass");
-      expect(issued).toEqual([{ threadId: "thr_review", previewOrigin: "http://preview.example.test", reviewRef: expect.stringMatching(/^review_[0-9a-f]{64}$/) }]);
+      expect(issued).toEqual([{ threadId: "thr_review", previewOrigin: "http://preview.example.test", reviewRef: expect.stringMatching(/^review_[0-9a-f]{64}$/), deadline: expect.any(Number) }]);
       const reviewRef = issued[0]!.reviewRef!;
 
       const stateText = await (await fetch(`${share.localUrl}api/state`, { headers: { cookie } })).text();
@@ -786,6 +786,25 @@ describe("persistent session shares", () => {
 
   it.skipIf(!existsSync(pinpointCopy))("keeps the Pinpoint contract copy identical to Pinpoint's own, when both are checked out", () => {
     expect(readFileSync(new URL("./contracts/pinpoint-guest-rpc.schema.json", import.meta.url), "utf8")).toBe(readFileSync(pinpointCopy, "utf8"));
+  });
+
+  it("refuses what Pinpoint refuses: a blank capture comment, a blank reply, a pass request without a deadline", () => {
+    const scope = {
+      isolationVersion: 1, threadId: "thr_review", url: "http://preview.example.test/", reviewRef: "review_contract",
+      participantRef: "participant_contract", pass: "pass_contract",
+    };
+    const capture = contractSchema("captureGuest");
+    expect(capture.safeParse({ ...scope, comment: "Too small", kind: "feedback" }).success).toBe(true);
+    expect(capture.safeParse({ ...scope, comment: "  \n ", kind: "feedback" }).success).toBe(false);
+    expect(capture.safeParse({ ...scope, comment: "", kind: null }).success).toBe(false);
+    expect(capture.safeParse({ ...scope, comment: "", kind: "text-edit", textOld: "a", textNew: "b" }).success).toBe(true);
+    const reply = contractSchema("replyGuest");
+    expect(reply.safeParse({ ...scope, id: "ann_guest", text: "Agreed" }).success).toBe(true);
+    expect(reply.safeParse({ ...scope, id: "ann_guest", text: "   " }).success).toBe(false);
+    const issue = contractSchema("issueGuestPass");
+    const pass = { threadId: "thr_review", previewOrigin: "http://preview.example.test", reviewRef: "review_contract" };
+    expect(issue.safeParse({ ...pass, deadline: Date.now() + 30_000 }).success).toBe(true);
+    expect(issue.safeParse(pass).success).toBe(false);
   });
 
   // A fake Pinpoint that answers every guest call Session Share makes.
@@ -1098,6 +1117,46 @@ describe("persistent session shares", () => {
     }
   });
 
+  it("keeps the revoke until a renewal that was in flight at the stop has surely expired", async () => {
+    const previewUrl = "http://preview.example.test/";
+    const pinpoint = renewingPinpoint(previewUrl);
+    const instance = await reviewHost(pinpoint.handler, {
+      issue: pinpoint.issue, hostRpc: () => hostFetch(),
+      // Pinpoint is down, so the revoke stays queued and its drop time matters.
+      revoke: async () => { throw new Error("Pinpoint is unavailable"); },
+    });
+    try {
+      await plugin(instance.bb);
+      const { share, cookie } = await startReview(instance);
+      const token = await proxyTokenOf(share, cookie);
+      const issued = () => callsOf(instance.pinpoint, "issueGuestPass");
+      const renewal = pinpoint.hold("issueGuestPass");
+      const preview = fetch(`${share.localUrl}preview/${token}/`).then((response) => response.status, () => 0);
+      await renewal.started;
+      const inFlight = issued().at(-1)!;
+      const stopAt = Date.now();
+      await instance.harness.behavior.callRpc("revoke", { shareId: share.id });
+      const [key] = await instance.bb.storage.kv.list("pass-revoke:");
+      expect(key).toBe(`pass-revoke:${inFlight.reviewRef}`);
+      const { queuedAt } = (await instance.bb.storage.kv.get(key!)) as { queuedAt: number };
+      // Pinpoint refuses the renewal after its deadline, and a pass it issues
+      // by then lives one TTL. The revoke must outlive that pass.
+      const { deadline } = inFlight;
+      expect(deadline).toBeTypeOf("number");
+      expect(deadline!).toBeLessThanOrEqual(stopAt + PASS_ISSUE_DEADLINE_MS);
+      expect(queuedAt).toBeGreaterThanOrEqual(stopAt);
+      expect(queuedAt + PASS_REVOKE_MAX_AGE_MS).toBeGreaterThan(deadline! + PINPOINT_PASS_TTL_MS);
+      const before = issued().length;
+      renewal.release();
+      expect(await preview).not.toBe(200);
+      // No issue starts after the stop.
+      expect(await fetch(`${share.localUrl}preview/${token}/`).then((response) => response.status, () => 0)).not.toBe(200);
+      expect(issued()).toHaveLength(before);
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
   it("retries a failed pass revoke with backoff until Pinpoint is back", async () => {
     let pinpointDown = true;
     const instance = await reviewHost(async (method) => (method === "liveTarget" ? { url: "http://preview.example.test/" } : { rows: [] }), {
@@ -1153,11 +1212,12 @@ describe("persistent session shares", () => {
 
   // Lets a test fail kv writes or reads for pass revokes, as a busy disk would.
   function kvFaults(instance: FakePluginHost) {
-    const faults = { failSet: false, failList: 0 };
+    const faults = { failSet: false, failList: 0, holdSet: null as Promise<void> | null };
     const kv = instance.bb.storage.kv;
     const set = kv.set.bind(kv);
     const list = kv.list.bind(kv);
     kv.set = (async (key: string, value: unknown) => {
+      if (faults.holdSet && key.startsWith("pass-revoke:")) await faults.holdSet;
       if (faults.failSet && key.startsWith("pass-revoke:")) throw new Error("SQLITE_BUSY: database is locked");
       return set(key, value as never);
     }) as typeof kv.set;
@@ -1243,6 +1303,33 @@ describe("persistent session shares", () => {
     }
   }, 15_000);
 
+  it("gives each revoke its own backoff, so failing revokes at the front never block a healthy one", async () => {
+    const instance = await reviewHost(async () => ({ ok: true }), {
+      revoke: async (reviewRef) => {
+        if (reviewRef.startsWith("review_bad")) throw new Error("Pinpoint refused");
+        return { ok: true };
+      },
+    });
+    const revokes = () => callsOf(instance.pinpoint, "revokeGuestPass").map((input) => input.reviewRef!);
+    try {
+      // Eight failing revokes fill every slot ahead of one healthy revoke.
+      const failing = Array.from({ length: MAX_PASS_REVOKES_IN_FLIGHT }, (_, index) => `review_bad${index}`);
+      for (const reviewRef of [...failing, "review_good"]) {
+        await instance.bb.storage.kv.set(`pass-revoke:${reviewRef}`, { queuedAt: Date.now() });
+      }
+      await plugin(instance.bb);
+      // The first cycle: each failure frees its slot for the healthy revoke.
+      await vi.waitFor(() => expect(revokes()).toContain("review_good"), { timeout: 2_000 });
+      expect(revokes().filter((reviewRef) => reviewRef !== "review_good")).toHaveLength(MAX_PASS_REVOKES_IN_FLIGHT);
+      expect(new Set(revokes()).size).toBe(MAX_PASS_REVOKES_IN_FLIGHT + 1);
+      // The healthy revoke leaves the queue. The failing ones stay, each on its own backoff.
+      await vi.waitFor(async () => expect((await instance.bb.storage.kv.list("pass-revoke:")).sort())
+        .toEqual(failing.map((reviewRef) => `pass-revoke:${reviewRef}`).sort()));
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
   it("warns the owner when a pass revoke cannot be saved, and saves it on a later retry", async () => {
     let pinpointDown = true;
     const instance = await reviewHost(async (method) => (method === "liveTarget" ? { url: "http://preview.example.test/" } : { rows: [] }), {
@@ -1269,6 +1356,62 @@ describe("persistent session shares", () => {
       await vi.waitFor(async () => expect(await instance.bb.storage.kv.list("pass-revoke:")).toEqual([]), { timeout: 5_000 });
       expect(callsOf(instance.pinpoint, "revokeGuestPass").at(-1)).toEqual({ reviewRef });
     } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  }, 15_000);
+
+  it("settles the owner's revoke as soon as Pinpoint accepts it, even while the save is pending", async () => {
+    const instance = await reviewHost(async (method) => (method === "liveTarget" ? { url: "http://preview.example.test/" } : { rows: [] }));
+    const faults = kvFaults(instance);
+    const { promise: saveGate, resolve: releaseSave } = Promise.withResolvers<void>();
+    try {
+      await plugin(instance.bb);
+      const { share } = await startReview(instance);
+      faults.holdSet = saveGate;
+      const startedAt = performance.now();
+      // Pinpoint accepts the revoke at once. The kv write hangs.
+      expect(await instance.harness.behavior.callRpc("revoke", { shareId: share.id })).toEqual({ stopped: true });
+      expect(performance.now() - startedAt).toBeLessThan(1_000);
+      expect(callsOf(instance.pinpoint, "revokeGuestPass")).toHaveLength(1);
+    } finally {
+      releaseSave();
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
+  it("bounds the owner's revoke overall, including a slow synchronous stop", async () => {
+    const { promise: pinpointBack, resolve: answer } = Promise.withResolvers<void>();
+    const instance = await reviewHost(async (method) => (method === "liveTarget" ? { url: "http://preview.example.test/" } : { rows: [] }), {
+      revoke: async () => {
+        await pinpointBack;
+        return { ok: true };
+      },
+    });
+    const faults = kvFaults(instance);
+    const { promise: saveGate, resolve: releaseSave } = Promise.withResolvers<void>();
+    const publish = instance.bb.realtime.publish.bind(instance.bb.realtime);
+    try {
+      await plugin(instance.bb);
+      const { share } = await startReview(instance);
+      faults.holdSet = saveGate;
+      // The stop itself blocks for 2 s, like a slow SQLite delete.
+      instance.bb.realtime.publish = ((channel: string, payload: { state?: string }) => {
+        if (payload?.state === "stopped") {
+          const until = Date.now() + 2_000;
+          while (Date.now() < until) { /* blocks */ }
+        }
+        return publish(channel as never, payload as never);
+      }) as typeof instance.bb.realtime.publish;
+      const startedAt = performance.now();
+      const revoked = await instance.harness.behavior.callRpc("revoke", { shareId: share.id });
+      const elapsed = performance.now() - startedAt;
+      expect(revoked).toEqual({ stopped: true, warning: expect.stringContaining("Pinpoint guest pass revoke could not be saved") });
+      // 5 s in total, not 2 s of stop plus 5 s of waiting.
+      expect(elapsed).toBeGreaterThanOrEqual(4_900);
+      expect(elapsed).toBeLessThan(5_600);
+    } finally {
+      answer();
+      releaseSave();
       await instance.harness.lifecycle.dispose();
     }
   }, 15_000);
@@ -1493,6 +1636,61 @@ describe("persistent session shares", () => {
       }
     });
   }
+
+  // Sends the headers and half the body now. The rest goes when `finish` runs.
+  function slowGuestPost(share: StartedShare, cookie: string, csrfToken: string, route: string, body: unknown) {
+    const payload = Buffer.from(JSON.stringify(body));
+    const target = new URL(`${share.localUrl}${route}`);
+    const { promise: status, resolve, reject } = Promise.withResolvers<number>();
+    const outgoing = httpRequest({
+      host: target.hostname, port: target.port, method: "POST", path: target.pathname,
+      headers: {
+        cookie, "content-type": "application/json", "x-share-csrf": csrfToken,
+        origin: new URL(share.localUrl).origin, "content-length": String(payload.length),
+      },
+    }, (incoming) => { incoming.resume(); incoming.on("end", () => resolve(incoming.statusCode ?? 0)); });
+    outgoing.on("error", reject);
+    outgoing.write(payload.subarray(0, 4));
+    return { status, finish: () => outgoing.end(payload.subarray(4)) };
+  }
+
+  it("ends a guest request whose body arrives after a lockout", async () => {
+    const previewUrl = "http://preview.example.test/";
+    const viewerPort = await availablePort();
+    const instance = await reviewHost(fullPinpoint(previewUrl), { port: viewerPort });
+    try {
+      await plugin(instance.bb);
+      const { share, cookie, csrfToken } = await startReview(instance);
+      // A capture leaves a screenshot receipt for the upload below.
+      expect((await guestPost(share, cookie, csrfToken, "api/feedback", {
+        comment: "Bigger", pinpoint: { url: previewUrl, comment: "Bigger", clientId: "cap_1", screenshotExpected: true },
+      })).status).toBe(200);
+      const writesBefore = instance.pinpoint.filter((call) => call.method === "captureGuest" || call.method === "uploadGuestScreenshot").length;
+
+      const navigation = slowGuestPost(share, cookie, csrfToken, "api/navigation", { url: `${previewUrl}next` });
+      const feedback = slowGuestPost(share, cookie, csrfToken, "api/feedback", {
+        comment: "Late", pinpoint: { url: previewUrl, comment: "Late", clientId: "cap_2" },
+      });
+      const upload = slowGuestPost(share, cookie, csrfToken, "api/preview-screenshot-upload", {
+        clientId: "cap_1", kind: "element", mime: "image/png", screenshot: "aGk=", url: previewUrl,
+      });
+      // Let the server start each request and wait for its body.
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      await lockShare(instance, share, viewerPort);
+      navigation.finish();
+      feedback.finish();
+      upload.finish();
+
+      expect(await navigation.status).toBe(401);
+      expect(await feedback.status).toBe(401);
+      expect(await upload.status).toBe(403);
+      // The guest session outlives the lockout. Its old requests do not.
+      expect(await guestPosition(share, cookie)).toBe(previewUrl);
+      expect(instance.pinpoint.filter((call) => call.method === "captureGuest" || call.method === "uploadGuestScreenshot")).toHaveLength(writesBefore);
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
 
   function storedIds(instance: FakePluginHost): string[] {
     const database = instance.bb.storage.database() as unknown as Database.Database;

@@ -157,6 +157,12 @@ export interface GuestShareRegistration {
    * serves this share only for this Host. Null while no tunnel is known.
    */
   publicHost?(): string | null;
+  /**
+   * Ties a guest request to the share's guest actions as they are when the
+   * request arrives. The guest server calls it before its first await, so a
+   * rotate or lockout during a slow body still ends the request.
+   */
+  bindGuestRequest?(stillAllowed: StillAllowed): StillAllowed;
   getState(participantRef: string, stillAllowed: StillAllowed): Promise<GuestState>;
   submitFeedback(input: GuestFeedback, participantRef: string, stillAllowed: StillAllowed): Promise<GuestCaptureResult | void>;
   uploadScreenshot?(input: { token: string; url: string; kind: "element" | "viewport"; mime: "image/png" | "image/webp" | "image/jpeg"; screenshot: string }, stillAllowed: StillAllowed): Promise<void>;
@@ -553,10 +559,13 @@ export async function createGuestServer(
       // every await, and right before every queued write.
       const shareLive = (at: number) =>
         shares.get(shareId) === share && (share.expiresAt === null || share.expiresAt > at);
-      const stillAllowed: StillAllowed = () => {
+      // Bound before the first await: a body that arrives after a lockout
+      // belongs to the guest actions that the lockout ended.
+      const bind = (allowed: StillAllowed) => share.bindGuestRequest?.(allowed) ?? allowed;
+      const stillAllowed = bind(() => {
         const at = Date.now();
         return shareLive(at) && session !== undefined && sessions.get(token!) === session && session.expiresAt > at;
-      };
+      });
 
       if (isPublicRead(request) && route === "") {
         setCommonHeaders(response);
@@ -714,10 +723,10 @@ export async function createGuestServer(
       if (bootstrap || resource) {
         const proxyToken = (bootstrap ?? resource)![1]!;
         const proxySession = proxySessions.get(proxyToken);
-        const proxyStillAllowed: StillAllowed = () => {
+        const proxyStillAllowed = bind(() => {
           const at = Date.now();
           return shareLive(at) && proxySession !== undefined && proxySessions.get(proxyToken) === proxySession && proxySession.expiresAt > at;
-        };
+        });
         if (!proxySession || proxySession.shareId !== shareId || proxySession.expiresAt <= now) {
           if (proxySession) proxySessions.delete(proxyToken);
           sendJson(response, 401, { error: "Shared preview access expired." });

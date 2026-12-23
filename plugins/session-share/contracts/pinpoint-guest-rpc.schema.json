@@ -16,268 +16,523 @@
     "captureGuest": {
       "input": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "type": "object",
-        "properties": {
-          "threadId": {
-            "type": "string",
-            "minLength": 1
-          },
-          "comment": {
-            "type": "string",
-            "maxLength": 4000
-          },
-          "url": {
-            "type": "string",
-            "format": "uri"
-          },
-          "pathname": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "title": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "selector": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "elementPath": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "fullPath": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "element": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "cssClasses": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "reactComponents": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "computedStyles": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "accessibility": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "nearbyText": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "nearbyElements": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "selectedText": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "isFixed": {
-            "type": [
-              "boolean",
-              "null"
-            ]
-          },
-          "isMultiSelect": {
-            "type": [
-              "boolean",
-              "null"
-            ]
-          },
-          "x": {
-            "type": [
-              "number",
-              "null"
-            ]
-          },
-          "y": {
-            "type": [
-              "number",
-              "null"
-            ]
-          },
-          "anchorOffsetX": {
-            "type": [
-              "number",
-              "null"
-            ]
-          },
-          "anchorOffsetY": {
-            "type": [
-              "number",
-              "null"
-            ]
-          },
-          "screenshotExpected": {
-            "type": [
-              "boolean",
-              "null"
-            ]
-          },
-          "boundingBox": {
-            "anyOf": [
-              {
-                "type": "object",
-                "properties": {
-                  "x": {
-                    "type": "number"
+        "anyOf": [
+          {
+            "type": "object",
+            "properties": {
+              "threadId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "comment": {
+                "type": "string",
+                "maxLength": 4000
+              },
+              "url": {
+                "type": "string",
+                "format": "uri"
+              },
+              "pathname": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "title": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "selector": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "elementPath": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "fullPath": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "element": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "cssClasses": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "reactComponents": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "computedStyles": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "accessibility": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "nearbyText": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "nearbyElements": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "selectedText": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "isFixed": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "isMultiSelect": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "x": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "y": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "anchorOffsetX": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "anchorOffsetY": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "screenshotExpected": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "boundingBox": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "x": {
+                        "type": "number"
+                      },
+                      "y": {
+                        "type": "number"
+                      },
+                      "width": {
+                        "type": "number"
+                      },
+                      "height": {
+                        "type": "number"
+                      }
+                    },
+                    "required": [
+                      "x",
+                      "y",
+                      "width",
+                      "height"
+                    ]
                   },
-                  "y": {
-                    "type": "number"
-                  },
-                  "width": {
-                    "type": "number"
-                  },
-                  "height": {
-                    "type": "number"
+                  {
+                    "type": "null"
                   }
-                },
-                "required": [
-                  "x",
-                  "y",
-                  "width",
-                  "height"
                 ]
               },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "clientId": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "intent": {
-            "anyOf": [
-              {
+              "clientId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "intent": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "enum": [
+                      "fix",
+                      "change",
+                      "question",
+                      "approve"
+                    ]
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "severity": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "enum": [
+                      "blocking",
+                      "important",
+                      "suggestion"
+                    ]
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "kind": {
                 "type": "string",
-                "enum": [
-                  "fix",
-                  "change",
-                  "question",
-                  "approve"
+                "const": "text-edit"
+              },
+              "textOld": {
+                "type": [
+                  "string",
+                  "null"
                 ]
               },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "severity": {
-            "anyOf": [
-              {
+              "textNew": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "reviewRef": {
                 "type": "string",
-                "enum": [
-                  "blocking",
-                  "important",
-                  "suggestion"
-                ]
+                "minLength": 1,
+                "maxLength": 128,
+                "pattern": "^[A-Za-z0-9._:-]+$"
               },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "kind": {
-            "default": null,
-            "anyOf": [
-              {
+              "participantRef": {
                 "type": "string",
-                "enum": [
-                  "feedback",
-                  "placement",
-                  "rearrange",
-                  "text-edit"
+                "minLength": 1,
+                "maxLength": 128,
+                "pattern": "^[A-Za-z0-9._:-]+$"
+              },
+              "isolationVersion": {
+                "type": "number",
+                "const": 1
+              },
+              "pass": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256
+              }
+            },
+            "required": [
+              "threadId",
+              "comment",
+              "url",
+              "kind",
+              "reviewRef",
+              "participantRef",
+              "isolationVersion",
+              "pass"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "threadId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "comment": {
+                "type": "string",
+                "maxLength": 4000,
+                "pattern": "\\S"
+              },
+              "url": {
+                "type": "string",
+                "format": "uri"
+              },
+              "pathname": {
+                "type": [
+                  "string",
+                  "null"
                 ]
               },
-              {
-                "type": "null"
+              "title": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "selector": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "elementPath": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "fullPath": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "element": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "cssClasses": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "reactComponents": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "computedStyles": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "accessibility": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "nearbyText": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "nearbyElements": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "selectedText": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "isFixed": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "isMultiSelect": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "x": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "y": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "anchorOffsetX": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "anchorOffsetY": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "screenshotExpected": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "boundingBox": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "x": {
+                        "type": "number"
+                      },
+                      "y": {
+                        "type": "number"
+                      },
+                      "width": {
+                        "type": "number"
+                      },
+                      "height": {
+                        "type": "number"
+                      }
+                    },
+                    "required": [
+                      "x",
+                      "y",
+                      "width",
+                      "height"
+                    ]
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "clientId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "intent": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "enum": [
+                      "fix",
+                      "change",
+                      "question",
+                      "approve"
+                    ]
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "severity": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "enum": [
+                      "blocking",
+                      "important",
+                      "suggestion"
+                    ]
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "kind": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "enum": [
+                      "feedback",
+                      "placement",
+                      "rearrange"
+                    ]
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "textOld": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "textNew": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "reviewRef": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128,
+                "pattern": "^[A-Za-z0-9._:-]+$"
+              },
+              "participantRef": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128,
+                "pattern": "^[A-Za-z0-9._:-]+$"
+              },
+              "isolationVersion": {
+                "type": "number",
+                "const": 1
+              },
+              "pass": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256
               }
-            ]
-          },
-          "textOld": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "textNew": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "reviewRef": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 128,
-            "pattern": "^[A-Za-z0-9._:-]+$"
-          },
-          "participantRef": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 128,
-            "pattern": "^[A-Za-z0-9._:-]+$"
-          },
-          "isolationVersion": {
-            "type": "number",
-            "const": 1
-          },
-          "pass": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 256
+            },
+            "required": [
+              "threadId",
+              "comment",
+              "url",
+              "reviewRef",
+              "participantRef",
+              "isolationVersion",
+              "pass"
+            ],
+            "additionalProperties": false
           }
-        },
-        "required": [
-          "threadId",
-          "comment",
-          "url",
-          "reviewRef",
-          "participantRef",
-          "isolationVersion",
-          "pass"
-        ],
-        "additionalProperties": false
+        ]
       }
     },
     "deleteGuest": {
@@ -581,8 +836,8 @@
           },
           "text": {
             "type": "string",
-            "minLength": 1,
-            "maxLength": 4000
+            "maxLength": 4000,
+            "pattern": "\\S"
           }
         },
         "required": [
@@ -742,11 +997,17 @@
             "minLength": 1,
             "maxLength": 128,
             "pattern": "^[A-Za-z0-9._:-]+$"
+          },
+          "deadline": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991
           }
         },
         "required": [
           "threadId",
-          "previewOrigin"
+          "previewOrigin",
+          "deadline"
         ],
         "additionalProperties": false
       }
