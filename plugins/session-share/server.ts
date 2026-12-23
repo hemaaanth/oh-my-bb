@@ -34,7 +34,9 @@ import { guestListOutputSchema, guestCaptureOutputSchema } from "./guest-review-
 interface ActiveShare {
   status: ShareStatus;
   expiryTimer: NodeJS.Timeout | null;
-  /** Drop guest work that waits to reach the owner, such as a navigation. */
+  /** The share's Pinpoint review, or "" for a view share. */
+  reviewRef: string;
+  /** Start a new guest epoch and drop every guest's preview position. */
   endGuestActions(): void;
 }
 
@@ -44,7 +46,12 @@ interface TunnelState {
   retryCount: number;
 }
 
-const pinpointRemoveOutputSchema = z.object({ ok: z.boolean() });
+const pinpointGuestPassOutputSchema = z.object({ reviewRef: z.string(), pass: z.string(), expiresAt: z.number() });
+const pinpointOkOutputSchema = z.object({ ok: z.literal(true) });
+/** Renew a Pinpoint guest pass when less than this much of its hour is left. */
+const GUEST_PASS_RENEW_MS = 5 * 60_000;
+/** One preview position per guest session, at most. Matches the guest session cap. */
+const MAX_GUEST_POSITIONS = 2_000;
 
 const pinpointLiveTargetOutputSchema = z.object({
   url: z.string().nullable(),
@@ -707,6 +714,24 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   /**
+   * Ends a review's Pinpoint guest pass and tombstones the review. Runs after
+   * guest access is already cut, and never waits: a slow or missing Pinpoint
+   * must not delay the cut-off. If this call fails, the pass still expires
+   * within an hour, and Session Share no longer sends it.
+   */
+  function revokeGuestPass(reviewRef: string): void {
+    const failed = (error: unknown) =>
+      bb.log.warn(`could not revoke the Pinpoint guest pass: ${String(error)}`);
+    try {
+      void bb.sdk.plugins.callRpc({
+        pluginId: "pinpoint", method: "revokeGuestPass", input: { reviewRef }, outputSchema: pinpointOkOutputSchema,
+      }).catch(failed);
+    } catch (error) {
+      failed(error);
+    }
+  }
+
+  /**
    * Revoke a share. It cuts access and persists the revoke at once, without
    * the owner queue, so a slow start never delays it. Dropping the unused
    * tunnel and server handles runs in queue order, so it cannot race a start
@@ -737,6 +762,9 @@ export default async function plugin(bb: BbPluginApi) {
     const saved = deleteStoredRow(shareId);
     if (!saved) markDeletePending(shareId);
     bb.log.info(`stopped shared session ${shareId}: ${reason}`);
+    // Access is already cut. Only review shares hold a Pinpoint pass.
+    const reviewRef = persisted?.reviewRef ?? current?.reviewRef ?? "";
+    if ((current?.status.previewUrl ?? persisted?.previewUrl) && reviewRef) revokeGuestPass(reviewRef);
     bb.realtime.publish("session-share", {
       shareId,
       threadId,
@@ -893,6 +921,10 @@ export default async function plugin(bb: BbPluginApi) {
     let shareAdded = false;
     const shareId =
       restored?.id ?? `share_${randomBytes(18).toString("base64url")}`;
+    // A new share always starts a new Pinpoint review, so no old pass applies to it.
+    const reviewRef = previewUrl
+      ? restored?.reviewRef || `review_${randomBytes(32).toString("hex")}`
+      : "";
     try {
       assertStillStored();
       const tunnel = await ensureTunnel(
@@ -907,7 +939,6 @@ export default async function plugin(bb: BbPluginApi) {
         : input.durationMinutes === 0
           ? null
           : startedAt + input.durationMinutes * 60_000;
-      const reviewRef = restored?.reviewRef ?? (previewUrl ? `review_${randomBytes(32).toString("hex")}` : "");
       // A restored share keeps its stored hash. Its code is never shown again.
       const accessCode = restored ? null : generateAccessCode();
       const path = sharePath(shareId);
@@ -926,16 +957,40 @@ export default async function plugin(bb: BbPluginApi) {
         lockedUntil: null,
       };
       const serializeGuest = createQueue();
-      let navigation: GuestNavigation | null = previewUrl
+      // The owner's Pinpoint panel position. Every guest follows it until the
+      // guest moves on its own. Guests never move the owner or each other.
+      let ownerNavigation: GuestNavigation | null = previewUrl
         ? { url: previewUrl, revision: 0 }
         : null;
-      // A guest move the owner's panel has not taken yet. It belongs to the
-      // guest session that asked for it and to the current guest epoch.
-      // Rotate, lockout, revoke and expiry start a new epoch; a move from an
-      // older epoch is dropped, even if its Pinpoint call ends later.
-      type PendingNavigation = { epoch: number; stillAllowed: StillAllowed };
+      // One counter for owner and guest moves, so the newest move wins.
+      let navigationRevision = 0;
+      // Each guest session's own position. Rotate, lockout, revoke and expiry
+      // start a new epoch and clear every position.
+      const guestNavigation = new Map<string, GuestNavigation>();
       let guestEpoch = 0;
-      let pendingGuestNavigation: PendingNavigation | null = null;
+      const navigationFor = (participantRef: string): GuestNavigation | null => {
+        if (!ownerNavigation) return null;
+        const own = guestNavigation.get(participantRef);
+        return own && own.revision > ownerNavigation.revision ? own : ownerNavigation;
+      };
+      // Pinpoint's pass for this review. It stays on this server; guests never see it.
+      let guestPass: { pass: string; expiresAt: number } | null = null;
+      let passRequest: Promise<string> | null = null;
+      const issuePass = async (): Promise<string> => {
+        const issued = await bb.sdk.plugins.callRpc({
+          pluginId: "pinpoint", method: "issueGuestPass",
+          input: { threadId: input.threadId, previewOrigin: new URL(previewUrl!).origin, reviewRef },
+          outputSchema: pinpointGuestPassOutputSchema,
+        });
+        if (issued.reviewRef !== reviewRef) throw new Error("Pinpoint issued a pass for another review.");
+        guestPass = { pass: issued.pass, expiresAt: issued.expiresAt };
+        return issued.pass;
+      };
+      const currentPass = (): Promise<string> => {
+        if (guestPass && guestPass.expiresAt - Date.now() > GUEST_PASS_RENEW_MS) return Promise.resolve(guestPass.pass);
+        passRequest ??= issuePass().finally(() => { passRequest = null; });
+        return passRequest;
+      };
       let proxyError: string | null = null;
       let proxyErrorExpiresAt = 0;
       const renderedMessageCache = new Map<
@@ -955,33 +1010,7 @@ export default async function plugin(bb: BbPluginApi) {
         }
         return html;
       };
-      const moveOwnerToNavigation = async (request: PendingNavigation): Promise<boolean> => {
-        if (!navigation) return false;
-        // Only the current epoch may set or clear the pending move.
-        const settle = (ok: boolean) => {
-          if (request.epoch !== guestEpoch || !shares.has(shareId)) return ok;
-          pendingGuestNavigation = ok ? null : request;
-          return ok;
-        };
-        try {
-          const moved = await bb.sdk.plugins.callRpc({
-            pluginId: "pinpoint",
-            method: "navigateLiveTarget",
-            input: {
-              threadId: input.threadId,
-              url: navigation.url,
-              shareId,
-              revision: navigation.revision,
-            },
-            outputSchema: pinpointRemoveOutputSchema,
-          });
-          return settle(moved.ok);
-        } catch (error) {
-          bb.log.warn(`could not move the owner Pinpoint panel: ${String(error)}`);
-          return settle(false);
-        }
-      };
-      const syncOwnerNavigation = async (stillAllowed: StillAllowed): Promise<void> => {
+      const syncOwnerNavigation = async (): Promise<void> => {
         if (!previewUrl) return;
         try {
           const liveTarget = await bb.sdk.plugins.callRpc({
@@ -991,35 +1020,31 @@ export default async function plugin(bb: BbPluginApi) {
             outputSchema: pinpointLiveTargetOutputSchema,
           });
           if (!liveTarget.url) return;
-          const pending = pendingGuestNavigation;
-          if (pending && (pending.epoch !== guestEpoch || !pending.stillAllowed())) {
-            // The guest that asked for the move lost access. Drop it.
-            pendingGuestNavigation = null;
-          } else if (pending) {
-            // The lookup may outlast the guest's access or the share.
-            if (stillAllowed() && shares.has(shareId)) await moveOwnerToNavigation(pending);
-            return;
-          }
           const target = approvedNavigationUrl(previewUrl, liveTarget.url);
-          if (navigation?.url === target.href) return;
-          navigation = {
-            url: target.href,
-            revision: (navigation?.revision ?? 0) + 1,
-          };
+          if (ownerNavigation?.url === target.href) return;
+          navigationRevision += 1;
+          ownerNavigation = { url: target.href, revision: navigationRevision };
         } catch (error) {
           bb.log.debug(`could not synchronize owner navigation: ${String(error)}`);
         }
       };
-      const guestScope = (participantRef: string) => {
-        if (!previewUrl || !navigation) throw new Error("This share has no live Pinpoint capture.");
+      const assertReviewActive = () => {
         if (!shares.has(shareId) || (status.expiresAt !== null && status.expiresAt <= Date.now())) throw new Error("This shared review is no longer active.");
+      };
+      const guestScope = async (participantRef: string) => {
+        const navigation = navigationFor(participantRef);
+        if (!previewUrl || !navigation) throw new Error("This share has no live Pinpoint capture.");
+        assertReviewActive();
+        const pass = await currentPass();
+        // A revoke may land while the pass renews.
+        assertReviewActive();
         const url = new URL(navigation.url);
         url.hash = "";
-        return { isolationVersion: 1 as const, threadId: input.threadId, url: url.href, reviewRef, participantRef };
+        return { isolationVersion: 1 as const, threadId: input.threadId, url: url.href, reviewRef, participantRef, pass };
       };
       const loadGuestRows = async (participantRef: string) => {
         if (!previewUrl) return [];
-        const scope = guestScope(participantRef);
+        const scope = await guestScope(participantRef);
         const result = await bb.sdk.plugins.callRpc({
           pluginId: "pinpoint", method: "listGuest", input: scope, outputSchema: guestListOutputSchema,
         });
@@ -1033,7 +1058,11 @@ export default async function plugin(bb: BbPluginApi) {
           return true;
         });
       };
-
+      if (previewUrl && !restored) {
+        // A new review gets its pass now, so a refused preview fails here, not for guests.
+        await currentPass();
+        assertStillStored();
+      }
 
       const accessCredentials = await server.addShare({
         id: shareId,
@@ -1046,7 +1075,7 @@ export default async function plugin(bb: BbPluginApi) {
         previewUrl,
         getState(participantRef, stillAllowed) {
           return serializeGuest(async () => {
-            await syncOwnerNavigation(stillAllowed);
+            await syncOwnerNavigation();
             const [latestThread, pinpointRows, conversationState] = await Promise.all([
               bb.sdk.threads.get({ threadId: input.threadId }),
               loadGuestRows(participantRef),
@@ -1069,41 +1098,37 @@ export default async function plugin(bb: BbPluginApi) {
               thread: { status: latestThread.status },
               ...conversationState,
               pinpointRows,
-              navigation: navigation ? { ...navigation } : null,
+              navigation: (() => { const own = navigationFor(participantRef); return own ? { ...own } : null; })(),
               proxyError,
             };
           });
         },
-        navigate(url, stillAllowed) {
+        navigate(url, participantRef, stillAllowed) {
+          // A move belongs to the epoch it arrived in.
+          const epoch = guestEpoch;
           return serializeGuest(async () => {
             if (!shares.has(shareId)) {
               throw new Error("This shared review is no longer active.");
             }
-            if (!previewUrl || !navigation) {
+            const current = navigationFor(participantRef);
+            if (!previewUrl || !current) {
               throw new Error("This share has no live Pinpoint capture.");
             }
             const target = approvedNavigationUrl(previewUrl, url);
-            if (navigation.url === target.href) {
-              if (pendingGuestNavigation && stillAllowed()) {
-                // This guest asks for the same move; it now owns it.
-                const request = { epoch: guestEpoch, stillAllowed };
-                pendingGuestNavigation = request;
-                await moveOwnerToNavigation(request);
-              }
-              return navigation;
-            }
             // The wait in the queue may outlast the guest's access.
-            if (!stillAllowed()) throw new GuestAccessEndedError();
+            if (!stillAllowed() || epoch !== guestEpoch) throw new GuestAccessEndedError();
+            if (current.url === target.href) return current;
             proxyError = null;
             proxyErrorExpiresAt = 0;
-            navigation = {
-              url: target.href,
-              revision: navigation.revision + 1,
-            };
-            const request = { epoch: guestEpoch, stillAllowed };
-            pendingGuestNavigation = request;
-            await moveOwnerToNavigation(request);
-            return navigation;
+            navigationRevision += 1;
+            const next = { url: target.href, revision: navigationRevision };
+            // Only this guest's own position changes.
+            guestNavigation.delete(participantRef);
+            guestNavigation.set(participantRef, next);
+            if (guestNavigation.size > MAX_GUEST_POSITIONS) {
+              guestNavigation.delete(guestNavigation.keys().next().value!);
+            }
+            return next;
           });
         },
         loadScreenshot({ id, kind }, participantRef) {
@@ -1115,7 +1140,7 @@ export default async function plugin(bb: BbPluginApi) {
               await bb.sdk.plugins.callRpc({
                 pluginId: "pinpoint",
                 method: "screenshotGuest",
-                input: { ...guestScope(participantRef), id, kind },
+                input: { ...(await guestScope(participantRef)), id, kind },
                 outputSchema: pinpointScreenshotOutputSchema,
               })
             ).shot;
@@ -1123,7 +1148,7 @@ export default async function plugin(bb: BbPluginApi) {
         },
         submitFeedback(feedback, participantRef, stillAllowed) {
           return serializeGuest(async () => {
-            const scope = guestScope(participantRef);
+            const scope = await guestScope(participantRef);
             if (feedback.pinpointIntent) {
               const intent = feedback.pinpointIntent;
               const row = (await loadGuestRows(participantRef)).find((candidate) => candidate.annotation.id === intent.id);
@@ -1135,7 +1160,7 @@ export default async function plugin(bb: BbPluginApi) {
                 pluginId: "pinpoint",
                 method: intent.action === "delete" ? "deleteGuest" : "replyGuest",
                 input: { ...scope, id: intent.id, ...(intent.action === "reply" ? { text: intent.text ?? "" } : {}) },
-                outputSchema: z.object({ ok: z.literal(true) }),
+                outputSchema: pinpointOkOutputSchema,
               });
               return;
             }
@@ -1241,9 +1266,10 @@ export default async function plugin(bb: BbPluginApi) {
       shares.set(shareId, {
         status,
         expiryTimer,
+        reviewRef,
         endGuestActions: () => {
-          pendingGuestNavigation = null;
           guestEpoch += 1;
+          guestNavigation.clear();
         },
       });
       shareIdByThread.set(input.threadId, shareId);
@@ -1258,6 +1284,9 @@ export default async function plugin(bb: BbPluginApi) {
     } catch (error) {
       // Do not leave a tunnel or viewer running for a share that never started.
       if (shareAdded) server.removeShare(shareId);
+      // A new review that never started must not keep its pass. A restored
+      // share keeps its review while its row is stored, so a later restore works.
+      if (reviewRef && (!restored || !storedShare(restored.id))) revokeGuestPass(reviewRef);
       await stopUnusedInfrastructure(input.tunnelMode);
       throw error;
     }

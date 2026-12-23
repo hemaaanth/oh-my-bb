@@ -156,7 +156,8 @@ export interface GuestShareRegistration {
   getState(participantRef: string, stillAllowed: StillAllowed): Promise<GuestState>;
   submitFeedback(input: GuestFeedback, participantRef: string, stillAllowed: StillAllowed): Promise<GuestCaptureResult | void>;
   uploadScreenshot?(input: { token: string; kind: "element" | "viewport"; mime: "image/png" | "image/webp" | "image/jpeg"; screenshot: string }): Promise<void>;
-  navigate?(url: string, stillAllowed: StillAllowed): Promise<GuestNavigation>;
+  /** Moves only this guest's own preview. Other guests and the owner keep theirs. */
+  navigate?(url: string, participantRef: string, stillAllowed: StillAllowed): Promise<GuestNavigation>;
   loadScreenshot?(input: {
     id: string;
     kind: "element" | "viewport";
@@ -781,7 +782,7 @@ export async function createGuestServer(
         }
         const body = navigationBodySchema.parse(await readJson(request));
         if (!stillAllowed()) throw new GuestAccessEndedError();
-        const navigation = await share.navigate(body.url, stillAllowed);
+        const navigation = await share.navigate(body.url, session.participantRef, stillAllowed);
         if (!stillAllowed()) throw new GuestAccessEndedError();
         sendJson(response, 200, { navigation });
         return;

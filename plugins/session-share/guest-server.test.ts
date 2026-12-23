@@ -329,8 +329,10 @@ describe("guest server", () => {
         revision: 1,
       },
     });
+    // The host gets this guest session's own participant, so it moves only this guest.
     expect(navigate).toHaveBeenCalledWith(
       "http://127.0.0.1:3000/settings",
+      expect.stringMatching(/^[0-9a-f]{64}$/),
       expect.any(Function),
     );
 
@@ -536,7 +538,7 @@ describe("guest server", () => {
     // server's own re-check must refuse the response. The host's check before
     // its Pinpoint write is covered in server-persistence.test.ts.
     const feedback = vi.fn(async (_input: unknown, _participant: string, _stillAllowed: () => boolean) => { await held(); });
-    const navigate = vi.fn(async (url: string, _stillAllowed: () => boolean) => { await held(); return { url, revision: 1 }; });
+    const navigate = vi.fn(async (url: string, _participant: string, _stillAllowed: () => boolean) => { await held(); return { url, revision: 1 }; });
     const base = registration({ ...shareStatus("share_race", "review"), expiresAt: null }, feedback);
     const review = { ...shareStatus("share_race", "review"), expiresAt: null };
     await server.addShare({
@@ -575,7 +577,7 @@ describe("guest server", () => {
     expect(responses.map((response) => response.status)).toEqual([401, 401, 401, 401, 401]);
     // The host gets a live check it can run before each queued write.
     expect(feedback.mock.calls.at(-1)![2]()).toBe(false);
-    expect(navigate.mock.calls.at(-1)![1]()).toBe(false);
+    expect(navigate.mock.calls.at(-1)![2]()).toBe(false);
     expect(await Promise.all(responses.map((response) => response.text()))).not.toContainEqual(expect.stringContaining("private preview"));
 
     // Revoke while every read waits.
