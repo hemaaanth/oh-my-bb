@@ -210,6 +210,45 @@ describe("Session Share modal", () => {
     expect(slot.getByText("Ana")).toBeTruthy();
   });
 
+  it("keeps a guest's link that was added while another guest's removal ran", async () => {
+    let guests: Array<{ id: string; name: string; role: "viewer"; createdAt: number; redeemedAt: number | null }> = [];
+    const addGuest = vi.fn((input: unknown) => {
+      const { name } = rpcContract.addGuest.input.parse(input);
+      const guest = { id: `guest-${name}`, name, role: "viewer" as const, createdAt: 1, redeemedAt: null };
+      guests = [...guests, guest];
+      return { guest, link: `https://share.example.test/session#invite=${name}-LINK` };
+    });
+    const removal = Promise.withResolvers<void>();
+    const removeGuest = vi.fn(async (input: unknown) => {
+      const { guestId } = rpcContract.removeGuest.input.parse(input);
+      await removal.promise;
+      guests = guests.filter(guest => guest.id !== guestId);
+      return { removed: true };
+    });
+    const { app, slot } = await mount({
+      status: () => ({ ...configuration, share: makeShare() }),
+      guests: () => ({ guests }),
+      addGuest,
+      removeGuest,
+      audit: () => ({ rows: [] }),
+    });
+    await openSharing(app);
+    const addNamed = async (name: string) => {
+      fireEvent.change(slot.getByRole("textbox", { name: "Guest name" }), { target: { value: name } });
+      fireEvent.click(slot.getByRole("button", { name: "Add" }));
+      await advance();
+    };
+    await addNamed("Ana");
+    fireEvent.click(slot.getByRole("button", { name: "Remove Ana" }));
+    await advance();
+    await addNamed("Ben");
+    expect(slot.getByText("https://share.example.test/session#invite=Ben-LINK")).toBeTruthy();
+    removal.resolve();
+    await advance();
+    expect(removeGuest).toHaveBeenCalledWith({ shareId: "share-1", guestId: "guest-Ana" });
+    expect(slot.getByText("https://share.example.test/session#invite=Ben-LINK")).toBeTruthy();
+  });
+
   it("keeps a new guest's link when another guest with the same name is removed", async () => {
     let guests: Array<{ id: string; name: string; role: "viewer"; createdAt: number; redeemedAt: number | null }> = [{ id: "guest-old", name: "Sam", role: "viewer", createdAt: 1, redeemedAt: 2 }];
     const addGuest = vi.fn(() => {

@@ -268,7 +268,8 @@ function GuestsSection({
     announce("");
     try {
       const result = await rpc.call("removeGuest", { shareId, guestId: guest.id });
-      if (shownLink?.guestId === guest.id) setShownLink(null);
+      // Another guest may have been added while this ran. Keep their link.
+      setShownLink((shown) => (shown?.guestId === guest.id ? null : shown));
       announce(result.warning ?? (result.removed ? `${guest.name} removed. Their access ended.` : `${guest.name} was already removed.`), Boolean(result.warning));
       await load();
     } catch (error) {

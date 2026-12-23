@@ -716,6 +716,9 @@ export async function createGuestServer(
       }
       if (request.method === "POST" && route.startsWith("api/")) {
         if (!request.headers["content-type"]?.toLowerCase().startsWith("application/json")) {
+          if (route === "api/redeem") {
+            audit(shareId, { event: "redeem_refused", guestId: null, guestName: null, reason: "not JSON" });
+          }
           sendJson(response, 415, { error: "Guest actions require JSON." });
           return;
         }
