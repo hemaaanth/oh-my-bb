@@ -14,7 +14,11 @@ export interface GuestPermissions {
 export const guestActorSchema = guestReviewSchema.omit({ pendingOwnerDispatch: true });
 export type GuestActor = z.infer<typeof guestActorSchema>;
 // Secret from `issueGuestPass`. Every guest call needs one.
-const guestPassSchema = z.string().min(1).max(256);
+export const guestPassSchema = z.string().min(1).max(256);
+/** The pass fields of a guest call that acts for a review but not for one guest. */
+export const guestPassScopeShape = {
+  threadId: z.string().min(1), reviewRef: guestActorSchema.shape.reviewRef, pass: guestPassSchema,
+};
 export const guestReviewScopeSchema = guestActorSchema.extend({
   isolationVersion: z.literal(GUEST_PREVIEW_ISOLATION_VERSION),
   threadId: z.string().min(1), url: z.string().url(), pass: guestPassSchema,

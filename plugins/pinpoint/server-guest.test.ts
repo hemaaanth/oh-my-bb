@@ -1,6 +1,6 @@
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import plugin, { rpcContract } from "./server";
+import plugin, { guestRpcContract, rpcContract } from "./server";
 import { GuestScreenshotGrants } from "./lib/guest-screenshots";
 import { SCREENSHOT_UPLOAD_WINDOW_MS } from "./lib/store";
 import type { GuestFeedback } from "./lib/guest-review";
@@ -11,7 +11,8 @@ const capture = { ...scope, comment: "Synthetic guest-only feedback", clientId: 
 const disposals: Array<() => Promise<void>> = [];
 afterEach(async () => { vi.restoreAllMocks(); for (const dispose of disposals.splice(0)) await dispose(); });
 const sessionShare = { experimental_caller: { kind: "plugin", pluginId: "session-share" } } as const;
-const guestMethods = new Set(["captureGuest", "listGuest", "replyGuest", "deleteGuest", "screenshotGuest", "uploadGuestScreenshot", "issueGuestPass", "revokeGuestPass"]);
+const guestMethods = new Set([...Object.keys(guestRpcContract), "issueGuestPass", "revokeGuestPass"]);
+const uploadScope = (reviewRef: string = scope.reviewRef) => ({ threadId: scope.threadId, url: scope.url, reviewRef });
 async function host(get = async () => ({ projectId: "project-test", environmentId: null })) {
   const send = vi.fn(async () => ({}));
   const integration = vi.fn(async () => { throw new Error("No optional integration is installed in this fixture"); });
@@ -27,13 +28,14 @@ async function host(get = async () => ({ projectId: "project-test", environmentI
   // Tests that check passless refusal call `raw` instead.
   const passes = new Map<string, string>();
   const withPass = async (method: string, input: unknown) => {
-    const call = input as { threadId?: string; url?: string; reviewRef?: string; pass?: string };
+    const call = input as { threadId?: string; url?: string; targetUrl?: string; reviewRef?: string; pass?: string };
+    const url = call?.url ?? call?.targetUrl;
     if (!guestMethods.has(method) || method === "issueGuestPass" || method === "revokeGuestPass" ||
-        !call || typeof call !== "object" || "pass" in call || !call.reviewRef || !call.url || !call.threadId) return input;
+        !call || typeof call !== "object" || "pass" in call || !call.reviewRef || !url || !call.threadId) return input;
     let pass = passes.get(call.reviewRef);
     if (!pass) {
       pass = rpcContract.issueGuestPass.output.parse(await raw("issueGuestPass", {
-        threadId: call.threadId, previewOrigin: new URL(call.url).origin, reviewRef: call.reviewRef,
+        threadId: call.threadId, previewOrigin: new URL(url).origin, reviewRef: call.reviewRef,
       }, sessionShare)).pass;
       passes.set(call.reviewRef, pass);
     }
@@ -126,7 +128,7 @@ describe("guest feedback execution boundary", () => {
     expect((await h.guestRows({ participantRef: "someone-else" }))[0]!.guestCanDelete).toBe(false);
     await h.behavior.callRpc("deleteGuest", { ...scope, id });
     expect(await h.rows()).toEqual([]);
-    await expect(h.behavior.callRpc("uploadGuestScreenshot", { isolationVersion: 1, token: receipt.screenshotUpload!.token, kind: "element", mime: "image/png", screenshot: "dGVzdA==" })).rejects.toThrow();
+    await expect(h.behavior.callRpc("uploadGuestScreenshot", { ...uploadScope(), isolationVersion: 1, token: receipt.screenshotUpload!.token, kind: "element", mime: "image/png", screenshot: "dGVzdA==" })).rejects.toThrow();
     expect(h.send).not.toHaveBeenCalled();
   });
 
@@ -135,7 +137,7 @@ describe("guest feedback execution boundary", () => {
     await h.behavior.callRpc("captureGuest", capture);
     const next = rpcContract.captureGuest.output.parse(await h.behavior.callRpc("captureGuest", capture));
     expect(next.captureId).not.toBe(capture.clientId);
-    const upload = { isolationVersion: 1, token: next.screenshotUpload!.token, kind: "element", mime: "image/png", screenshot: "dGVzdA==" };
+    const upload = { ...uploadScope(), isolationVersion: 1, token: next.screenshotUpload!.token, kind: "element", mime: "image/png", screenshot: "dGVzdA==" };
     await expect(h.behavior.callRpc("uploadGuestScreenshot", { ...upload, token: "unknown" })).rejects.toThrow();
     await expect(h.behavior.callRpc("uploadGuestScreenshot", { ...upload, id: capture.clientId })).rejects.toThrow();
     await h.behavior.callRpc("uploadGuestScreenshot", upload);
@@ -265,7 +267,7 @@ describe("guest caller and pass boundary", () => {
     ["captureGuest", { ...capture, ...pass }], ["listGuest", { ...scope, ...pass }], ["replyGuest", { ...scope, ...pass, id, text: "Guest reply" }],
     ["deleteGuest", { ...scope, ...pass, id }], ["screenshotGuest", { ...scope, ...pass, id, kind: "element" }],
     ["issueGuestPass", { threadId: scope.threadId, previewOrigin: origin }], ["revokeGuestPass", { reviewRef: scope.reviewRef }],
-    ["uploadGuestScreenshot", { isolationVersion: 1, token: "unknown", kind: "element", mime: "image/png", screenshot: "dGVzdA==" }],
+    ["uploadGuestScreenshot", { ...uploadScope(), ...pass, isolationVersion: 1, token: "unknown", kind: "element", mime: "image/png", screenshot: "dGVzdA==" }],
   ] as const;
   const issue = async (h: Awaited<ReturnType<typeof host>>, extra = {}) =>
     rpcContract.issueGuestPass.output.parse(await h.behavior.callRpc("issueGuestPass", { threadId: scope.threadId, previewOrigin: origin, ...extra }));
@@ -322,7 +324,7 @@ describe("guest caller and pass boundary", () => {
       if (!("reviewRef" in input)) continue;
       await expect(h.behavior.callRpc(method, { ...input, ...current }), method).rejects.toMatchObject({ code: "forbidden" });
     }
-    await expect(h.behavior.callRpc("uploadGuestScreenshot", { isolationVersion: 1, token: receipt.screenshotUpload!.token, kind: "element", mime: "image/png", screenshot: "dGVzdA==" })).rejects.toThrow();
+    await expect(h.behavior.callRpc("uploadGuestScreenshot", { ...uploadScope(first.reviewRef), isolationVersion: 1, token: receipt.screenshotUpload!.token, kind: "element", mime: "image/png", screenshot: "dGVzdA==" })).rejects.toThrow();
     expect((await h.rows())[0]!.annotation.id).toBe(receipt.captureId);
   });
 
@@ -372,7 +374,7 @@ describe("guest caller and pass boundary", () => {
     expect(ownerRow.annotation.thread[0]).toMatchObject({ guest: true, guestReviewRef: a.reviewRef });
   });
 
-  const shot = (token: string) => ({ isolationVersion: 1, token, kind: "element", mime: "image/png", screenshot: "dGVzdA==" });
+  const shot = (token: string, reviewRef?: string) => ({ ...uploadScope(reviewRef), isolationVersion: 1, token, kind: "element", mime: "image/png", screenshot: "dGVzdA==" });
   const later = (ms: number) => { const now = Date.now(); vi.spyOn(Date, "now").mockReturnValue(now + ms); };
 
   it("keeps a review bound to its first thread and preview origin after its pass expires", async () => {
@@ -438,12 +440,12 @@ describe("guest caller and pass boundary", () => {
       const receipt = rpcContract.captureGuest.output.parse(await h.behavior.callRpc("captureGuest", { ...capture, ...mine, clientId: `pp_${end}shot` }));
       if (end === "revoke") await h.behavior.callRpc("revokeGuestPass", { reviewRef: a.reviewRef });
       else await issue(h, { reviewRef: a.reviewRef });
-      await expect(h.behavior.callRpc("uploadGuestScreenshot", shot(receipt.screenshotUpload!.token)), end).rejects.toMatchObject({ code: "forbidden" });
+      await expect(h.behavior.callRpc("uploadGuestScreenshot", shot(receipt.screenshotUpload!.token, a.reviewRef)), end).rejects.toMatchObject({ code: "forbidden" });
       expect((await h.rows()).find((row) => row.annotation.id === receipt.captureId)!.screenshots).toEqual([]);
     }
     const current = await issue(h);
     const receipt = rpcContract.captureGuest.output.parse(await h.behavior.callRpc("captureGuest", { ...capture, reviewRef: current.reviewRef, pass: current.pass, clientId: "pp_currentshot" }));
-    await expect(h.behavior.callRpc("uploadGuestScreenshot", shot(receipt.screenshotUpload!.token))).resolves.toEqual({ ok: true });
+    await expect(h.behavior.callRpc("uploadGuestScreenshot", shot(receipt.screenshotUpload!.token, current.reviewRef))).resolves.toEqual({ ok: true });
   });
 
   it("writes no row and no receipt when the pass is revoked while capture waits", async () => {
@@ -466,7 +468,8 @@ describe("guest caller and pass boundary", () => {
 
   it("refuses a pass for BB's own origins", async () => {
     const h = await host();
-    for (const previewOrigin of ["http://127.0.0.1:38886", "https://bb.example.test"]) {
+    // Trailing dots name the same host, so a trailing-dot copy of BB's app URL is BB too.
+    for (const previewOrigin of ["http://127.0.0.1:38886", "https://bb.example.test", "https://bb.example.test.", "https://bb.example.test.."]) {
       await expect(issue(h, { previewOrigin }), previewOrigin).rejects.toMatchObject({ code: "forbidden" });
     }
     await expect(issue(h, { previewOrigin: "http://127.0.0.1:5173" })).resolves.toMatchObject({ reviewRef: expect.any(String) });
@@ -478,7 +481,9 @@ describe("guest caller and pass boundary", () => {
       "http://localhost:38886", "https://localhost:38886", "http://app.localhost:38886", "http://127.0.0.2:38886",
       "http://127.255.255.254:38886", "http://0.0.0.0:38886", "http://0.1.2.3:38886", "http://[::1]:38886", "http://[::]:38886",
       "http://[::ffff:7f00:1]:38886", "http://[::ffff:0:0]:38886", "http://[::7f00:2]:38886", "http://[64:ff9b::7f00:1]:38886",
-      "https://owner--38886.getbb.app",
+      "https://owner--38886.getbb.app", "https://owner--38886.getbb.app.", "http://localhost.:38886", "http://localhost..:38886",
+      "http://localhost.localdomain:38886", "http://localhost6:38886", "http://localhost6.localdomain6:38886",
+      "http://ip6-localhost:38886", "http://ip6-loopback:38886", "http://[::ffff:0:7f00:1]:38886", "http://[64:ff9b:1::7f00:1]:38886",
     ];
     for (const previewOrigin of aliases) {
       // Each test origin must already be in WHATWG canonical form, or the origin check refuses it first.

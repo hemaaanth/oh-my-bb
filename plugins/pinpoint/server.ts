@@ -25,11 +25,11 @@ import {
 import {
   guestCaptureInputSchema, guestCaptureReceiptSchema, guestReviewScopeSchema,
   guestRowInputSchema, guestRowSchema, preparedGuestResourceSchema, publicGuestAnnotationSchema,
-  guestFeedbackSchema, guestActorSchema, type GuestFeedback,
+  guestFeedbackSchema, guestActorSchema, guestPassScopeShape, type GuestFeedback,
   type GuestActor, type GuestReviewScope, type GuestRow,
 } from "./lib/guest-review";
 import { GuestScreenshotGrants } from "./lib/guest-screenshots";
-import { assertNotBbServer, forbidden, guestPasses, requireGuestCaller } from "./lib/guest-pass";
+import { assertNotBbServer, assertResolvesAwayFromBb, forbidden, guestPasses, requireGuestCaller } from "./lib/guest-pass";
 
 import {
   AFS_VERSION,
@@ -342,6 +342,63 @@ const integrationSchema = z.object({
   providerUsage: z.boolean().default(false),
 });
 
+/**
+ * Every call made for a review guest. Each one comes from Session Share and
+ * carries the review's live pass. Add a new guest call here, never to the
+ * owner contract below; server-guest-pass.test.ts walks this whole list.
+ */
+export const guestRpcContract = defineRpcContract({
+  captureGuest: { input: guestCaptureInputSchema, output: guestCaptureReceiptSchema },
+  listGuest: { input: guestReviewScopeSchema, output: z.object({ rows: z.array(guestRowSchema) }) },
+  replyGuest: {
+    input: guestRowInputSchema.extend({ text: z.string().trim().min(1).max(4_000) }).strict(),
+    output: z.object({ ok: z.literal(true) }),
+  },
+  deleteGuest: { input: guestRowInputSchema, output: z.object({ ok: z.literal(true) }) },
+  screenshotGuest: {
+    input: guestRowInputSchema.extend({ kind: z.enum(screenshotKinds) }).strict(),
+    output: z.object({ shot: z.object({ mime: z.string(), data: z.string() }).nullable() }),
+  },
+  uploadGuestScreenshot: {
+    input: z.object({
+      ...guestPassScopeShape, url: z.string().url(),
+      isolationVersion: z.literal(GUEST_PREVIEW_ISOLATION_VERSION),
+      token: z.string().min(1), kind: z.enum(screenshotKinds),
+      mime: z.enum(["image/webp", "image/png", "image/jpeg"]),
+      screenshot: z.string().min(1).max(SCREENSHOT_MAX_BASE64_CHARS),
+    }).strict(),
+    output: z.object({ ok: z.literal(true) }),
+  },
+  // The pass is checked against `targetUrl`'s origin.
+  prepareGuestPickerLibrary: {
+    input: z.object({
+      ...guestPassScopeShape,
+      isolationVersion: z.literal(GUEST_PREVIEW_ISOLATION_VERSION),
+      targetUrl: z.string().url(), proxyBase: z.string().url(),
+    }).strict(),
+    output: preparedGuestResourceSchema,
+  },
+  prepareGuestProxy: {
+    input: z.object({
+      ...guestPassScopeShape,
+      isolationVersion: z.literal(GUEST_PREVIEW_ISOLATION_VERSION),
+      targetUrl: z.string().url(),
+      proxyBase: z.string().url(),
+      contentType: z.string(),
+      bodyBase64: z.string(),
+    }).strict(),
+    output: preparedGuestResourceSchema,
+  },
+  publicReviewController: {
+    input: z.object({ ...guestPassScopeShape, url: z.string().url() }).strict(),
+    output: z.object({ script: z.string() }),
+  },
+  publicReviewStyles: {
+    input: z.object({ ...guestPassScopeShape, url: z.string().url() }).strict(),
+    output: z.object({ css: z.string() }),
+  },
+});
+
 export const rpcContract = defineRpcContract({
   // Session Share only. `reviewRef` renews an existing review instead of starting a new one.
   issueGuestPass: {
@@ -355,36 +412,10 @@ export const rpcContract = defineRpcContract({
     input: guestActorSchema.pick({ reviewRef: true }).strict(),
     output: z.object({ ok: z.literal(true) }),
   },
-  captureGuest: { input: guestCaptureInputSchema, output: guestCaptureReceiptSchema },
-  listGuest: { input: guestReviewScopeSchema, output: z.object({ rows: z.array(guestRowSchema) }) },
+  ...guestRpcContract,
   approveGuestFeedback: {
     input: guestFeedbackSchema.extend({ id: z.string() }).strict(),
     output: z.object({ row: rowSchema, warning: z.string().optional() }),
-  },
-  replyGuest: {
-    input: guestRowInputSchema.extend({ text: z.string().trim().min(1).max(4_000) }).strict(),
-    output: z.object({ ok: z.literal(true) }),
-  },
-  deleteGuest: { input: guestRowInputSchema, output: z.object({ ok: z.literal(true) }) },
-  screenshotGuest: {
-    input: guestRowInputSchema.extend({ kind: z.enum(screenshotKinds) }).strict(),
-    output: z.object({ shot: z.object({ mime: z.string(), data: z.string() }).nullable() }),
-  },
-  uploadGuestScreenshot: {
-    input: z.object({
-      isolationVersion: z.literal(GUEST_PREVIEW_ISOLATION_VERSION),
-      token: z.string().min(1), kind: z.enum(screenshotKinds),
-      mime: z.enum(["image/webp", "image/png", "image/jpeg"]),
-      screenshot: z.string().min(1).max(SCREENSHOT_MAX_BASE64_CHARS),
-    }).strict(),
-    output: z.object({ ok: z.literal(true) }),
-  },
-  prepareGuestPickerLibrary: {
-    input: z.object({
-      isolationVersion: z.literal(GUEST_PREVIEW_ISOLATION_VERSION),
-      targetUrl: z.string().url(), proxyBase: z.string().url(),
-    }).strict(),
-    output: preparedGuestResourceSchema,
   },
   uploadScreenshot: {
     input: z.object({
@@ -476,27 +507,6 @@ export const rpcContract = defineRpcContract({
   remove: {
     input: z.object({ id: z.string() }).strict(),
     output: z.object({ ok: z.boolean() }),
-  },
-  // Screenshot pixels for the panel thumbnail (base64; null when absent).
-  prepareGuestProxy: {
-    input: z
-      .object({
-        isolationVersion: z.literal(GUEST_PREVIEW_ISOLATION_VERSION),
-        targetUrl: z.string().url(),
-        proxyBase: z.string().url(),
-        contentType: z.string(),
-        bodyBase64: z.string(),
-      })
-      .strict(),
-    output: preparedGuestResourceSchema,
-  },
-  publicReviewController: {
-    input: z.null(),
-    output: z.object({ script: z.string() }),
-  },
-  publicReviewStyles: {
-    input: z.null(),
-    output: z.object({ css: z.string() }),
   },
   screenshot: {
     input: z
@@ -2360,6 +2370,8 @@ export default async function plugin(bb: BbPluginApi) {
     const protectedOrigins = new Set([base.origin, ...bbOrigins()]);
     assertPreviewUrl(target, target.origin);
     assertPreviewUrl(base, base.origin);
+    // The pass already binds the target to the issued, checked origin. Check the spelling again here.
+    assertNotBbServer(target.href, [...bbOrigins()]);
     if (protectedOrigins.has(target.origin) || base.search || base.hash || /[;'"\s]/.test(base.href) ||
         !/\/[a-z0-9_-]{32,}$/i.test(base.pathname)) {
       throw new Error("Guest previews require a separate origin and a scoped capability URL.");
@@ -2384,11 +2396,12 @@ export default async function plugin(bb: BbPluginApi) {
   // RPC (frontend data plane)
   // -------------------------------------------------------------------------
   bb.rpc.register(rpcContract, {
-    issueGuestPass(input, context) {
+    async issueGuestPass(input, context) {
       requireGuestCaller(context);
       assertPreviewUrl(new URL(input.previewOrigin), input.previewOrigin);
-      // Also refuses loopback aliases of BB's port, such as localhost, 127.0.0.2 or [::1].
-      assertNotBbServer(input.previewOrigin, [...bbOrigins()]);
+      // Also refuses loopback aliases of BB's port, such as localhost, 127.0.0.2,
+      // [::1] or a trailing-dot copy, and names that resolve to loopback on BB's port.
+      await assertResolvesAwayFromBb(input.previewOrigin, [...bbOrigins()]);
       return passes.issue(input);
     },
     revokeGuestPass({ reviewRef }, context) {
@@ -2500,9 +2513,13 @@ export default async function plugin(bb: BbPluginApi) {
       return { shot: annotationFor(row).kind === "text-edit" ? null : getScreenshot(db, row.id, input.kind) };
     },
     uploadGuestScreenshot(input, context) {
-      requireGuestCaller(context);
+      passes.check(context, input);
       const grant = guestScreenshots.get(input.token);
       if (!grant) throw new Error("Screenshot capture expired.");
+      // A receipt from another review cannot be spent with this review's pass.
+      if (grant.reviewRef !== input.reviewRef || grant.threadId !== input.threadId) {
+        throw forbidden("Screenshot capture is no longer available.");
+      }
       // The receipt dies with the pass that issued it: expiry, renewal and revocation all end it.
       if (!passes.holds(grant.ticket)) {
         guestScreenshots.revoke(grant.annotationId);
@@ -2522,7 +2539,7 @@ export default async function plugin(bb: BbPluginApi) {
       return { ok: true as const };
     },
     prepareGuestPickerLibrary(input, context) {
-      requireGuestCaller(context);
+      passes.check(context, { ...input, url: input.targetUrl });
       if (!SNAPDOM_SOURCE) throw new Error("The installed screenshot library is unavailable.");
       return prepareGuestResource({
         ...input, contentType: "text/javascript; charset=utf-8",
@@ -2593,15 +2610,15 @@ export default async function plugin(bb: BbPluginApi) {
       });
     },
     prepareGuestProxy(input, context) {
-      requireGuestCaller(context);
+      passes.check(context, { ...input, url: input.targetUrl });
       return prepareGuestResource(input);
     },
-    publicReviewController(_input, context) {
-      requireGuestCaller(context);
+    publicReviewController(input, context) {
+      passes.check(context, input);
       return { script: PUBLIC_REVIEW_CLIENT_JS };
     },
-    publicReviewStyles(_input, context) {
-      requireGuestCaller(context);
+    publicReviewStyles(input, context) {
+      passes.check(context, input);
       return { css: loadPublicReviewStyles() };
     },
     capture(input) { return createCapture(input); },

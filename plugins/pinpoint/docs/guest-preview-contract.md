@@ -17,12 +17,17 @@ Call `prepareGuestProxy` with:
 ```ts
 {
   isolationVersion: 1,
+  threadId: "<thread>",
+  reviewRef: "<review>",
+  pass: "<pass from issueGuestPass>",
   targetUrl: "https://preview.example.test/account",
   proxyBase: "https://review.example.test/preview/<random-capability>",
   contentType: "text/html",
   bodyBase64: "..."
 }
 ```
+
+The pass must be live and bound to that thread and review. Its preview origin must equal `targetUrl`'s origin. `targetUrl` must not name the BB server or one of its loopback aliases.
 
 `proxyBase` is an absolute capability **path prefix**, not an arbitrary `?u=` forwarding endpoint. Its final path component must have at least 32 URL-safe characters. The consumer must generate it cryptographically; accepting a suitably shaped string does not prove entropy or scope. The target and review origins must differ. Do not include query strings, fragments, credentials, or CSP syntax in the capability prefix.
 
@@ -45,7 +50,7 @@ The consumer owns and must enforce these rules before fetching anything:
 3. Decode only a path and query relative to the bound app origin. Validate every redirect hop before following it. Reject other schemes, embedded credentials, origin changes, and known BB origins or its server port. Never create a generic BB/network/RPC proxy.
 4. Never forward BB or guest browser cookies, Authorization, or host plugin credentials to an app. Do not pass plugin HTTP tokens into reviewed content. Protected Connect authentication is not restored by forwarding a BB session.
 5. Apply response size and timeout bounds. Pinpoint's owner bridge limits each resource to 32 MiB and direct fetches to 15 seconds.
-6. Serve the screenshot library at `<proxyBase>/.pinpoint/picker-lib.js`. Call authenticated `prepareGuestPickerLibrary({ isolationVersion: 1, targetUrl, proxyBase })` for the fixed installed library and its safety headers. Copy those headers too. There is no arbitrary path or body input and no BB HTTP credential forwarding.
+6. Serve the screenshot library at `<proxyBase>/.pinpoint/picker-lib.js`. Call authenticated `prepareGuestPickerLibrary({ isolationVersion: 1, threadId, reviewRef, pass, targetUrl, proxyBase })` for the fixed installed library and its safety headers. Copy those headers too. There is no arbitrary path or body input and no BB HTTP credential forwarding.
 7. Preserve path-based URLs for relative modules and assets. Prepared HTML and JavaScript handle static imports, runtime imports, import maps, fetch, images, CSS, and virtual SPA history. Undeclared third-party origins, write APIs, HMR, and login flows are outside this GET bridge.
 
 App-driven pushState/replaceState and Back/Forward keep a per-entry virtual target. Pinpoint restores that target and base URL before app popstate listeners, while history.state and popstate.state expose the original app state only. Picker protocol 6 reloads stale parked previews; isolation contract version remains 1.
@@ -72,13 +77,13 @@ The consumer's state and mutation endpoints must authenticate the guest, enforce
 
 ### Guest RPCs
 
-Only Session Share may call guest RPCs. Pinpoint reads the server-verified `experimental_caller` and refuses every other caller with `forbidden`, including the BB app, CLI, agents and other plugins. This also covers the guest page resources: `prepareGuestProxy`, `prepareGuestPickerLibrary`, `publicReviewController` and `publicReviewStyles`. They hold no review state, but only Session Share serves guest pages, so no other caller needs them. Owner RPCs are unchanged.
+Only Session Share may call guest RPCs. Pinpoint reads the server-verified `experimental_caller` and refuses every other caller with `forbidden`, including the BB app, CLI, agents and other plugins. This also covers the guest page resources: `prepareGuestProxy`, `prepareGuestPickerLibrary`, `publicReviewController` and `publicReviewStyles`. They hold no review state, but only Session Share serves guest pages, so no other caller needs them. They also need a live pass for the review: `prepareGuestProxy` and `prepareGuestPickerLibrary` take `{ threadId, reviewRef, pass }` beside their own fields, and `publicReviewController` and `publicReviewStyles` take `{ threadId, reviewRef, pass, url }`. Owner RPCs are unchanged.
 
 All calls require `isolationVersion: 1`. `scope` below means `{ isolationVersion: 1, threadId, url, reviewRef, participantRef, pass }`. `pass` is required.
 
 | Pass RPC | Input and result |
 | --- | --- |
-| `issueGuestPass` | `{ threadId, previewOrigin, reviewRef? }`; returns `{ reviewRef, pass, expiresAt }`. Without `reviewRef` it starts a new review. With one it renews that review and replaces its old pass. `previewOrigin` must be a bare `http(s)` origin and must not be a BB origin (the loopback server or the app URL). It also must not be a loopback alias of a loopback BB port: `localhost`, `*.localhost`, `127.0.0.0/8`, `0.0.0.0/8`, `[::1]`, `[::]`, IPv4-mapped and NAT64 forms of those, or a BB Connect share (`*--<port>.getbb.app`) of that port. Other local ports stay allowed. Refuses a revoked review, another thread, another preview origin, or a new pass when 256 passes are already active. |
+| `issueGuestPass` | `{ threadId, previewOrigin, reviewRef? }`; returns `{ reviewRef, pass, expiresAt }`. Without `reviewRef` it starts a new review. With one it renews that review and replaces its old pass. `previewOrigin` must be a bare `http(s)` origin and must not be a BB origin (the loopback server or the app URL). It also must not be a loopback alias of a loopback BB port: `localhost`, `*.localhost`, `127.0.0.0/8`, `0.0.0.0/8`, `[::1]`, `[::]`, IPv4-mapped, SIIT (`::ffff:0:0:0/96`), NAT64 (`64:ff9b::/96`) and local NAT64 (`64:ff9b:1::/48`) forms of those, hosts-file names (`localhost.localdomain`, `localhost6`, `localhost6.localdomain6`, `ip6-localhost`, `ip6-loopback`), or a BB Connect share (`*--<port>.getbb.app`) of that port. Host names are lowercased and trailing dots are removed before every check. On BB's port, Pinpoint also resolves the name and refuses it when any address is loopback or unspecified, or when it does not resolve. Other local ports stay allowed. Refuses a revoked review, another thread, another preview origin, or a new pass when 256 passes are already active. |
 | `revokeGuestPass` | `{ reviewRef }`; returns `{ ok: true }`. Deletes the pass and marks the review revoked for good. Works for a review that never had a pass. |
 
 A pass is 32 random bytes. Pinpoint stores only its SHA-256 hash. It lasts one hour. Keep it on the Session Share server; never send it to the guest browser. A wrong, expired, replaced or revoked pass, or one used for another thread, origin or review, is refused with `forbidden`.
@@ -98,7 +103,7 @@ A review sees owner rows and its own guest rows. It cannot list, reply to, delet
 | `replyGuest` | Scope plus `{ id, text }`; appends a guest reply without reopening or sending. |
 | `deleteGuest` | Scope plus `{ id }`; deletes only the originating participant's own open capture still awaiting owner adoption. No cancellation message. |
 | `screenshotGuest` | Scope plus `{ id, kind }`; returns `{ shot: { mime, data } \| null }`. |
-| `uploadGuestScreenshot` | `{ isolationVersion: 1, token, kind, mime, screenshot }`; no caller-selected row/thread/page. |
+| `uploadGuestScreenshot` | `{ isolationVersion: 1, threadId, reviewRef, pass, url, token, kind, mime, screenshot }`; the receipt token picks the row. The pass must be the one that issued the receipt. |
 
 Captures and replies wait in the owner's **Guest feedback** view. Global auto-dispatch, enabled review sharing and optional integration toggles do not authorize guest execution. Held captures are absent from agent tools/CLI and delivery. Pending guest replies are withheld from agent projections and messages, including a reply arriving during owner routing. Each later guest reply returns to Guest feedback, even on completed work. The guest cannot approve processing, complete work, or authorize learning.
 

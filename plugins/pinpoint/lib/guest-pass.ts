@@ -1,9 +1,13 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { lookup } from "node:dns/promises";
 import type DatabaseNamespace from "better-sqlite3";
 import {
   experimental_PluginRpcRefusal,
   type ExperimentalPluginRpcHandlerContext,
 } from "@get-bb/plugin-sdk";
+import {
+  connectSharePort, effectivePort, isIpLiteral, isLoopbackHost, normalizeHostname, normalizedOrigin,
+} from "./host-names";
 
 type Database = DatabaseNamespace.Database;
 
@@ -52,66 +56,64 @@ export function requireGuestCaller(context: ExperimentalPluginRpcHandlerContext 
   }
 }
 
-/** IPv6 text (no brackets) as eight 16-bit groups, or null. */
-function ipv6Groups(text: string): number[] | null {
-  const [head, tail, extra] = text.split("::");
-  if (extra !== undefined) return null;
-  const parse = (part: string | undefined) => (part ? part.split(":") : []).map((group) => {
-    if (!/^[0-9a-f]{1,4}$/i.test(group)) return Number.NaN;
-    return Number.parseInt(group, 16);
-  });
-  const left = parse(head);
-  const right = parse(tail);
-  const missing = 8 - left.length - right.length;
-  if (tail === undefined ? missing !== 0 : missing < 1) return null;
-  const groups = [...left, ...Array<number>(tail === undefined ? 0 : missing).fill(0), ...right];
-  return groups.some(Number.isNaN) ? null : groups;
-}
-
-/**
- * True for every name of this machine: localhost, *.localhost, 127.0.0.0/8,
- * 0.0.0.0/8, [::], [::1], and IPv4-mapped, -compatible or NAT64 forms of those.
- * Takes a WHATWG URL hostname, which already folds decimal, octal and hex IPv4.
- */
-export function isLoopbackHost(hostname: string): boolean {
-  const host = hostname.toLowerCase().replace(/\.$/, "");
-  if (host === "localhost" || host.endsWith(".localhost")) return true;
-  const ipv4 = host.match(/^(\d+)\.\d+\.\d+\.\d+$/);
-  if (ipv4) return ipv4[1] === "127" || ipv4[1] === "0";
-  if (!host.startsWith("[") || !host.endsWith("]")) return false;
-  const groups = ipv6Groups(host.slice(1, -1));
-  if (!groups) return false;
-  const [a, b, c, d, e, f, g, h] = groups as [number, number, number, number, number, number, number, number];
-  const firstOctet = g >> 8;
-  const zeroPrefix = a === 0 && b === 0 && c === 0 && d === 0 && e === 0;
-  if (zeroPrefix && f === 0 && g === 0 && (h === 0 || h === 1)) return true;
-  const embeds = (zeroPrefix && (f === 0 || f === 0xffff)) ||
-    (a === 0x64 && b === 0xff9b && c === 0 && d === 0 && e === 0 && f === 0);
-  return embeds && (firstOctet === 127 || firstOctet === 0);
-}
-
 /** The local port a URL reaches on this machine, or null when it is not a loopback name. */
 function localPort(url: URL): string | null {
-  const connectPort = url.hostname.match(/^[a-z0-9-]+--([1-9]\d{0,4})\.getbb\.app$/i)?.[1];
+  const connectPort = connectSharePort(url.hostname);
   if (connectPort) return connectPort;
   if (!isLoopbackHost(url.hostname)) return null;
-  return url.port || (url.protocol === "https:" ? "443" : "80");
+  return effectivePort(url);
+}
+
+/** Resolves a host name to every address it has. Injected in tests. */
+export type HostResolver = (hostname: string) => Promise<readonly string[]>;
+export const systemResolver: HostResolver = async (hostname) =>
+  (await lookup(hostname, { all: true, verbatim: true })).map((entry) => entry.address);
+
+/** BB's local ports: every BB URL that is a loopback name or a BB Connect share. */
+function bbLocalPorts(bbUrls: readonly string[]): Set<string> {
+  const ports = new Set<string>();
+  for (const value of bbUrls) {
+    const port = localPort(new URL(value));
+    if (port !== null) ports.add(port);
+  }
+  return ports;
 }
 
 /**
- * Refuses a preview origin that is one of BB's own servers: the same origin,
- * or any loopback alias (or BB Connect share) of a loopback BB port.
+ * Refuses a preview origin that is one of BB's own servers by spelling: the
+ * same origin (case and trailing dots ignored), or any loopback alias (or BB
+ * Connect share) of a loopback BB port.
  */
 export function assertNotBbServer(previewOrigin: string, bbUrls: readonly string[]): void {
   const preview = new URL(previewOrigin);
+  if (bbUrls.some((value) => normalizedOrigin(new URL(value)) === normalizedOrigin(preview))) {
+    throw forbidden("A guest preview cannot use a BB origin.");
+  }
   const previewPort = localPort(preview);
-  for (const value of bbUrls) {
-    const server = new URL(value);
-    if (server.origin === preview.origin) throw forbidden("A guest preview cannot use a BB origin.");
-    const serverPort = localPort(server);
-    if (previewPort !== null && serverPort !== null && previewPort === serverPort) {
-      throw forbidden("A guest preview cannot use BB's own port.");
-    }
+  if (previewPort !== null && bbLocalPorts(bbUrls).has(previewPort)) {
+    throw forbidden("A guest preview cannot use BB's own port.");
+  }
+}
+
+/**
+ * The spelling check above, then DNS: a name on one of BB's local ports must
+ * not resolve to a loopback or unspecified address. A name that does not
+ * resolve on such a port is refused too. Other ports need no lookup.
+ */
+export async function assertResolvesAwayFromBb(
+  previewOrigin: string, bbUrls: readonly string[], resolve: HostResolver = systemResolver,
+): Promise<void> {
+  assertNotBbServer(previewOrigin, bbUrls);
+  const preview = new URL(previewOrigin);
+  if (isIpLiteral(preview.hostname) || !bbLocalPorts(bbUrls).has(effectivePort(preview))) return;
+  let addresses: readonly string[];
+  try {
+    addresses = await resolve(normalizeHostname(preview.hostname));
+  } catch {
+    throw forbidden("Pinpoint could not resolve this preview host on BB's port.");
+  }
+  if (addresses.length === 0 || addresses.some(isLoopbackHost)) {
+    throw forbidden("A guest preview cannot resolve to BB's own port.");
   }
 }
 

@@ -3,8 +3,12 @@
 ## 0.3.0
 
 - Breaking: every guest RPC needs a pass. Passless calls are refused; legacy mode is gone. Use Session Share 0.4.0 or later.
+- Breaking: the guest page resource RPCs and the screenshot upload also need a pass: `prepareGuestProxy`, `prepareGuestPickerLibrary`, `publicReviewController`, `publicReviewStyles` and `uploadGuestScreenshot` take `threadId`, `reviewRef` and `pass`. A test walks every registered guest RPC and fails when one has no pass check.
 - Breaking: remove `navigateLiveTarget`. Guests can no longer move the owner's Pinpoint panel. `setLiveTarget` ignores the old `observedShareId` and `observedRevision` fields.
 - `issueGuestPass` also refuses loopback aliases of a loopback BB port, such as `localhost`, `127.0.0.2`, `0.0.0.0`, `[::1]`, `[::]` and BB Connect shares of that port.
+- Host names are normalized once: lowercase, trailing dots removed. Trailing-dot copies of BB origins, hosts-file names (`localhost.localdomain`, `localhost6`, `ip6-localhost`, `ip6-loopback`), SIIT (`::ffff:0:0:0/96`) and local NAT64 (`64:ff9b:1::/48`) forms are refused.
+- `issueGuestPass` resolves a preview host name on BB's port. It refuses the name when it resolves to a loopback or unspecified address, or when it does not resolve.
+- `prepareGuestProxy` and `prepareGuestPickerLibrary` refuse a target that names the BB server or one of its loopback aliases.
 
 ## 0.2.2 and earlier
 
