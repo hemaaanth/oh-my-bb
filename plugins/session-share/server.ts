@@ -7,6 +7,7 @@ import {
   rpcContract,
   tailnetLoginSchema,
   tunnelModeSchema,
+  type PendingStart,
   type ShareMode,
   type ShareStatus,
   type TunnelMode,
@@ -42,7 +43,7 @@ import {
   renderSharedMarkdown,
 } from "./markdown.js";
 import { startCloudflareTunnel, type TunnelHandle } from "./tunnel.js";
-import { startTailscaleWayIn, tailscaleAvailability } from "./tailscale.js";
+import { startTailscaleWayIn, TAILSCALE_PORTS, tailscaleAvailability } from "./tailscale.js";
 import {
   SHARE_MIGRATIONS,
   createShareStore,
@@ -190,6 +191,8 @@ function threadTitle(thread: {
 interface TunnelConfiguration {
   cloudflaredPath: string;
   tailscalePath: string;
+  /** The HTTPS port of each Tailscale way in. Null when the setting is not a port. */
+  tailscalePorts: Record<"funnel" | "serve", number | null>;
   customHostname: string;
   tunnelToken: string;
 }
@@ -203,10 +206,20 @@ function normalizeTunnelConfiguration(configuration: {
   customHostname: string;
   tunnelToken?: string;
   tailscalePath?: string;
+  tailscaleServePort?: string;
+  tailscaleFunnelPort?: string;
 }): TunnelConfiguration {
+  const port = (value: string | undefined, fallback: number) => {
+    const parsed = Number(value?.trim() || fallback);
+    return Number.isInteger(parsed) && parsed >= 1 && parsed <= 65_535 ? parsed : null;
+  };
   return {
     cloudflaredPath: configuration.cloudflaredPath.trim() || "cloudflared",
     tailscalePath: configuration.tailscalePath?.trim() || "tailscale",
+    tailscalePorts: {
+      serve: port(configuration.tailscaleServePort, TAILSCALE_PORTS.serve),
+      funnel: port(configuration.tailscaleFunnelPort, TAILSCALE_PORTS.funnel),
+    },
     customHostname: configuration.customHostname
       .trim()
       .replace(/^https?:\/\//, "")
@@ -413,6 +426,15 @@ export default async function plugin(bb: BbPluginApi) {
   // revoke markers of the last runtime are read.
   let markersRead = false;
   let disposed = false;
+  /**
+   * Public starts that wait for the owner's OK, by thread. Memory only: a
+   * restart forgets them, and the host closes their forms, so nothing opens.
+   */
+  const pendingStarts = new Map<string, PendingStart & { controller: AbortController }>();
+  const pendingStatus = (threadId: string): PendingStart | null => {
+    const pending = pendingStarts.get(threadId);
+    return pending ? { tunnelMode: pending.tunnelMode, expiresAt: pending.expiresAt, error: pending.error } : null;
+  };
   const markerKey = (shareId: string) => `${REVOKE_MARKER_PREFIX}${shareId}`;
   const assertMarkersRead = (): void => {
     if (!markersRead) throw new Error("Session Share is still reading its revoked shares. Try again shortly.");
@@ -694,6 +716,18 @@ export default async function plugin(bb: BbPluginApi) {
       description: "Executable name or full path. Used for Tailscale Funnel and Serve.",
       default: "tailscale",
     },
+    tailscaleServePort: {
+      type: "string",
+      label: "Tailnet (Serve) port",
+      description: "HTTPS port on this Tailscale node for tailnet links. It must not serve anything else.",
+      default: String(TAILSCALE_PORTS.serve),
+    },
+    tailscaleFunnelPort: {
+      type: "string",
+      label: "Funnel port",
+      description: "HTTPS port on this Tailscale node for public Funnel links. Tailscale allows 443, 8443 or 10000 by default.",
+      default: String(TAILSCALE_PORTS.funnel),
+    },
     viewerPort: {
       type: "string",
       label: "Viewer port",
@@ -900,10 +934,14 @@ export default async function plugin(bb: BbPluginApi) {
   ): Promise<TunnelHandle> {
     const state = tunnelState[mode];
     if (state.handle) return state.handle;
-    const target = server.wayInTargets[mode];
+    const target = await server.openWayIn(mode);
     if (!target) throw new Error(`The ${mode} way in is not available on this platform.`);
+    const tailscalePort = mode === "funnel" || mode === "serve" ? configuration.tailscalePorts[mode] : null;
+    if ((mode === "funnel" || mode === "serve") && tailscalePort === null) {
+      throw new Error(`The ${mode === "serve" ? "Tailnet" : "Funnel"} port must be an integer between 1 and 65535.`);
+    }
     const tunnel = mode === "funnel" || mode === "serve"
-      ? await startTailscaleWayIn({ tailscalePath: configuration.tailscalePath, wayIn: mode, target })
+      ? await startTailscaleWayIn({ tailscalePath: configuration.tailscalePath, wayIn: mode, port: tailscalePort!, target })
       : await startCloudflareTunnel({
           cloudflaredPath: configuration.cloudflaredPath,
           localUrl: target,
@@ -1044,6 +1082,12 @@ export default async function plugin(bb: BbPluginApi) {
       if (tunnel) {
         stops.push(tunnel.stop().catch((error) =>
           bb.log.warn(`could not stop ${mode} tunnel: ${String(error)}`),
+        ));
+      }
+      // Its listener closes with its last share.
+      if (guestServer && shares.size > 0) {
+        stops.push(guestServer.closeWayIn(mode).catch((error) =>
+          bb.log.warn(`could not close the ${mode} listener: ${String(error)}`),
         ));
       }
     }
@@ -1796,22 +1840,24 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
 
-  /**
-   * Ask the owner in the thread composer before a public way in opens.
-   * No answer in five minutes, a cancel, or anything but `approve: true` is no.
-   * shortcut: an agent in the thread can answer this form with
-   * `bb thread interactions respond`, or call the RPC through
-   * `bb plugin rpc call`. Closing that needs an owner-only answer in BB Core.
-   */
   /** Which ways in can start now, and why not. */
   async function waysIn(configuration: TunnelConfiguration): Promise<Record<TunnelMode, WayInAvailability>> {
     const cloudflared = await executableAvailable(configuration.cloudflaredPath);
     const missing = { available: false, reason: "cloudflared is not installed." };
     const ok = { available: true, reason: null };
-    const [funnel, serve] = await Promise.all([
-      tailscaleAvailability(configuration.tailscalePath, "funnel"),
-      tailscaleAvailability(configuration.tailscalePath, "serve"),
-    ]);
+    const tailscale = (wayIn: "funnel" | "serve"): Promise<WayInAvailability> => {
+      // Funnel and Serve need a 0600 Unix socket, which the guest server
+      // does not make on Windows. Do not probe Tailscale there.
+      if (process.platform === "win32") {
+        return Promise.resolve({ available: false, reason: "Tailscale ways in need Unix sockets, which this platform lacks." });
+      }
+      const port = configuration.tailscalePorts[wayIn];
+      if (port === null) {
+        return Promise.resolve({ available: false, reason: "The port setting must be an integer between 1 and 65535." });
+      }
+      return tailscaleAvailability(configuration.tailscalePath, wayIn, port);
+    };
+    const [funnel, serve] = await Promise.all([tailscale("funnel"), tailscale("serve")]);
     return {
       quick: cloudflared ? ok : missing,
       custom: !cloudflared
@@ -1824,7 +1870,14 @@ export default async function plugin(bb: BbPluginApi) {
     };
   }
 
-  async function confirmPublicStart(threadId: string, tunnelMode: TunnelMode): Promise<void> {
+  /**
+   * Ask the owner in the thread composer before a public way in opens.
+   * No answer in five minutes, a cancel, or anything but `approve: true` is no.
+   * shortcut: an agent in the thread can answer this form with
+   * `bb thread interactions respond`, or call the RPC through
+   * `bb plugin rpc call`. Closing that needs an owner-only answer in BB Core.
+   */
+  async function confirmPublicStart(threadId: string, tunnelMode: TunnelMode, signal?: AbortSignal): Promise<void> {
     if (!PUBLIC_WAYS_IN.has(tunnelMode)) return;
     const result = await bb.ui.requestInput({
       threadId,
@@ -1835,8 +1888,8 @@ export default async function plugin(bb: BbPluginApi) {
       describeSubmission: (value) => ({
         title: isApproval(value) ? "Approved a public share link" : "Denied a public share link",
       }),
-    });
-    if (result.outcome !== "submitted" || !isApproval(result.value)) {
+    }, { signal });
+    if (signal?.aborted || result.outcome !== "submitted" || !isApproval(result.value)) {
       throw new Error("The owner did not approve a public link.");
     }
   }
@@ -2008,6 +2061,7 @@ export default async function plugin(bb: BbPluginApi) {
         ),
         waysIn: await waysIn(tunnelConfiguration),
         pinpointTargetUrl: currentThreadShare(threadId)?.previewUrl ?? null,
+        pending: pendingStatus(threadId),
       };
     },
     async reviewTarget({ threadId }) {
@@ -2024,9 +2078,50 @@ export default async function plugin(bb: BbPluginApi) {
       return { share: currentThreadShare(threadId) };
     },
     async start(input) {
-      // Outside the owner queue: the confirm may wait five minutes.
-      await confirmPublicStart(input.threadId, input.tunnelMode);
-      return serialize(async () => ({ share: await startShare(input) }));
+      if (!PUBLIC_WAYS_IN.has(input.tunnelMode)) {
+        return serialize(async () => ({ share: await startShare(input), pending: null }));
+      }
+      // Do not wait for the owner here: BB Connect ends an RPC with no answer
+      // after 30 seconds. The confirm runs on its own; the dialog shows it.
+      const { threadId } = input;
+      pendingStarts.get(threadId)?.controller.abort();
+      const pending = {
+        tunnelMode: input.tunnelMode,
+        expiresAt: Date.now() + PUBLIC_CONFIRM_TIMEOUT_MS,
+        error: null as string | null,
+        controller: new AbortController(),
+      };
+      pendingStarts.set(threadId, pending);
+      const current = () => !disposed && !pending.controller.signal.aborted && pendingStarts.get(threadId) === pending;
+      const signal = () => bb.realtime.publish("session-share", { shareId: null, threadId, state: "pending" });
+      void (async () => {
+        const approved = await confirmPublicStart(threadId, input.tunnelMode, pending.controller.signal).then(() => true, () => false);
+        await serialize(async () => {
+          // Cancelled, replaced or restarted while the owner answered: open nothing.
+          if (!current()) return;
+          if (!approved) {
+            pendingStarts.delete(threadId);
+            return;
+          }
+          try {
+            await startShare(input);
+            pendingStarts.delete(threadId);
+          } catch (error) {
+            pending.error = error instanceof Error ? error.message : String(error);
+          }
+        }).catch(() => undefined);
+        if (!disposed) signal();
+      })();
+      signal();
+      return { share: null, pending: pendingStatus(threadId) };
+    },
+    cancelStart({ threadId }) {
+      const pending = pendingStarts.get(threadId);
+      if (!pending) return { cancelled: false };
+      pending.controller.abort();
+      pendingStarts.delete(threadId);
+      bb.realtime.publish("session-share", { shareId: null, threadId, state: "pending" });
+      return { cancelled: true };
     },
     list() {
       return {
@@ -2168,8 +2263,13 @@ export default async function plugin(bb: BbPluginApi) {
           if (!tunnelMode.success) {
             return { exitCode: 2, stderr: "--tunnel must be quick, custom, funnel or serve.\n" };
           }
-          await confirmPublicStart(threadId, tunnelMode.data);
-          const share = await serialize(() => startShare({ threadId, durationMinutes, mode, tunnelMode: tunnelMode.data }));
+          // The CLI may wait: its timeout is far longer than the confirm.
+          await confirmPublicStart(threadId, tunnelMode.data, ctx.signal);
+          const share = await serialize(() => {
+            // The caller gave up while the owner answered: open nothing.
+            if (ctx.signal?.aborted) throw new Error("The start was cancelled.");
+            return startShare({ threadId, durationMinutes, mode, tunnelMode: tunnelMode.data });
+          });
           return { exitCode: 0, stdout: `Share started.\n${describeShare(share)}` };
         }
         if (command === "list") {
@@ -2306,6 +2406,8 @@ export default async function plugin(bb: BbPluginApi) {
   bb.onDispose(async () => {
     if (scrubTimer) clearTimeout(scrubTimer);
     disposed = true;
+    for (const pending of pendingStarts.values()) pending.controller.abort();
+    pendingStarts.clear();
     if (revokeTimer) clearTimeout(revokeTimer);
     revokeTimer = null;
     await serialize(async () => stopAll("plugin disposed"));

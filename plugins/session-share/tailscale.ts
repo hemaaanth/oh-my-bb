@@ -7,14 +7,21 @@ const execFileAsync = promisify(execFile);
 const TAILSCALE_TIMEOUT_MS = 15_000;
 const DNS_NAME_PATTERN = /^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i;
 const FUNNEL_CAPABILITIES = ["funnel", "https://tailscale.com/cap/funnel"];
+const FUNNEL_PORTS_CAPABILITY = "https://tailscale.com/cap/funnel-ports";
 
-/**
- * The HTTPS port each Tailscale way in takes on this node.
- * shortcut: Session Share takes these handlers over and removes them on stop.
- * Use a dedicated node (see the setup page) until the owner needs to pick ports.
- */
+/** The default HTTPS port of each Tailscale way in. Both are plugin settings. */
 export const TAILSCALE_PORTS = { serve: 443, funnel: 8443 } as const;
 export type TailscaleWayIn = keyof typeof TAILSCALE_PORTS;
+
+/**
+ * Whether a Serve proxy target is this plugin's socket for this way in.
+ * The socket directory is new on each start, so a handler left by an earlier
+ * run of this plugin still counts as its own.
+ */
+function ownTarget(target: unknown, wayIn: TailscaleWayIn): boolean {
+  return typeof target === "string" &&
+    new RegExp(`^unix:/.*/bb-session-share-[^/]+/${wayIn}\\.sock$`).test(target);
+}
 
 async function runTailscale(tailscalePath: string, args: string[]): Promise<string> {
   const { stdout } = await execFileAsync(tailscalePath, args, {
@@ -34,6 +41,17 @@ function shortError(error: unknown): string {
 interface TailscaleNode {
   dnsName: string;
   funnelAllowed: boolean;
+  /** The node's allowed Funnel ports, such as "443,8443,10000". Empty when none. */
+  funnelPorts: string;
+}
+
+/** Tailscale's own rule: a list of ports and ranges, such as "443,8000-9000". */
+export function funnelPortAllowed(ports: string, port: number): boolean {
+  return ports.split(",").some((part) => {
+    const [first, last] = part.split("-");
+    if (last === undefined) return first === String(port);
+    return Number(first) <= port && port <= Number(last);
+  });
 }
 
 /** This node's MagicDNS name and Funnel permission, or why Tailscale cannot be used. */
@@ -59,37 +77,91 @@ export async function tailscaleNode(tailscalePath: string): Promise<TailscaleNod
   if (!DNS_NAME_PATTERN.test(dnsName)) return { reason: "This node has no MagicDNS name. Turn on MagicDNS and HTTPS." };
   const capMap = status.Self?.CapMap;
   const capabilities = Array.isArray(status.Self?.Capabilities) ? status.Self.Capabilities : [];
-  const funnelAllowed = FUNNEL_CAPABILITIES.some((capability) =>
-    (capMap !== null && typeof capMap === "object" && capability in capMap) || capabilities.includes(capability));
-  return { dnsName, funnelAllowed };
+  const names = [
+    ...(capMap !== null && typeof capMap === "object" ? Object.keys(capMap) : []),
+    ...capabilities.filter((capability): capability is string => typeof capability === "string"),
+  ];
+  const funnelAllowed = FUNNEL_CAPABILITIES.some((capability) => names.includes(capability));
+  const portsAttribute = names.find((name) => name.startsWith(`${FUNNEL_PORTS_CAPABILITY}?`));
+  let funnelPorts = "";
+  try {
+    if (portsAttribute) funnelPorts = new URL(portsAttribute).searchParams.get("ports") ?? "";
+  } catch {
+    // A malformed attribute allows no port, as in Tailscale.
+  }
+  return { dnsName, funnelAllowed, funnelPorts };
+}
+
+interface ServeConfig {
+  TCP?: Record<string, { HTTPS?: boolean } | null>;
+  Web?: Record<string, { Handlers?: Record<string, { Proxy?: unknown } | null> } | null>;
+  Foreground?: Record<string, ServeConfig | null>;
+}
+
+/** The handlers on this node's HTTPS port, from `tailscale serve status --json`. */
+async function portHandlers(tailscalePath: string, port: number): Promise<{ mount: string; proxy: unknown }[] | { reason: string }> {
+  let config: ServeConfig;
+  try {
+    config = (JSON.parse((await runTailscale(tailscalePath, ["serve", "status", "--json"])).trim() || "{}") ?? {}) as ServeConfig;
+  } catch (error) {
+    return { reason: `Tailscale Serve status was not readable: ${shortError(error)}` };
+  }
+  const handlers: { mount: string; proxy: unknown }[] = [];
+  for (const each of [config, ...Object.values(config.Foreground ?? {})]) {
+    const tcp = each?.TCP?.[String(port)];
+    // A raw TCP forward or plain HTTP on the port is someone else's.
+    if (tcp && !tcp.HTTPS) handlers.push({ mount: "", proxy: null });
+    for (const [hostPort, web] of Object.entries(each?.Web ?? {})) {
+      if (!hostPort.endsWith(`:${port}`)) continue;
+      for (const [mount, handler] of Object.entries(web?.Handlers ?? {})) handlers.push({ mount, proxy: handler?.Proxy });
+    }
+  }
+  return handlers;
+}
+
+/** Why this way in cannot use the port, or null when it can. Never changes anything. */
+async function portProblem(tailscalePath: string, node: TailscaleNode, wayIn: TailscaleWayIn, port: number): Promise<string | null> {
+  if (wayIn === "funnel" && !funnelPortAllowed(node.funnelPorts, port)) {
+    return `Funnel is not allowed on port ${port} for this node. Pick another port in Configuration.`;
+  }
+  const handlers = await portHandlers(tailscalePath, port);
+  if ("reason" in handlers) return handlers.reason;
+  if (handlers.some((handler) => handler.mount !== "/" || !ownTarget(handler.proxy, wayIn))) {
+    return `Port ${port} already serves something else. Pick another port in Configuration.`;
+  }
+  return null;
 }
 
 /** Whether this Tailscale way in can start now. */
-export async function tailscaleAvailability(tailscalePath: string, wayIn: TailscaleWayIn): Promise<WayInAvailability> {
+export async function tailscaleAvailability(tailscalePath: string, wayIn: TailscaleWayIn, port: number): Promise<WayInAvailability> {
   const node = await tailscaleNode(tailscalePath);
   if ("reason" in node) return { available: false, reason: node.reason };
   if (wayIn === "funnel" && !node.funnelAllowed) {
     return { available: false, reason: "Funnel is not allowed for this node in the tailnet policy." };
   }
-  return { available: true, reason: null };
+  const problem = await portProblem(tailscalePath, node, wayIn, port);
+  return problem ? { available: false, reason: problem } : { available: true, reason: null };
 }
 
 /**
  * Point `tailscale serve` or `tailscale funnel` at a Unix socket target, in
- * the background. Never runs `tailscale up` or changes login state.
+ * the background, at the root of one HTTPS port. Refuses a port that serves
+ * anything else. Never runs `tailscale up` or changes login state.
  */
 export async function startTailscaleWayIn(options: {
   tailscalePath: string;
   wayIn: TailscaleWayIn;
+  port: number;
   /** `unix:<path>` of the way-in socket. */
   target: string;
 }): Promise<TunnelHandle> {
-  const { tailscalePath, wayIn, target } = options;
+  const { tailscalePath, wayIn, port, target } = options;
   if (!target.startsWith("unix:/")) throw new Error("Tailscale needs a Unix socket target.");
   const node = await tailscaleNode(tailscalePath);
   if ("reason" in node) throw new Error(node.reason);
   if (wayIn === "funnel" && !node.funnelAllowed) throw new Error("Funnel is not allowed for this node in the tailnet policy.");
-  const port = TAILSCALE_PORTS[wayIn];
+  const problem = await portProblem(tailscalePath, node, wayIn, port);
+  if (problem) throw new Error(problem);
   try {
     await runTailscale(tailscalePath, [wayIn, "--bg", "--yes", `--https=${port}`, target]);
   } catch (error) {
@@ -102,10 +174,13 @@ export async function startTailscaleWayIn(options: {
     reachable: Promise.resolve(),
     closed: new Promise<void>(() => {}),
     stop() {
-      stopped ??= runTailscale(tailscalePath, [wayIn, `--https=${port}`, "off"]).then(
-        () => undefined,
-        () => undefined,
-      );
+      // Remove only the root handler, and only while it is still ours.
+      // Without --set-path, `off` removes every handler on the port.
+      stopped ??= (async () => {
+        const handlers = await portHandlers(tailscalePath, port);
+        if ("reason" in handlers || !handlers.some((handler) => handler.mount === "/" && handler.proxy === target)) return;
+        await runTailscale(tailscalePath, [wayIn, `--https=${port}`, "--set-path=/", "off"]);
+      })().catch(() => undefined);
       return stopped;
     },
   };

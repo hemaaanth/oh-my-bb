@@ -67,6 +67,16 @@ export const shareStatusSchema = z
   })
   .strict();
 
+/**
+ * A public start that waits for the owner's OK in the thread composer.
+ * `error` is set when the owner approved but the share did not start.
+ */
+const pendingStartSchema = z.object({
+  tunnelMode: tunnelModeSchema,
+  expiresAt: z.number(),
+  error: z.string().nullable(),
+});
+
 export const rpcContract = defineRpcContract({
   status: {
     input: z.object({ threadId: z.string() }).strict(),
@@ -82,6 +92,7 @@ export const rpcContract = defineRpcContract({
         serve: wayInAvailabilitySchema,
       }),
       pinpointTargetUrl: z.string().nullable(),
+      pending: pendingStartSchema.nullable(),
     }),
   },
   reviewTarget: {
@@ -101,7 +112,16 @@ export const rpcContract = defineRpcContract({
         tunnelMode: tunnelModeSchema,
       })
       .strict(),
-    output: z.object({ share: shareStatusSchema }),
+    /**
+     * Serve starts at once. A public way in returns at once with `pending`, and
+     * opens later, only if the owner approves in the thread and nobody cancelled.
+     */
+    output: z.object({ share: shareStatusSchema.nullable(), pending: pendingStartSchema.nullable() }),
+  },
+  /** Cancel a pending public start of the thread. Its confirm form closes and nothing opens. */
+  cancelStart: {
+    input: z.object({ threadId: z.string() }).strict(),
+    output: z.object({ cancelled: z.boolean() }),
   },
   list: {
     input: z.null(),
@@ -163,5 +183,6 @@ export type ShareMode = z.infer<typeof shareModeSchema>;
 export type TunnelMode = z.infer<typeof tunnelModeSchema>;
 export type ShareStatus = z.infer<typeof shareStatusSchema>;
 export type ShareGuestStatus = z.infer<typeof shareGuestSchema>;
+export type PendingStart = z.infer<typeof pendingStartSchema>;
 export type WayInAvailability = z.infer<typeof wayInAvailabilitySchema>;
 export type AuditRowStatus = z.infer<typeof auditRowSchema>;

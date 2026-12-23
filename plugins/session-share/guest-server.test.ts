@@ -1,4 +1,5 @@
 import { request as httpRequest } from "node:http";
+import { dirname } from "node:path";
 import { z } from "zod";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -1215,20 +1216,25 @@ describe("ways in", () => {
   type WayIn = "quick" | "custom" | "funnel" | "serve";
   const waysIn: WayIn[] = ["quick", "custom", "funnel", "serve"];
 
-  /** Send a raw request to one way-in listener, over TCP or the Unix socket. */
+  /**
+   * Send a raw request to one listener, over TCP or the Unix socket. The Host
+   * is what each front sends: Cloudflare keeps the public host, real Tailscale
+   * sends `localhost` to a Unix socket, and the owner uses the loopback address.
+   */
   function send(
     server: GuestServerHandle,
-    wayIn: WayIn,
+    wayIn: WayIn | "local",
     path: string,
     options: { method?: string; headers?: Record<string, string | string[]>; body?: string } = {},
   ): Promise<{ status: number; headers: Record<string, string | string[] | undefined>; text: string }> {
-    const target = server.wayInTargets[wayIn]!;
+    const target = wayIn === "local" ? server.localUrl : server.wayInTargets[wayIn]!;
     const where = target.startsWith("unix:")
       ? { socketPath: target.slice("unix:".length) }
       : { host: "127.0.0.1", port: Number(new URL(target).port) };
+    const host = wayIn === "local" ? new URL(target).host : target.startsWith("unix:") ? "localhost" : nodeHost;
     return new Promise((resolve, reject) => {
       const outgoing = httpRequest(
-        { ...where, path, method: options.method ?? "GET", headers: { host: nodeHost, ...options.headers } },
+        { ...where, path, method: options.method ?? "GET", headers: { host, ...options.headers } },
         (incoming) => {
           const chunks: Buffer[] = [];
           incoming.on("data", (chunk: Buffer) => chunks.push(chunk));
@@ -1339,14 +1345,47 @@ describe("ways in", () => {
   });
 
   it("refuses invite and password unlocks on Serve", async () => {
-    const { server, ids } = await setup();
+    const { server, ids, audits } = await setup();
     for (const route of ["api/redeem", "api/unlock"]) {
       const response = await send(server, "serve", `/s/${ids.serve}/${route}`, {
         method: "POST",
         headers: { ...pat, "content-type": "application/json", origin: `https://${nodeHost}` },
-        body: JSON.stringify({ invite: "x", accessCode: "x" }),
+        body: JSON.stringify({ invite: `unused-serve-0123456789abcdef0123456789`, accessCode: "x" }),
       });
       expect(response.status, route).toBe(403);
+      // Refused before any session or cookie, even for a listed login.
+      expect(response.headers["set-cookie"], route).toBeUndefined();
+    }
+    expect(audits().some((entry) => entry.event === "joined")).toBe(false);
+  });
+
+  it("binds a session to the listener it was made on, loopback included", async () => {
+    const { server, store, ids } = await setup();
+    const listeners = ["local", ...waysIn] as const;
+    for (const wayIn of waysIn) {
+      for (const madeOn of listeners) {
+        // The cookie token and its hashes, as the server makes them.
+        const token = `token-${wayIn}-${madeOn}-0123456789abcdef`;
+        const proxyHash = hashSecret(hashSecret(`proxy:${token}`).toString("base64url"));
+        store.createGuestSession({
+          shareId: ids[wayIn], guestId: `guest-${wayIn}`, tokenHash: hashSecret(token), proxyHash,
+          expiresAt: Date.now() + 60_000, listener: madeOn,
+        }, Date.now());
+        const cookie = `bb_session_share=${token}`;
+        for (const sentOn of listeners) {
+          const label = `${wayIn} share, session made on ${madeOn}, sent on ${sentOn}`;
+          const state = await send(server, sentOn, `/s/${ids[wayIn]}/api/state`, { headers: { cookie, ...pat } });
+          if (sentOn !== "local" && sentOn !== wayIn) expect(state.status, label).toBe(404);
+          else if (sentOn === madeOn) {
+            expect(state.status, label).toBe(200);
+            expect(state.headers["set-cookie"], label).toBeUndefined();
+          } else if (sentOn === "serve") {
+            // Serve ignores the cookie and lets the listed login in with a new session.
+            expect(state.status, label).toBe(200);
+            expect(String(state.headers["set-cookie"]), label).not.toContain(token);
+          } else expect(state.status, label).toBe(401);
+        }
+      }
     }
   });
 
@@ -1383,6 +1422,27 @@ describe("ways in", () => {
       expect(info.isSocket()).toBe(true);
       expect(info.mode & 0o777).toBe(0o600);
       expect(info.uid).toBe(process.getuid?.());
+      // The socket is made before chmod, inside a 0700 directory of the BB user.
+      const directory = await stat(dirname(path));
+      expect(directory.mode & 0o777).toBe(0o700);
+      expect(directory.uid).toBe(process.getuid?.());
     }
+  });
+
+  it("opens a listener only for a way in in use, and closes it on request", async () => {
+    const server = await createGuestServer({ port: 0, store: testStore(), log: vi.fn() });
+    handles.push(server);
+    expect(server.wayInTargets).toEqual({ quick: null, custom: null, funnel: null, serve: null });
+    const status = shareStatus("share_lazy", "review");
+    status.access = "invite";
+    status.tunnelMode = "serve";
+    const { accessCode: _accessCode, ...rest } = registration(status);
+    await server.addShare({ ...rest, publicHost: () => nodeHost });
+    const targets = server.wayInTargets;
+    expect(targets).toMatchObject({ quick: null, custom: null, funnel: null });
+    expect(targets.serve).toMatch(/^unix:\/.+\/serve\.sock$/);
+    await server.closeWayIn("serve");
+    expect(server.wayInTargets.serve).toBeNull();
+    await expect(send(server, "local", "/")).resolves.toMatchObject({ status: expect.any(Number) });
   });
 });

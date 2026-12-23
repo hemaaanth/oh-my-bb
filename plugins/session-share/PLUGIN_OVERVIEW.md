@@ -24,6 +24,6 @@ Reviewed apps run in opaque sandboxed previews. BB and guest cookies, Authorizat
 
 ## Requirements and private state
 
-Requires BB 0.52.0 or newer and Node 22.15 or newer. Cloudflare needs cloudflared on the BB server. A custom hostname needs an existing named tunnel. Funnel and Tailnet need a signed-in tailscale on the BB server, best on a dedicated node. Session Share does not install cloudflared or tailscale, sign in, or change ingress. It sets Tailscale Serve or Funnel only on ports 443 and 8443 while a share is live. A fresh install starts no tunnel. No paid model service is required.
+Requires BB 0.52.0 or newer and Node 22.15 or newer. Cloudflare needs cloudflared on the BB server. A custom hostname needs an existing named tunnel. Funnel and Tailnet need a signed-in tailscale on the BB server, best on a dedicated node. Session Share does not install cloudflared or tailscale, sign in, or change ingress. It sets Tailscale Serve or Funnel only on its configured ports (443 and 8443 by default) while a share is live, refuses a port that already serves something else, and removes only its own handler on stop. A fresh install starts no tunnel. No paid model service is required.
 
 Use native Configuration for tunnel and tool settings. The setup guide opens from settings and from each "not available" warning. It covers the dedicated node, turning on Funnel only if you want it, and the Require sign-in check. Invite secrets are stored only as a hash. Old access codes are stored only as a salted hash. The tunnel stops when no share is live.

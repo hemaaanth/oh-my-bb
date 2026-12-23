@@ -44,7 +44,7 @@ export function SetupPage() {
           </Step>
 
           <Step label="3. Tailscale on a dedicated node">
-            <p>Run BB on its own Tailscale node, or use a tagged node. Session Share uses Serve on port 443 and Funnel on port 8443 of this node. While a share is live, it owns that port and replaces any other Serve or Funnel setup there.</p>
+            <p>Run BB on its own Tailscale node, or use a tagged node. Session Share uses Serve on port 443 and Funnel on port 8443 of this node. Change them in Configuration (Tailnet (Serve) port, Funnel port). If a port already serves something else, that way in shows as not available, and Session Share leaves it alone. Stop removes only its own handler.</p>
             <p>In the Tailscale admin console, turn on MagicDNS and HTTPS certificates. Then let the BB user run Serve without sudo:</p>
             <Command>sudo tailscale set --operator=$USER</Command>
             <p>Set the Tailscale path in Configuration if it is not on PATH. Session Share only runs <code>tailscale status</code>, <code>serve</code> and <code>funnel</code>. The listener is a Unix socket that only the BB user can open.</p>
@@ -62,7 +62,7 @@ export function SetupPage() {
               <li>From a tailnet device whose login is not on the guest list, the page must refuse with 403. The refusal shows in the Activity log.</li>
               <li>Add that login as a guest and reload. The page loads. Remove the guest, and the next request is refused.</li>
             </ol>
-            <p>The Tailnet listener also refuses Funnel traffic. If case 1 loads anyway, stop the share and check <code>tailscale serve status</code> for a Funnel on port 443.</p>
+            <p>The Tailnet listener also refuses Funnel traffic. If case 1 loads anyway, stop the share and check <code>tailscale serve status</code> for a Funnel on the Tailnet port.</p>
           </Step>
 
           <Step label="6. Guests and roles">

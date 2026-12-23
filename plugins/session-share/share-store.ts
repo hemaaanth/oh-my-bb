@@ -104,6 +104,9 @@ export const SHARE_MIGRATIONS = [
   // They have no invite link; their invite_hash is a random placeholder.
   `ALTER TABLE share_guests ADD COLUMN login TEXT;
   CREATE UNIQUE INDEX share_guests_login ON share_guests (share_id, login) WHERE login IS NOT NULL`,
+  // A session counts only on the listener it was made on. Older rows are null
+  // and count as their share's own way in.
+  `ALTER TABLE guest_sessions ADD COLUMN listener TEXT`,
 ] as const;
 
 /** Password sessions kept per share. Older ones end first. Invite sessions never do. */
@@ -310,8 +313,8 @@ export function createShareStore(database: Database.Database) {
     )
   `);
   const insertSession = database.prepare(`
-    INSERT INTO guest_sessions (token_hash, proxy_hash, share_id, guest_id, participant_ref, created_at, expires_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO guest_sessions (token_hash, proxy_hash, share_id, guest_id, participant_ref, created_at, expires_at, listener)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const removeExpiredSessions = database.prepare(`DELETE FROM guest_sessions WHERE expires_at <= ?`);
   const capPasswordSessions = database.prepare(`
@@ -322,7 +325,7 @@ export function createShareStore(database: Database.Database) {
   `);
   // A session of a removed guest is gone with the guest.
   const sessionColumns = `
-    SELECT s.token_hash, s.share_id, s.guest_id, s.participant_ref, s.expires_at, g.name, g.role
+    SELECT s.token_hash, s.share_id, s.guest_id, s.participant_ref, s.expires_at, s.listener, g.name, g.role
     FROM guest_sessions s LEFT JOIN share_guests g ON g.id = s.guest_id
   `;
   const sessionByToken = database.prepare(`${sessionColumns}
@@ -502,7 +505,7 @@ export function createShareStore(database: Database.Database) {
           removeExpiredSessions.run(now);
           insertSession.run(
             session.tokenHash, session.proxyHash, session.shareId, null,
-            session.participantRef, now, session.expiresAt,
+            session.participantRef, now, session.expiresAt, session.listener,
           );
           capPasswordSessions.run(session.shareId);
         })();
@@ -513,7 +516,7 @@ export function createShareStore(database: Database.Database) {
           if (!guest) return null;
           removeExpiredSessions.run(now);
           // The guest id is also the Pinpoint participant, so rows name the guest.
-          insertSession.run(input.tokenHash, input.proxyHash, input.shareId, guest.id, guest.id, now, input.expiresAt);
+          insertSession.run(input.tokenHash, input.proxyHash, input.shareId, guest.id, guest.id, now, input.expiresAt, input.listener);
           return { id: guest.id, name: guest.name };
         })();
       },
@@ -525,14 +528,14 @@ export function createShareStore(database: Database.Database) {
         database.transaction(() => {
           removeExpiredSessions.run(now);
           markSeen.run(now, input.guestId);
-          insertSession.run(input.tokenHash, input.proxyHash, input.shareId, input.guestId, input.guestId, now, input.expiresAt);
+          insertSession.run(input.tokenHash, input.proxyHash, input.shareId, input.guestId, input.guestId, now, input.expiresAt, input.listener);
           capGuestSessions.run(input.shareId, input.guestId);
         })();
       },
       findSession(by, hash, now) {
         const row = (by === "token" ? sessionByToken : sessionByProxy).get(hash, now) as {
           token_hash: Buffer; share_id: string; guest_id: string | null; participant_ref: string;
-          expires_at: number; name: string | null; role: GuestRole | null;
+          expires_at: number; listener: string | null; name: string | null; role: GuestRole | null;
         } | undefined;
         if (!row) return null;
         const session: StoredGuestSession = {
@@ -543,6 +546,7 @@ export function createShareStore(database: Database.Database) {
           role: row.role ?? "reviewer",
           participantRef: row.participant_ref,
           expiresAt: row.expires_at,
+          listener: row.listener,
         };
         return session;
       },

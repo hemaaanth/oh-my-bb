@@ -105,8 +105,34 @@ function ownerApproves(instance: FakePluginHost): FakePluginHost {
   lifecycle.reload = (async (...args: Parameters<typeof reload>) => ownerApproves(await reload(...args))) as typeof reload;
   const callRpc = behavior.callRpc.bind(behavior);
   const runCli = behavior.runCli.bind(behavior);
+  // The UI `start` returns at once with a pending confirm. The background
+  // start publishes "pending" once more when it ends; wait for that.
+  const waiters = new Set<(threadId: string) => void>();
+  const publish = instance.bb.realtime.publish.bind(instance.bb.realtime);
+  instance.bb.realtime.publish = ((channel: string, payload: { threadId?: string; state?: string }) => {
+    const sent = publish(channel, payload as never);
+    if (payload?.state === "pending" && payload.threadId) for (const waiter of waiters) waiter(payload.threadId);
+    return sent;
+  }) as typeof instance.bb.realtime.publish;
+  const startAndApprove = async (input: { threadId: string }) => {
+    let seen = 0;
+    const { promise: ended, resolve } = Promise.withResolvers<void>();
+    const waiter = (threadId: string) => { if (threadId === input.threadId && ++seen === 2) resolve(); };
+    waiters.add(waiter);
+    try {
+      const result = await callRpc("start", input as never) as { share: unknown; pending: unknown };
+      if (!result.pending) return result;
+      await answerConfirm(instance, ended);
+      const { share } = await callRpc("share", { threadId: input.threadId }) as { share: unknown };
+      if (share) return { share, pending: null };
+      const status = await callRpc("status", { threadId: input.threadId } as never) as { pending: { error: string | null } | null };
+      throw new Error(status.pending?.error ?? "The owner did not approve a public link.");
+    } finally {
+      waiters.delete(waiter);
+    }
+  };
   behavior.callRpc = ((method: string, input: unknown) =>
-    method === "start" ? answerConfirm(instance, callRpc(method, input)) : callRpc(method, input)) as typeof behavior.callRpc;
+    method === "start" ? startAndApprove(input as { threadId: string }) : callRpc(method, input)) as typeof behavior.callRpc;
   behavior.runCli = ((argv: string[], ctx: never) =>
     argv[0] === "start" ? answerConfirm(instance, runCli(argv, ctx)) : runCli(argv, ctx)) as typeof behavior.runCli;
   return instance;

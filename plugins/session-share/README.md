@@ -28,6 +28,8 @@ Use BB's native Session Share Configuration form. Existing setting IDs are uncha
 | `cloudflaredPath` | Existing executable name or path. Defaults to `cloudflared`. |
 | `viewerPort` | Loopback port for tunnel traffic only. Defaults to `43127`. |
 | `tailscalePath` | Existing tailscale executable name or path, for Funnel and Tailnet. Defaults to `tailscale`. |
+| `tailscaleServePort` | HTTPS port on the Tailscale node for Tailnet links. Defaults to `443`. |
+| `tailscaleFunnelPort` | HTTPS port on the Tailscale node for Funnel links. Defaults to `8443`. It must be a Funnel port the node allows. |
 
 Install cloudflared yourself on the BB server machine. Session Share does not download it, install it, or change Cloudflare ingress. In Custom mode, route the configured hostname only to the viewer port. Never route it to BB's server port. The tunnel and the guest viewer stop when no share is live, and start again with the next share. A fresh install with no settings or stored shares starts no tunnel. cloudflared receives only `PATH`, `HOME` and, for a named tunnel, `TUNNEL_TOKEN` from the BB environment.
 
@@ -63,7 +65,7 @@ The guest page uses a hash-based Content Security Policy with no `'unsafe-inline
 
 ## Ways in
 
-A share starts with one way in. Each way in has its own guest listener. A share answers only on its own way in. The same share path on another way in's listener gets 404.
+A share starts with one way in. Each way in has its own guest listener. A listener opens when the first share of its way in starts and closes when the last one stops. A share answers only on its own way in. The same share path on another way in's listener gets 404. A guest session works only on the listener it was made on, so a Tailnet sign-in cookie gets 401 on the loopback or any other listener. On the Tailscale sockets, tailscaled sends `Host: localhost`, so those listeners do not check Host; the socket is the boundary. The Cloudflare listener still checks Host.
 
 | Way in | Dialog name | Listener | Who can reach it | How guests get in |
 | --- | --- | --- | --- | --- |
@@ -73,13 +75,13 @@ A share starts with one way in. Each way in has its own guest listener. A share 
 
 The dialog picks Cloudflare (custom when a hostname is set, else quick), Funnel or Tailnet. It says in one line that Cloudflare can read the traffic and points to Funnel or Tailnet.
 
-The sockets live in a new private `bb-session-share-*` temporary directory owned by the BB user. Session Share points Tailscale at them with `tailscale serve --bg --yes --https=443 unix:<socket>` and `tailscale funnel --bg --yes --https=8443 unix:<socket>`, and turns that port off when the share stops. Use a dedicated Tailscale node: this replaces other Serve or Funnel setup on ports 443 and 8443. Session Share never runs `tailscale up`, signs in, or changes tailnet policy.
+The sockets live in a new private `bb-session-share-*` temporary directory owned by the BB user. Session Share points Tailscale at them with `tailscale serve --bg --yes --https=<tailscaleServePort> unix:<socket>` and `tailscale funnel --bg --yes --https=<tailscaleFunnelPort> unix:<socket>`. Before that it reads `tailscale serve status --json`. If the port already has any handler that is not this plugin's socket, that way in is not available: "Port N already serves something else. Pick another port in Configuration." Funnel is never turned on for such a port, nor for a port outside the node's allowed Funnel ports. On stop it removes only its own `/` handler with `--set-path=/ off`, and only if that handler still points at its socket. Other handlers and ports stay as they were. A dedicated Tailscale node is still best. Session Share never runs `tailscale up`, signs in, or changes tailnet policy. On Windows, Funnel and Tailnet are not available, because they need Unix sockets.
 
 **Identity.** Only the Tailnet listener reads the `Tailscale-User-Login` header. tailscaled sets it and strips any copy a client sends. The Cloudflare and Funnel listeners ignore every Tailscale header, so a forged header there gives no identity and no access. The Tailnet listener fails closed: it refuses a request with the `Tailscale-Funnel-Request` marker, a missing or empty login, or a login that is not a plain `name@domain`. Logins are compared case-insensitively. Each login has one role per share, Viewer or Reviewer. An unlisted login gets 403 and an activity log row. Remove ends that login's sessions at once. Invite redeem and old access codes are refused on the Tailnet listener.
 
-**Public confirm.** Starting a Cloudflare or Funnel share asks the owner to approve in the thread composer, through `bb.ui.requestInput`. The request expires after 5 minutes. No answer, Deny, or any other answer means no, and the share does not start. Tailnet needs no confirm. Restoring a stored share after a restart asks no confirm; the owner approved it when it started.
+**Public confirm.** Starting a Cloudflare or Funnel share asks the owner to approve in the thread composer, through `bb.ui.requestInput`. The request expires after 5 minutes. No answer, Deny, or any other answer means no, and the share does not start. The dialog's `start` call does not wait for the answer, because BB Connect ends a call with no response after 30 seconds. It returns at once, and the dialog shows "Waiting for your OK" with Cancel. Approve opens the share only if that request is still the thread's current one: Cancel, a newer start, or a plugin restart means nothing opens. `bb session-share start` waits for the answer; if the caller gives up, nothing opens. A pending confirm lives in memory only. Tailnet needs no confirm. Restoring a stored share after a restart asks no confirm; the owner approved it when it started.
 
-**Availability.** Status reports each way in as available or not, with a reason. Cloudflare is not available when cloudflared is missing, or (custom) when the hostname or token is incomplete. Funnel and Tailnet are not available when tailscale is missing, not running or signed out, has no MagicDNS name, or (Funnel) when the tailnet policy does not allow Funnel. The other ways in still work.
+**Availability.** Status reports each way in as available or not, with a reason. Cloudflare is not available when cloudflared is missing, or (custom) when the hostname or token is incomplete. Funnel and Tailnet are not available when tailscale is missing, not running or signed out, has no MagicDNS name, when the port already serves something else, or (Funnel) when the tailnet policy does not allow Funnel on that port. The other ways in still work.
 
 **New address.** A quick tunnel gets a new URL after a restart. The share then carries `addressChanged`. The dialog and `bb session-share status` show the new URL with a note to resend links to guests.
 

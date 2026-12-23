@@ -191,6 +191,7 @@ describe("persistent share store", () => {
         tokenHash: hashSecret(`token:${name}`),
         proxyHash: hashSecret(`proxy:${name}`),
         expiresAt: now + 60_000,
+        listener: "quick" as const,
       };
     }
     function addGuest(store: ReturnType<typeof setup>, id: string, secret: string, shareId = "share_one") {
@@ -213,7 +214,7 @@ describe("persistent share store", () => {
         { id: "guest-a", name: "Name guest-a", role: "viewer", login: null, createdAt: now, redeemedAt: now },
       ]);
       expect(store.findSession("token", hashSecret("token:a"), now)).toMatchObject({
-        guestId: "guest-a", participantRef: "guest-a", name: "Name guest-a", role: "viewer",
+        guestId: "guest-a", participantRef: "guest-a", name: "Name guest-a", role: "viewer", listener: "quick",
       });
       expect(store.findSession("token", hashSecret("token:b"), now)).toBeNull();
       // An expired session is not found.

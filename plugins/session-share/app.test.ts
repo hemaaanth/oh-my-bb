@@ -47,10 +47,13 @@ describe("Session Share modal", () => {
 
   it("waits for settings and defaults to the active thread's Pinpoint review", async () => {
     const settings = Promise.withResolvers<typeof configuration>();
-    const approved = Promise.withResolvers<{ share: ShareStatus }>();
     let share: ShareStatus | null = null;
-    const start = vi.fn(() => approved.promise);
-    const { app, slot } = await mount({ status: () => share ? { ...configuration, share } : settings.promise, reviewTarget: () => ({ url: "https://app.example.test/" }), start, guests: () => ({ guests: [] }) });
+    let pending: { tunnelMode: "custom"; expiresAt: number; error: string | null } | null = null;
+    // A public start returns at once: the owner's OK comes later, in the composer.
+    const start = vi.fn(() => ({ share: null, pending: pending = { tunnelMode: "custom" as const, expiresAt: Date.now() + 300_000, error: null } }));
+    const cancelStart = vi.fn(() => { pending = null; return { cancelled: true }; });
+    const status = () => share || pending ? { ...configuration, share, pending } : settings.promise;
+    const { app, slot } = await mount({ status, reviewTarget: () => ({ url: "https://app.example.test/" }), start, cancelStart, guests: () => ({ guests: [] }) });
     await openSharing(app);
     expect(slot.queryByRole("button", { name: "Start sharing" })).toBeNull();
     settings.resolve(configuration);
@@ -61,12 +64,26 @@ describe("Session Share modal", () => {
     fireEvent.click(slot.getByRole("button", { name: "Start sharing" }));
     await advance();
     expect(start.mock.calls).toHaveLength(1);
-    // A public start waits for the owner in the composer, so the dialog steps aside.
+    expect(slot.inspection.rpcCalls.find(call => call.method === "start")?.input).toMatchObject({ threadId: "thread-1", mode: "review", tunnelMode: "custom" });
+    // The confirm is in the composer, which the dialog covers, so the dialog steps aside.
+    expect(slot.queryByRole("dialog")).toBeNull();
+
+    // Opened again, the dialog shows the wait, with Cancel.
+    await openSharing(app);
+    expect(slot.getByText("Waiting for your OK")).toBeTruthy();
+    expect(slot.getByText(/Nothing opens until you do/)).toBeTruthy();
+    fireEvent.click(slot.getByRole("button", { name: "Cancel" }));
+    await advance();
+    expect(cancelStart).toHaveBeenCalledTimes(1);
+    expect(slot.queryByText("Waiting for your OK")).toBeNull();
+    expect(slot.getByRole("button", { name: "Start sharing" })).toBeTruthy();
+
+    // After an approve, the share is there.
+    fireEvent.keyDown(slot.getByRole("dialog"), { key: "Escape" });
+    await advance();
     expect(slot.queryByRole("dialog")).toBeNull();
     share = makeShare({ mode: "review", tunnelMode: "custom" });
-    approved.resolve({ share });
-    await advance();
-    expect(slot.inspection.rpcCalls.find(call => call.method === "start")?.input).toMatchObject({ threadId: "thread-1", mode: "review", tunnelMode: "custom" });
+    await openSharing(app);
     // New shares have no access code. The owner adds guests instead.
     expect(slot.getByRole("textbox", { name: "Guest name" })).toBeTruthy();
     expect(slot.queryByRole("button", { name: "Rotate code" })).toBeNull();
@@ -522,6 +539,10 @@ describe("Session Share modal", () => {
     await advance();
     expect(addGuest.mock.calls[0]![0]).toMatchObject({ shareId: "share-1", login: "Pat@Example.com", role: "reviewer" });
     expect(slot.getByText("pat@example.com")).toBeTruthy();
+    // A login row has no guest tag, and the link says it is tailnet-only.
+    expect(slot.queryByText("a1")).toBeNull();
+    expect(slot.getByText("Tailnet link")).toBeTruthy();
+    expect(slot.queryByText("Public link")).toBeNull();
     expect(slot.getByText("Not seen yet")).toBeTruthy();
     expect(slot.queryByText(/Link for/)).toBeNull();
   });

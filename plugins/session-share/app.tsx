@@ -19,6 +19,7 @@ import { cn } from "@/lib/utils";
 import { AUDIT_EVENT_LABELS } from "./audit-labels";
 import type {
   AuditRowStatus,
+  PendingStart,
   rpcContract,
   ShareGuestStatus,
   ShareMode,
@@ -374,24 +375,38 @@ function GuestsSection({
             {tailnet ? "No guests yet. Add a Tailscale login. Only listed logins get in." : "No guests yet. Add one to get a link."}
           </p>
         ) : (
-          <ul className="divide-y divide-border rounded-md border border-border">
+          <ul className="m-0 list-none divide-y divide-border rounded-md border border-border p-0">
             {guests.map((guest) => (
               <li className="flex h-10 items-center gap-2 pl-3 pr-1 text-xs" key={guest.id}>
-                <span className="min-w-0 flex-1 truncate">
+                <span
+                  className="min-w-0 flex-1 truncate"
+                  // A tooltip only when the name or login is cut off.
+                  onMouseEnter={(event) => {
+                    const cell = event.currentTarget;
+                    cell.title = cell.scrollWidth > cell.clientWidth ? guest.login ?? guest.name : "";
+                  }}
+                >
                   <span className="text-sm text-foreground">{guest.login ?? guest.name}</span>
-                  {" "}
-                  <span className="font-mono text-muted-foreground" title={guest.id}>{guestTag(guest.id)}</span>
+                  {/* A login is already unique, so it needs no guest tag. */}
+                  {!guest.login && (
+                    <>
+                      {" "}
+                      <span className="font-mono text-muted-foreground" title={guest.id}>{guestTag(guest.id)}</span>
+                    </>
+                  )}
                 </span>
-                {guest.watching && (
-                  <span className="flex shrink-0 items-center gap-1.5 text-success">
-                    <WatchingDot />
-                    Watching
-                  </span>
-                )}
                 <span className="w-[4.5rem] shrink-0 rounded border border-border text-center leading-5 text-muted-foreground">
                   {guest.role === "reviewer" ? "Reviewer" : "Viewer"}
                 </span>
-                <span className="w-[5.25rem] shrink-0 whitespace-nowrap text-muted-foreground">{guest.redeemedAt ? "Joined" : tailnet ? "Not seen yet" : "Link not used"}</span>
+                {/* Watching means joined, so it takes the status column and leaves room for the name. */}
+                {guest.watching ? (
+                  <span className="flex w-[5.25rem] shrink-0 items-center gap-1.5 whitespace-nowrap text-success">
+                    <WatchingDot />
+                    Watching
+                  </span>
+                ) : (
+                  <span className="w-[5.25rem] shrink-0 whitespace-nowrap text-muted-foreground">{guest.redeemedAt ? "Joined" : tailnet ? "Not seen yet" : "Link not used"}</span>
+                )}
                 <Button
                   aria-label={`Remove ${guest.name}`}
                   className="size-8 shrink-0 text-muted-foreground hover:text-destructive"
@@ -508,10 +523,11 @@ function DurationSelect({
   );
 }
 
-function SessionSharePanel({ threadId, onClose, onReopen }: { threadId: string; onClose(): void; onReopen(): void }) {
+function SessionSharePanel({ threadId, onClose }: { threadId: string; onClose(): void }) {
   const rpc = useRpc<typeof rpcContract>();
   const { openUrl } = useBbNavigate();
   const [share, setShare] = useState<ShareStatus | null>(null);
+  const [pending, setPending] = useState<PendingStart | null>(null);
   const [configuration, setConfiguration] =
     useState<ConfigurationState | null>(null);
   const [mode, setMode] = useState<ShareMode | null>(null);
@@ -533,6 +549,7 @@ function SessionSharePanel({ threadId, onClose, onReopen }: { threadId: string; 
     const result = await rpc.call("status", { threadId });
     if (version !== requestVersion.current) return;
     setShare(result.share);
+    setPending(result.pending);
     const next: ConfigurationState = {
       customHostname: result.customHostname,
       cloudflaredAvailable: result.cloudflaredAvailable,
@@ -609,10 +626,6 @@ function SessionSharePanel({ threadId, onClose, onReopen }: { threadId: string; 
     const tunnelMode = tunnelModeFor(wayIn, configuration);
     setBusy(true);
     announce("");
-    // A public way in waits for the owner's answer in the thread composer,
-    // which this dialog covers. Close it, and open it again once the share starts.
-    const needsApproval = tunnelMode !== "serve";
-    if (needsApproval) onClose();
     try {
       const result = await rpc.call("start", {
         threadId,
@@ -621,10 +634,31 @@ function SessionSharePanel({ threadId, onClose, onReopen }: { threadId: string; 
         tunnelMode,
       });
       setShare(result.share);
-      announce(
-        result.share.ready ? "Public viewer is ready. Add a guest to get a link." : "Publishing DNS…",
-      );
-      if (needsApproval) onReopen();
+      setPending(result.pending);
+      if (result.share) {
+        announce(result.share.ready ? "Viewer is ready. Add a guest to get a link." : "Publishing DNS…");
+      } else {
+        // A public way in waits for the owner's OK in the thread composer,
+        // which this dialog covers. Approving there opens the dialog again.
+        onClose();
+      }
+    } catch (error) {
+      announce(error instanceof Error ? error.message : String(error), true);
+    } finally {
+      operation.current = false;
+      setBusy(false);
+    }
+  }
+
+  async function cancelPending() {
+    if (operation.current) return;
+    operation.current = true;
+    requestVersion.current++;
+    setBusy(true);
+    try {
+      await rpc.call("cancelStart", { threadId });
+      setPending(null);
+      announce("");
     } catch (error) {
       announce(error instanceof Error ? error.message : String(error), true);
     } finally {
@@ -719,7 +753,7 @@ function SessionSharePanel({ threadId, onClose, onReopen }: { threadId: string; 
         </section>
 
         <CopyField
-          label="Public link"
+          label={share.tunnelMode === "serve" ? "Tailnet link" : "Public link"}
           onCopied={() => announce("Link copied.")}
           onCopyFailed={() => announce("Could not copy the link.", true)}
           value={share.publicUrl}
@@ -801,6 +835,39 @@ function SessionSharePanel({ threadId, onClose, onReopen }: { threadId: string; 
       >
         <ActivityMotion motion="spin" icon="Loading" className="size-4" aria-hidden />
         <span className="sr-only">Loading share settings</span>
+      </div>
+      <ShareDialogFooter status={statusMessage} />
+      </>
+    );
+  }
+
+  if (pending) {
+    return (
+      <>
+      <div className="space-y-3 p-4">
+        <section className="space-y-1.5">
+          <SectionHeading>Status</SectionHeading>
+          <div className="flex items-center gap-2 text-xs">
+            <span className="size-2 rounded-full bg-muted-foreground/50" />
+            <span className="font-medium text-foreground">
+              {pending.error ? "Did not start" : "Waiting for your OK"}
+            </span>
+            <span className="ml-auto whitespace-nowrap text-muted-foreground">{WAY_IN_SHORT[pending.tunnelMode]}</span>
+          </div>
+        </section>
+        {pending.error ? (
+          <Warning role="alert"><p>{pending.error}</p></Warning>
+        ) : (
+          <p className="text-xs text-muted-foreground">
+            Approve the public link in the thread composer. Nothing opens until you do.
+            No answer by {new Date(pending.expiresAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })} means no.
+          </p>
+        )}
+        <div className="flex justify-end">
+          <Button disabled={busy} onClick={() => void cancelPending()} type="button" variant="outline">
+            {pending.error ? "Dismiss" : "Cancel"}
+          </Button>
+        </div>
       </div>
       <ShareDialogFooter status={statusMessage} />
       </>
@@ -965,7 +1032,7 @@ function SessionShareOverlay() {
             <DialogPrimitive.Title className="text-sm font-semibold">Session Share</DialogPrimitive.Title>
             <DialogPrimitive.Description className="sr-only">Share the conversation or collect app feedback.</DialogPrimitive.Description>
           </div>
-          <SessionSharePanel key={threadId} onClose={() => setOpen(false)} onReopen={() => setOpen(true)} threadId={threadId} />
+          <SessionSharePanel key={threadId} onClose={() => setOpen(false)} threadId={threadId} />
         </DialogPrimitive.Content>
       </DialogPrimitive.Portal>
     </DialogPrimitive.Root>
@@ -984,7 +1051,11 @@ function PublicShareConfirm({ interaction, submit }: PluginPendingInteractionPro
   function answer(approve: boolean) {
     if (sending) return;
     setSending(true);
-    void submit({ approve }).finally(() => setSending(false));
+    void submit({ approve }).then(() => {
+      if (!approve) return;
+      const detail: OpenShareRequest = { threadId: interaction.threadId, returnFocusTo: null };
+      window.dispatchEvent(new CustomEvent(OPEN_SHARE, { detail }));
+    }, () => undefined).finally(() => setSending(false));
   }
   return (
     <div className="space-y-2 p-3 text-sm">
