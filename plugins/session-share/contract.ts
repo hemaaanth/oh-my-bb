@@ -68,11 +68,13 @@ export const rpcContract = defineRpcContract({
   },
   revoke: {
     input: z.object({ shareId: z.string() }).strict(),
-    output: z.object({ stopped: z.boolean() }),
+    /** Set when access is closed but the revoke is not yet on disk. */
+    output: z.object({ stopped: z.boolean(), warning: z.string().optional() }),
   },
   stop: {
     input: z.object({ threadId: z.string() }).strict(),
-    output: z.object({ stopped: z.boolean() }),
+    /** Set when access is closed but the revoke is not yet on disk. */
+    output: z.object({ stopped: z.boolean(), warning: z.string().optional() }),
   },
 });
 

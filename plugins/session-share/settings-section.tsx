@@ -51,8 +51,8 @@ function SessionShareSettings() {
   useEffect(() => setShownCodes((current) => keepLiveCodes(current, shares)), [shares]);
 
   async function revoke(shareId: string) {
-    await rpc.call("revoke", { shareId });
-    setMessage("Share revoked.");
+    const result = await rpc.call("revoke", { shareId });
+    setMessage(result.warning ?? "Share revoked.");
     await refresh();
   }
 

@@ -313,9 +313,9 @@ function SessionSharePanel({ threadId }: { threadId: string }) {
     setBusy(true);
     announce("");
     try {
-      await rpc.call("revoke", { shareId });
+      const result = await rpc.call("revoke", { shareId });
       setShare((current) => current?.id === shareId ? null : current);
-      announce("Share revoked.");
+      announce(result.warning ?? "Share revoked.", Boolean(result.warning));
     } catch (error) {
       announce(error instanceof Error ? error.message : String(error), true);
       throw error;
