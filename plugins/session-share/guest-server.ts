@@ -118,6 +118,10 @@ export interface GuestProxyRequest {
   targetUrl: string | null;
   publicOrigin: string;
   publicProxyBase: string;
+  /** The guest session that asked, or null for a shared public asset. */
+  participantRef: string | null;
+  /** False once that guest's preview access, or the share, has ended. */
+  stillAllowed: StillAllowed;
 }
 
 export interface GuestProxyResponse {
@@ -155,7 +159,7 @@ export interface GuestShareRegistration {
   publicHost?(): string | null;
   getState(participantRef: string, stillAllowed: StillAllowed): Promise<GuestState>;
   submitFeedback(input: GuestFeedback, participantRef: string, stillAllowed: StillAllowed): Promise<GuestCaptureResult | void>;
-  uploadScreenshot?(input: { token: string; kind: "element" | "viewport"; mime: "image/png" | "image/webp" | "image/jpeg"; screenshot: string }): Promise<void>;
+  uploadScreenshot?(input: { token: string; url: string; kind: "element" | "viewport"; mime: "image/png" | "image/webp" | "image/jpeg"; screenshot: string }): Promise<void>;
   /** Moves only this guest's own preview. Other guests and the owner keep theirs. */
   navigate?(url: string, participantRef: string, stillAllowed: StillAllowed): Promise<GuestNavigation>;
   loadScreenshot?(input: {
@@ -580,6 +584,8 @@ export async function createGuestServer(
           targetUrl: null,
           publicOrigin,
           publicProxyBase: `${publicOrigin}/s/${encodeURIComponent(shareId)}/proxy`,
+          participantRef: null,
+          stillAllowed: () => shareLive(Date.now()),
         });
         response.statusCode = asset.status;
         response.setHeader("cache-control", "no-store");
@@ -708,6 +714,10 @@ export async function createGuestServer(
       if (bootstrap || resource) {
         const proxyToken = (bootstrap ?? resource)![1]!;
         const proxySession = proxySessions.get(proxyToken);
+        const proxyStillAllowed: StillAllowed = () => {
+          const at = Date.now();
+          return shareLive(at) && proxySession !== undefined && proxySessions.get(proxyToken) === proxySession && proxySession.expiresAt > at;
+        };
         if (!proxySession || proxySession.shareId !== shareId || proxySession.expiresAt <= now) {
           if (proxySession) proxySessions.delete(proxyToken);
           sendJson(response, 401, { error: "Shared preview access expired." });
@@ -743,9 +753,10 @@ export async function createGuestServer(
           targetUrl: target.href,
           publicOrigin,
           publicProxyBase,
+          participantRef: proxySession.participantRef,
+          stillAllowed: proxyStillAllowed,
         });
-        const proxyAt = Date.now();
-        if (!shareLive(proxyAt) || proxySessions.get(proxyToken) !== proxySession || proxySession.expiresAt <= proxyAt) {
+        if (!proxyStillAllowed()) {
           sendJson(response, 401, { error: "Shared preview access expired." });
           return;
         }
@@ -836,7 +847,7 @@ export async function createGuestServer(
         }
         receipt.kinds.add(body.kind);
         try {
-          await share.uploadScreenshot({ token: receipt.token, kind: body.kind, mime: body.mime, screenshot: body.screenshot });
+          await share.uploadScreenshot({ token: receipt.token, url: receipt.pageUrl, kind: body.kind, mime: body.mime, screenshot: body.screenshot });
         } catch (error) {
           receipt.kinds.delete(body.kind);
           throw error;
