@@ -11,4 +11,5 @@ export const AUDIT_EVENT_LABELS: Record<AuditRowStatus["event"], string> = {
   redeem_refused: "Invite refused",
   guest_removed: "Guest removed",
   refused: "Action refused",
+  stop_failed: "Stop failed",
 };

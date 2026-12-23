@@ -88,6 +88,7 @@ const PUBLIC_WAYS_IN: ReadonlySet<TunnelMode> = new Set(["quick", "custom", "fun
 const ADDRESS_CHANGED_NOTE = "The address changed after a restart. Links you have not sent yet name the old address: resend them.";
 export const PUBLIC_CONFIRM_RENDERER = "public-share-confirm";
 const PUBLIC_CONFIRM_TIMEOUT_MS = 5 * 60_000;
+const START_CANCELLED = "The start was cancelled.";
 const isApproval = (value: unknown): boolean =>
   value !== null && typeof value === "object" && (value as { approve?: unknown }).approve === true;
 /** Renew a Pinpoint guest pass when less than this much of its hour is left. */
@@ -351,6 +352,9 @@ export const PINPOINT_PASS_TTL_MS = 60 * 60_000;
 export const PASS_REVOKE_MAX_AGE_MS = PASS_ISSUE_DEADLINE_MS + PINPOINT_PASS_TTL_MS + 60 * 60_000;
 /** A revoke result waits at most this long for the revoke to reach disk. */
 const REVOKE_SAVE_WAIT_MS = 5_000;
+/** Stop waits this long for Tailscale to confirm, then warns. */
+const TAILSCALE_STOP_WAIT_MS = 20_000;
+const WAY_IN_STOP_UNCONFIRMED = "Tailscale has not confirmed the stop yet. Check the activity log.";
 export const REVOKE_NOT_SAVED_WARNING =
   "Guest access is closed now, but the revoke is not saved yet. The plugin keeps retrying. If BB restarts before a retry succeeds, guest access can come back.";
 export const CUT_OFF_NOT_CONFIRMED_WARNING =
@@ -365,6 +369,8 @@ type StopResult = {
   durable?: Promise<boolean>;
   /** True once Pinpoint confirmed the pass revoke; false after its first failure. */
   passRevoked?: Promise<boolean>;
+  /** Why the way in did not close, or null once it did. Absent when the share was not live. */
+  wayInClosed?: Promise<string | null>;
 };
 
 export default async function plugin(bb: BbPluginApi) {
@@ -434,6 +440,29 @@ export default async function plugin(bb: BbPluginApi) {
   const pendingStatus = (threadId: string): PendingStart | null => {
     const pending = pendingStarts.get(threadId);
     return pending ? { tunnelMode: pending.tunnelMode, expiresAt: pending.expiresAt, error: pending.error } : null;
+  };
+  /** Supersede the thread's waiting start. Its form closes and it opens nothing. */
+  const supersedePending = (threadId: string): boolean => {
+    const pending = pendingStarts.get(threadId);
+    if (!pending) return false;
+    pending.controller.abort();
+    pendingStarts.delete(threadId);
+    bb.realtime.publish("session-share", { shareId: null, threadId, state: "pending" });
+    return true;
+  };
+  /** A start that waits for the owner. Any later start or stop for the thread supersedes it. */
+  const addPending = (threadId: string, tunnelMode: TunnelMode) => {
+    // The caller publishes the new state, which replaces the old one.
+    pendingStarts.get(threadId)?.controller.abort();
+    const pending = {
+      tunnelMode,
+      expiresAt: Date.now() + PUBLIC_CONFIRM_TIMEOUT_MS,
+      error: null as string | null,
+      controller: new AbortController(),
+    };
+    pendingStarts.set(threadId, pending);
+    bb.realtime.publish("session-share", { shareId: null, threadId, state: "pending" });
+    return pending;
   };
   const markerKey = (shareId: string) => `${REVOKE_MARKER_PREFIX}${shareId}`;
   const assertMarkersRead = (): void => {
@@ -931,17 +960,20 @@ export default async function plugin(bb: BbPluginApi) {
     mode: TunnelMode,
     configuration: TunnelConfiguration,
     server: GuestServerHandle,
+    signal?: AbortSignal,
   ): Promise<TunnelHandle> {
     const state = tunnelState[mode];
     if (state.handle) return state.handle;
     const target = await server.openWayIn(mode);
     if (!target) throw new Error(`The ${mode} way in is not available on this platform.`);
+    // The caller closes the listener. Open no tunnel for a cancelled start.
+    if (signal?.aborted) throw new Error(START_CANCELLED);
     const tailscalePort = mode === "funnel" || mode === "serve" ? configuration.tailscalePorts[mode] : null;
     if ((mode === "funnel" || mode === "serve") && tailscalePort === null) {
       throw new Error(`The ${mode === "serve" ? "Tailnet" : "Funnel"} port must be an integer between 1 and 65535.`);
     }
     const tunnel = mode === "funnel" || mode === "serve"
-      ? await startTailscaleWayIn({ tailscalePath: configuration.tailscalePath, wayIn: mode, port: tailscalePort!, target })
+      ? await startTailscaleWayIn({ tailscalePath: configuration.tailscalePath, wayIn: mode, port: tailscalePort!, target, signal })
       : await startCloudflareTunnel({
           cloudflaredPath: configuration.cloudflaredPath,
           localUrl: target,
@@ -1067,8 +1099,9 @@ export default async function plugin(bb: BbPluginApi) {
    * Drop the handles no live share uses, at once, then stop them. Callers that
    * do not wait still see the handles gone; `teardown` tracks the slow part.
    */
-  function stopUnusedInfrastructure(mode: TunnelMode): Promise<void> {
+  function stopUnusedInfrastructure(mode: TunnelMode): Promise<string | null> {
     const stops: Promise<unknown>[] = [];
+    let problem: string | null = null;
     const modeStillUsed = Array.from(shares.values()).some(
       (share) => share.status.tunnelMode === mode,
     );
@@ -1080,9 +1113,10 @@ export default async function plugin(bb: BbPluginApi) {
       state.ready = false;
       state.retryCount = 0;
       if (tunnel) {
-        stops.push(tunnel.stop().catch((error) =>
-          bb.log.warn(`could not stop ${mode} tunnel: ${String(error)}`),
-        ));
+        stops.push(tunnel.stop().catch((error) => {
+          problem = error instanceof Error ? error.message : String(error);
+          bb.log.warn(`could not stop ${mode} tunnel: ${problem}`);
+        }));
       }
       // Its listener closes with its last share.
       if (guestServer && shares.size > 0) {
@@ -1098,7 +1132,7 @@ export default async function plugin(bb: BbPluginApi) {
         bb.log.warn(`could not stop guest server: ${String(error)}`),
       ));
     }
-    const done = Promise.all(stops).then(() => undefined);
+    const done = Promise.all(stops).then(() => problem);
     teardown = Promise.all([teardown, done]).then(() => undefined);
     return done;
   }
@@ -1147,17 +1181,25 @@ export default async function plugin(bb: BbPluginApi) {
       threadId,
       state: "stopped",
     });
+    let wayInClosed: Promise<string | null> | undefined;
     if (current) {
       const mode = current.status.tunnelMode;
       // Drop the handles in queue order, but do not hold the queue while they
       // stop. A later start awaits `teardown` before it reuses the port.
-      void serialize(async () => {
-        void stopUnusedInfrastructure(mode);
+      wayInClosed = new Promise((resolve) => {
+        void serialize(async () => {
+          resolve(stopUnusedInfrastructure(mode));
+        }).catch(() => resolve("The way in did not close."));
+      });
+      // A way in that stays open, such as Funnel, is in the activity log.
+      void wayInClosed.then((problem) => {
+        if (problem) writeAudit(shareId, threadId, "stop_failed", { reason: problem });
       });
     }
     return {
       state: rowGone ? "stopped" : "stopped-unsaved",
       ...(entry ? { durable: entry.durable.promise, passRevoked: entry.passRevoked.promise } : {}),
+      ...(wayInClosed ? { wayInClosed } : {}),
     };
   }
 
@@ -1168,8 +1210,17 @@ export default async function plugin(bb: BbPluginApi) {
   async function revokeShare(shareId: string, reason: string): Promise<{ stopped: boolean; warning?: string }> {
     // The wait limit counts from here, so the synchronous stop is inside it.
     const deadline = Date.now() + REVOKE_SAVE_WAIT_MS;
-    const { state, durable, passRevoked } = stopShare(shareId, reason);
+    const tunnelMode = shares.get(shareId)?.status.tunnelMode;
+    const { state, durable, passRevoked, wayInClosed } = stopShare(shareId, reason);
     if (state === "not-found") return { stopped: false };
+    // A Tailscale handler outlives this plugin. Report a stop only once it is gone.
+    if (wayInClosed && (tunnelMode === "funnel" || tunnelMode === "serve")) {
+      const problem = await Promise.race([
+        wayInClosed,
+        delay(TAILSCALE_STOP_WAIT_MS, WAY_IN_STOP_UNCONFIRMED, { ref: false }),
+      ]);
+      if (problem) return { stopped: true, warning: `Guests lost access, but ${problem}` };
+    }
     if (!durable) return { stopped: true };
     const saved = await beforeDeadline(durable, deadline);
     // Only a stored row can bring access back. A pass alone just runs out.
@@ -1285,6 +1336,8 @@ export default async function plugin(bb: BbPluginApi) {
       tunnelMode: TunnelMode;
     },
     restored?: PersistentShare,
+    /** Aborts a new start. It is checked after every await, before anything is kept. */
+    signal?: AbortSignal,
   ): Promise<ShareStatus> {
     if (restored && shares.has(restored.id)) {
       return shares.get(restored.id)!.status;
@@ -1302,7 +1355,10 @@ export default async function plugin(bb: BbPluginApi) {
     }
     // A revoke may land during any await of a restore. Check the stored row
     // before each step that opens something, and again before saving.
+    // A cancelled start checks the same points. The catch below tears down
+    // whatever an await had opened.
     const assertStillStored = () => {
+      if (signal?.aborted) throw new Error(START_CANCELLED);
       if (restored && !storedShare(restored.id)) {
         throw new Error("This shared session was revoked while it was restoring.");
       }
@@ -1312,7 +1368,9 @@ export default async function plugin(bb: BbPluginApi) {
     if (shares.size >= MAX_LIVE_SHARES) {
       throw new Error(`Stop a shared session first. At most ${MAX_LIVE_SHARES} can be live.`);
     }
+    assertStillStored();
     const configuration = await settings.get();
+    assertStillStored();
     const port = parsePort(configuration.viewerPort);
     const tunnelConfiguration = normalizeTunnelConfiguration(configuration);
     const { customHostname, tunnelToken } = tunnelConfiguration;
@@ -1364,7 +1422,9 @@ export default async function plugin(bb: BbPluginApi) {
         input.tunnelMode,
         tunnelConfiguration,
         server,
+        signal,
       );
+      assertStillStored();
 
       const startedAt = restored?.startedAt ?? Date.now();
       const expiresAt = restored
@@ -1835,7 +1895,11 @@ export default async function plugin(bb: BbPluginApi) {
         // A failed row read must not skip the teardown below.
         bb.log.warn(`could not check the restored share ${restored?.id ?? shareId}: ${String(revokeError)}`);
       }
-      await stopUnusedInfrastructure(input.tunnelMode);
+      const problem = await stopUnusedInfrastructure(input.tunnelMode);
+      if (problem) {
+        writeAudit(shareId, input.threadId, "stop_failed", { reason: problem });
+        throw new Error(`${error instanceof Error ? error.message : String(error)} ${problem}`);
+      }
       throw error;
     }
   }
@@ -1889,7 +1953,8 @@ export default async function plugin(bb: BbPluginApi) {
         title: isApproval(value) ? "Approved a public share link" : "Denied a public share link",
       }),
     }, { signal });
-    if (signal?.aborted || result.outcome !== "submitted" || !isApproval(result.value)) {
+    if (signal?.aborted) throw new Error(START_CANCELLED);
+    if (result.outcome !== "submitted" || !isApproval(result.value)) {
       throw new Error("The owner did not approve a public link.");
     }
   }
@@ -2078,20 +2143,14 @@ export default async function plugin(bb: BbPluginApi) {
       return { share: currentThreadShare(threadId) };
     },
     async start(input) {
+      const { threadId } = input;
       if (!PUBLIC_WAYS_IN.has(input.tunnelMode)) {
+        supersedePending(threadId);
         return serialize(async () => ({ share: await startShare(input), pending: null }));
       }
       // Do not wait for the owner here: BB Connect ends an RPC with no answer
       // after 30 seconds. The confirm runs on its own; the dialog shows it.
-      const { threadId } = input;
-      pendingStarts.get(threadId)?.controller.abort();
-      const pending = {
-        tunnelMode: input.tunnelMode,
-        expiresAt: Date.now() + PUBLIC_CONFIRM_TIMEOUT_MS,
-        error: null as string | null,
-        controller: new AbortController(),
-      };
-      pendingStarts.set(threadId, pending);
+      const pending = addPending(threadId, input.tunnelMode);
       const current = () => !disposed && !pending.controller.signal.aborted && pendingStarts.get(threadId) === pending;
       const signal = () => bb.realtime.publish("session-share", { shareId: null, threadId, state: "pending" });
       void (async () => {
@@ -2104,24 +2163,19 @@ export default async function plugin(bb: BbPluginApi) {
             return;
           }
           try {
-            await startShare(input);
+            // A cancel or a newer start or stop aborts this one at its next step.
+            await startShare(input, undefined, pending.controller.signal);
             pendingStarts.delete(threadId);
           } catch (error) {
-            pending.error = error instanceof Error ? error.message : String(error);
+            if (current()) pending.error = error instanceof Error ? error.message : String(error);
           }
         }).catch(() => undefined);
         if (!disposed) signal();
       })();
-      signal();
       return { share: null, pending: pendingStatus(threadId) };
     },
     cancelStart({ threadId }) {
-      const pending = pendingStarts.get(threadId);
-      if (!pending) return { cancelled: false };
-      pending.controller.abort();
-      pendingStarts.delete(threadId);
-      bb.realtime.publish("session-share", { shareId: null, threadId, state: "pending" });
-      return { cancelled: true };
+      return { cancelled: supersedePending(threadId) };
     },
     list() {
       return {
@@ -2146,9 +2200,17 @@ export default async function plugin(bb: BbPluginApi) {
     },
     // Revokes skip the owner queue. See stopShare.
     revoke({ shareId }) {
+      let threadId = shares.get(shareId)?.status.threadId;
+      try {
+        threadId ??= storedShare(shareId)?.threadId;
+      } catch {
+        // A failed read must not block the revoke itself.
+      }
+      if (threadId) supersedePending(threadId);
       return revokeShare(shareId, "owner revoked");
     },
     stop({ threadId }) {
+      supersedePending(threadId);
       const shareId = shareIdForThread(threadId);
       return shareId ? revokeShare(shareId, "owner stopped") : { stopped: false };
     },
@@ -2264,13 +2326,24 @@ export default async function plugin(bb: BbPluginApi) {
             return { exitCode: 2, stderr: "--tunnel must be quick, custom, funnel or serve.\n" };
           }
           // The CLI may wait: its timeout is far longer than the confirm.
-          await confirmPublicStart(threadId, tunnelMode.data, ctx.signal);
-          const share = await serialize(() => {
-            // The caller gave up while the owner answered: open nothing.
-            if (ctx.signal?.aborted) throw new Error("The start was cancelled.");
-            return startShare({ threadId, durationMinutes, mode, tunnelMode: tunnelMode.data });
-          });
-          return { exitCode: 0, stdout: `Share started.\n${describeShare(share)}` };
+          // Like the dialog, a later start or stop for the thread supersedes it.
+          const pending = PUBLIC_WAYS_IN.has(tunnelMode.data)
+            ? addPending(threadId, tunnelMode.data)
+            : (supersedePending(threadId), { controller: new AbortController() });
+          const abort = () => pending.controller.abort();
+          ctx.signal?.addEventListener("abort", abort, { once: true });
+          if (ctx.signal?.aborted) abort();
+          try {
+            await confirmPublicStart(threadId, tunnelMode.data, pending.controller.signal);
+            const share = await serialize(() =>
+              // The caller gave up while the owner answered: open nothing.
+              startShare({ threadId, durationMinutes, mode, tunnelMode: tunnelMode.data }, undefined, pending.controller.signal),
+            );
+            return { exitCode: 0, stdout: `Share started.\n${describeShare(share)}` };
+          } finally {
+            ctx.signal?.removeEventListener("abort", abort);
+            if (pendingStarts.get(threadId) === pending) supersedePending(threadId);
+          }
         }
         if (command === "list") {
           const all = listKnownShares();
@@ -2349,6 +2422,7 @@ export default async function plugin(bb: BbPluginApi) {
         if (command === "stop") {
           const threadId = positionals[0] ?? ctx.threadId;
           if (!threadId) return { exitCode: 1, stderr: "No thread id." };
+          supersedePending(threadId);
           const shareId = shareIdForThread(threadId);
           const result = shareId ? await revokeShare(shareId, "stopped via CLI") : { stopped: false };
           if (result.warning) return { exitCode: 1, stdout: "Share revoked.", stderr: result.warning };

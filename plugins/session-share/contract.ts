@@ -19,7 +19,7 @@ export const shareGuestSchema = z
   .strict();
 export const auditEventSchema = z.enum([
   "share_started", "share_stopped", "share_expired", "code_rotated",
-  "invite_created", "joined", "redeem_refused", "guest_removed", "refused",
+  "invite_created", "joined", "redeem_refused", "guest_removed", "refused", "stop_failed",
 ]);
 /** One audit row. It never holds secrets, cookies, invite codes or addresses. */
 export const auditRowSchema = z
