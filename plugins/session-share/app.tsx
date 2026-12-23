@@ -656,9 +656,10 @@ function SessionSharePanel({ threadId, onClose }: { threadId: string; onClose():
     requestVersion.current++;
     setBusy(true);
     try {
-      await rpc.call("cancelStart", { threadId });
+      const result = await rpc.call("cancelStart", { threadId });
       setPending(null);
-      announce("");
+      // A cleanup that failed, such as Funnel still on, is never a clean cancel.
+      announce(result.warning ?? "", Boolean(result.warning));
     } catch (error) {
       announce(error instanceof Error ? error.message : String(error), true);
     } finally {

@@ -19,7 +19,7 @@ export const shareGuestSchema = z
   .strict();
 export const auditEventSchema = z.enum([
   "share_started", "share_stopped", "share_expired", "code_rotated",
-  "invite_created", "joined", "redeem_refused", "guest_removed", "refused", "stop_failed",
+  "invite_created", "joined", "redeem_refused", "guest_removed", "refused", "stop_failed", "start_failed",
 ]);
 /** One audit row. It never holds secrets, cookies, invite codes or addresses. */
 export const auditRowSchema = z
@@ -121,7 +121,7 @@ export const rpcContract = defineRpcContract({
   /** Cancel a pending public start of the thread. Its confirm form closes and nothing opens. */
   cancelStart: {
     input: z.object({ threadId: z.string() }).strict(),
-    output: z.object({ cancelled: z.boolean() }),
+    output: z.object({ cancelled: z.boolean(), warning: z.string().optional() }),
   },
   list: {
     input: z.null(),

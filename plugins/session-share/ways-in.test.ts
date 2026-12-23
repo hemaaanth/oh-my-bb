@@ -18,7 +18,26 @@ const tunnel = vi.hoisted(() => {
 });
 vi.mock("./tunnel.js", () => ({ startCloudflareTunnel: tunnel.start }));
 
-import plugin, { PUBLIC_CONFIRM_RENDERER } from "./server.js";
+// Lets a test make the row delete fail, as a busy database would.
+const storeFaults = vi.hoisted(() => ({ failDelete: false }));
+vi.mock("./share-store.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./share-store.js")>();
+  return {
+    ...actual,
+    createShareStore: (database: Parameters<typeof actual.createShareStore>[0]) => {
+      const store = actual.createShareStore(database);
+      return {
+        ...store,
+        deleteShares(ids: readonly string[]) {
+          if (storeFaults.failDelete) throw new Error("SQLITE_BUSY: database is locked");
+          return store.deleteShares(ids);
+        },
+      };
+    },
+  };
+});
+
+import plugin, { PUBLIC_CONFIRM_RENDERER, REVOKE_NOT_SAVED_WARNING } from "./server.js";
 import { portUse, tailscaleAvailability, startTailscaleWayIn } from "./tailscale.js";
 
 /**
@@ -44,6 +63,9 @@ const serveConfig = () => JSON.parse(readFileSync(join(fakeDir, "serve.json"), "
 /** Make the fake stall on, or refuse, the calls that start with `prefix`. Null clears it. */
 const knob = (name: "delay" | "refuse", prefix: string | null) =>
   prefix === null ? rmSync(join(fakeDir, name), { force: true }) : writeFileSync(join(fakeDir, name), prefix);
+/** Once, right after the next call that starts with `prefix`, replace serve.json. */
+const inject = (prefix: string, config: unknown) =>
+  writeFileSync(join(fakeDir, "inject"), `${prefix}\n${typeof config === "string" ? config : JSON.stringify(config)}`);
 const calls = () => readFileSync(join(fakeDir, "calls.log"), "utf8").trim().split("\n").filter(Boolean);
 /** Another app's tailnet handler, on a sub-path of a port. */
 const otherApp = (port: number) => ({
@@ -61,6 +83,13 @@ const knob = (name) => fs.existsSync(dir + "/" + name) && args.join(" ").startsW
 if (knob("delay")) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 400);
 if (knob("refuse")) { process.stderr.write("refused by test\\n"); process.exit(1); }
 const serveFile = dir + "/serve.json";
+// "inject" holds a call prefix, a newline and a serve.json text. Once, right
+// after that call, it replaces serve.json: another app writing in between.
+const injectFile = dir + "/inject";
+if (fs.existsSync(injectFile)) {
+  const [prefix, ...rest] = fs.readFileSync(injectFile, "utf8").split("\\n");
+  if (args.join(" ").startsWith(prefix)) process.on("exit", () => { fs.writeFileSync(serveFile, rest.join("\\n")); fs.rmSync(injectFile, { force: true }); });
+}
 const read = () => JSON.parse(fs.readFileSync(serveFile, "utf8"));
 if (args[0] === "status") { process.stdout.write(fs.readFileSync(dir + "/status.json", "utf8")); process.exit(0); }
 if (args[0] === "serve" && args[1] === "status") { process.stdout.write(fs.readFileSync(serveFile, "utf8")); process.exit(0); }
@@ -116,6 +145,8 @@ afterEach(() => {
   setServe({});
   knob("delay", null);
   knob("refuse", null);
+  rmSync(join(fakeDir, "inject"), { force: true });
+  storeFaults.failDelete = false;
 });
 
 async function freePort(): Promise<number> {
@@ -541,15 +572,16 @@ describe("Tailscale port parser fails closed", () => {
     ["a JSON string", '"x"'],
     ["a number", 1],
   ])("%s is busy", async (_label, config) => {
-    for (const wayIn of ["serve", "funnel"] as const) expect(portUse(config, 443, wayIn)).toBe("busy");
+    for (const wayIn of ["serve", "funnel"] as const) expect(portUse(config, 443, wayIn, OURS)).toBe("busy");
     setServe(config);
     expect((await tailscaleAvailability("tailscale", "serve", 443)).reason).toBe("Port 443 already serves something else. Pick another port in Configuration.");
   });
 
   it("Serve never starts or stays on a port that Funnel makes public", () => {
     const funnelOn = { ...ours(443), AllowFunnel: { "node.example.ts.net:443": true } };
-    expect(portUse(funnelOn, 443, "funnel")).toBe("ours");
-    expect(portUse({ ...funnelOn, Web: { "node.example.ts.net:443": { Handlers: { "/": { Proxy: OURS.replace("funnel", "serve") } } } } }, 443, "serve")).toBe("busy");
+    expect(portUse(funnelOn, 443, "funnel", OURS)).toBe("ours");
+    const serveSocket = OURS.replace("funnel", "serve");
+    expect(portUse({ ...funnelOn, Web: { "node.example.ts.net:443": { Handlers: { "/": { Proxy: serveSocket } } } } }, 443, "serve", serveSocket)).toBe("busy");
   });
 
   it("empty output and {} are idle, and our own root handler is ours", async () => {
@@ -557,8 +589,26 @@ describe("Tailscale port parser fails closed", () => {
       setServe(config);
       expect(await tailscaleAvailability("tailscale", "serve", 443)).toEqual({ available: true, reason: null });
     }
-    expect(portUse({}, 443, "serve")).toBe("idle");
-    expect(portUse(ours(8443), 8443, "funnel")).toBe("ours");
+    expect(portUse({}, 443, "serve", OURS)).toBe("idle");
+    expect(portUse(ours(8443), 8443, "funnel", OURS)).toBe("ours");
+  });
+
+  it("only this runtime's exact socket is ours: another runtime's socket is busy and never replaced", async () => {
+    const other = "unix:/tmp/bb-session-share-other/serve.sock";
+    const theirs = { TCP: { 443: { HTTPS: true } }, Web: { "node.example.ts.net:443": { Handlers: { "/": { Proxy: other } } } } };
+    expect(portUse(theirs, 443, "serve", "unix:/tmp/bb-session-share-mine/serve.sock")).toBe("busy");
+    expect(portUse(theirs, 443, "serve", null)).toBe("busy");
+    expect(portUse(theirs, 443, "serve", other)).toBe("ours");
+    const instance = await host();
+    try {
+      await plugin(instance.bb);
+      setServe(theirs);
+      await expect(startRpc(instance, "thr_other_runtime", "serve")).rejects.toThrow(/Port 443 already serves something else/);
+      expect(serveConfig()).toEqual(theirs);
+      expect(calls().some((line) => /^(serve|funnel) (--bg|--https)/.test(line))).toBe(false);
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
   });
 });
 
@@ -611,6 +661,92 @@ describe("Funnel stop", () => {
     setServe(config);
     await expect(handle.stop()).rejects.toThrow(/Funnel is still on for port 8443/);
     expect(serveConfig().Web!["node.example.ts.net:8443"]!.Handlers["/"]!.Proxy).toBe("http://127.0.0.1:3000");
+  });
+
+  it("a start that finds another app's handler after the funnel call undoes itself and fails with a Start failed row", async () => {
+    const instance = await host();
+    try {
+      await plugin(instance.bb);
+      knob("delay", "funnel --bg");
+      await startRpc(instance, "thr_race", "funnel");
+      instance.harness.behavior.submitInteraction((await confirmForm(instance)).id, { approve: true });
+      // Another app adds a handler between our check and our funnel command.
+      await vi.waitFor(() => expect(calls().some((line) => line.startsWith("funnel --bg"))).toBe(true));
+      setServe(otherApp(8443));
+      await vi.waitFor(async () => expect((await threadState(instance, "thr_race")).pending?.error).toMatch(/Another app changed port 8443/));
+      const after = serveConfig();
+      expect(after.Web!["node.example.ts.net:8443"]).toEqual({ Handlers: { "/other/": { Proxy: "unix:/run/other-app/app.sock" } } });
+      expect(after.AllowFunnel?.["node.example.ts.net:8443"]).toBeUndefined();
+      expect((await threadState(instance, "thr_race")).share).toBeNull();
+      const { rows } = await instance.harness.behavior.callRpc("audit", { threadId: "thr_race" }) as { rows: { event: string; reason: string }[] };
+      expect(rows).toContainEqual(expect.objectContaining({ event: "start_failed", reason: expect.stringMatching(/Another app changed port 8443/) }));
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
+  it("stop re-reads the root right before it clears Funnel, and fails loudly when another app took it", async () => {
+    const instance = await host();
+    try {
+      await plugin(instance.bb);
+      await approvedStart(instance, "thr_took", "funnel");
+      const foreign = serveConfig();
+      foreign.Web!["node.example.ts.net:8443"]!.Handlers["/"] = { Proxy: "http://127.0.0.1:3000" };
+      // Stop's first read still shows our root. The other app writes right after it.
+      inject("serve status", foreign);
+      writeFileSync(join(fakeDir, "calls.log"), "");
+      const result = await instance.harness.behavior.runCli(["stop", "thr_took"], {} as never) as { exitCode: number; stderr: string };
+      expect(result).toMatchObject({ exitCode: 1, stderr: expect.stringMatching(/its root is not this share's socket/) });
+      expect(calls().filter((line) => line.startsWith("serve status"))).toHaveLength(2);
+      expect(calls().some((line) => /^serve --(bg|https)/.test(line))).toBe(false);
+      expect(serveConfig()).toEqual(foreign);
+      const { rows } = await instance.harness.behavior.callRpc("audit", { threadId: "thr_took" }) as { rows: { event: string }[] };
+      expect(rows).toContainEqual(expect.objectContaining({ event: "stop_failed" }));
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
+  it.each([["[]", "[]"], ["null", "null"], ["garbage", "garbage{"]])(
+    "stop fails when the final read is %s: nothing confirms the handler is gone",
+    async (_label, finalRead) => {
+      const instance = await host();
+      try {
+        await plugin(instance.bb);
+        await approvedStart(instance, "thr_final", "funnel");
+        inject("serve --https=8443 --set-path=/ off", finalRead);
+        const result = await instance.harness.behavior.runCli(["stop", "thr_final"], {} as never) as { exitCode: number; stderr: string };
+        expect(result).toMatchObject({ exitCode: 1, stderr: expect.stringMatching(/port 8443/) });
+        const { rows } = await instance.harness.behavior.callRpc("audit", { threadId: "thr_final" }) as { rows: { event: string }[] };
+        expect(rows).toContainEqual(expect.objectContaining({ event: "stop_failed" }));
+      } finally {
+        await instance.harness.lifecycle.dispose();
+      }
+    },
+  );
+
+  it("revoke shows every warning: Funnel still on and the revoke not saved", async () => {
+    const instance = await host();
+    const kv = instance.bb.storage.kv;
+    const set = kv.set.bind(kv);
+    let failSet = false;
+    kv.set = (async (key: string, value: unknown) => {
+      if (failSet && key.startsWith("revoked-share:")) throw new Error("SQLITE_BUSY: database is locked");
+      return set(key, value as never);
+    }) as typeof kv.set;
+    try {
+      await plugin(instance.bb);
+      const share = await approvedStart(instance, "thr_both", "funnel");
+      knob("refuse", "serve --bg");
+      storeFaults.failDelete = true;
+      failSet = true;
+      const { warning } = await instance.harness.behavior.callRpc("revoke", { shareId: share.id }) as { warning?: string };
+      expect(warning).toContain("Guests lost access, but Funnel is still on for port 8443");
+      expect(warning).toContain(REVOKE_NOT_SAVED_WARNING);
+    } finally {
+      storeFaults.failDelete = false;
+      await instance.harness.lifecycle.dispose();
+    }
   });
 });
 
@@ -709,6 +845,49 @@ describe("cancel during start", () => {
       noTailscaleConfig();
       expect(await threadState(instance, "thr_ui")).toMatchObject({ share: null, pending: null });
       expect(await instance.harness.behavior.callRpc("list", null)).toEqual({ shares: [] });
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
+  it("UI Cancel reports the cleanup failure when Funnel stays on", async () => {
+    const instance = await host();
+    try {
+      await plugin(instance.bb);
+      knob("delay", "funnel --bg");
+      knob("refuse", "serve --bg");
+      await startRpc(instance, "thr_ui_stuck", "funnel");
+      instance.harness.behavior.submitInteraction((await confirmForm(instance)).id, { approve: true });
+      await vi.waitFor(() => expect(calls().some((line) => line.startsWith("funnel --bg"))).toBe(true));
+      expect(await instance.harness.behavior.callRpc("cancelStart", { threadId: "thr_ui_stuck" })).toEqual({
+        cancelled: true,
+        warning: expect.stringMatching(/^The start was cancelled, but .*Funnel is still on for port 8443/),
+      });
+      expect(serveConfig().AllowFunnel?.["node.example.ts.net:8443"]).toBe(true);
+      expect(await instance.harness.behavior.callRpc("list", null)).toEqual({ shares: [] });
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
+  it("a replacement start cancelled while queued leaves the current share live", async () => {
+    const instance = await host();
+    try {
+      await plugin(instance.bb);
+      const kept = await approvedStart(instance, "thr_keep", "quick");
+      // Another owner action holds the queue while the replacement waits.
+      knob("delay", "serve status");
+      const blocker = startRpc(instance, "thr_block", "serve").catch(() => undefined);
+      await vi.waitFor(() => expect(calls().some((line) => line.startsWith("serve status"))).toBe(true));
+      const caller = new AbortController();
+      const run = instance.harness.behavior.runCli(["start", "thr_keep", "--tunnel", "quick"], { signal: caller.signal } as never);
+      instance.harness.behavior.submitInteraction((await confirmForm(instance)).id, { approve: true });
+      await settle();
+      caller.abort();
+      expect(await run).toMatchObject(cancelled);
+      await blocker;
+      expect((await threadState(instance, "thr_keep")).share).toMatchObject({ id: kept.id });
+      expect(tunnel.stop).not.toHaveBeenCalled();
     } finally {
       await instance.harness.lifecycle.dispose();
     }

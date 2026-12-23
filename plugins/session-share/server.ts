@@ -43,7 +43,7 @@ import {
   renderSharedMarkdown,
 } from "./markdown.js";
 import { startCloudflareTunnel, type TunnelHandle } from "./tunnel.js";
-import { startTailscaleWayIn, TAILSCALE_PORTS, tailscaleAvailability } from "./tailscale.js";
+import { startTailscaleWayIn, TAILSCALE_PORTS, tailscaleAvailability, TailscalePortChanged } from "./tailscale.js";
 import {
   SHARE_MIGRATIONS,
   createShareStore,
@@ -436,7 +436,8 @@ export default async function plugin(bb: BbPluginApi) {
    * Public starts that wait for the owner's OK, by thread. Memory only: a
    * restart forgets them, and the host closes their forms, so nothing opens.
    */
-  const pendingStarts = new Map<string, PendingStart & { controller: AbortController }>();
+  /** `running` settles once an approved start ends, with its cleanup problem or null. */
+  const pendingStarts = new Map<string, PendingStart & { controller: AbortController; running?: Promise<string | null> }>();
   const pendingStatus = (threadId: string): PendingStart | null => {
     const pending = pendingStarts.get(threadId);
     return pending ? { tunnelMode: pending.tunnelMode, expiresAt: pending.expiresAt, error: pending.error } : null;
@@ -459,6 +460,7 @@ export default async function plugin(bb: BbPluginApi) {
       expiresAt: Date.now() + PUBLIC_CONFIRM_TIMEOUT_MS,
       error: null as string | null,
       controller: new AbortController(),
+      running: undefined as Promise<string | null> | undefined,
     };
     pendingStarts.set(threadId, pending);
     bb.realtime.publish("session-share", { shareId: null, threadId, state: "pending" });
@@ -1214,21 +1216,26 @@ export default async function plugin(bb: BbPluginApi) {
     const { state, durable, passRevoked, wayInClosed } = stopShare(shareId, reason);
     if (state === "not-found") return { stopped: false };
     // A Tailscale handler outlives this plugin. Report a stop only once it is gone.
-    if (wayInClosed && (tunnelMode === "funnel" || tunnelMode === "serve")) {
+    const wayInWarning = async (): Promise<string | null> => {
+      if (!wayInClosed || (tunnelMode !== "funnel" && tunnelMode !== "serve")) return null;
       const problem = await Promise.race([
         wayInClosed,
         delay(TAILSCALE_STOP_WAIT_MS, WAY_IN_STOP_UNCONFIRMED, { ref: false }),
       ]);
-      if (problem) return { stopped: true, warning: `Guests lost access, but ${problem}` };
-    }
-    if (!durable) return { stopped: true };
-    const saved = await beforeDeadline(durable, deadline);
-    // Only a stored row can bring access back. A pass alone just runs out.
-    if (!saved) return { stopped: true, warning: state === "stopped-unsaved" ? REVOKE_NOT_SAVED_WARNING : PASS_REVOKE_NOT_SAVED_WARNING };
-    // Pinpoint checks the pass inside each write. Once it confirms the
-    // revoke, nothing a guest sent before the stop can still be stored.
-    const confirmed = await beforeDeadline(passRevoked!, deadline);
-    return confirmed ? { stopped: true } : { stopped: true, warning: PASS_NOT_CONFIRMED_WARNING };
+      return problem ? `Guests lost access, but ${problem}` : null;
+    };
+    const saveWarning = async (): Promise<string | null> => {
+      if (!durable) return null;
+      const saved = await beforeDeadline(durable, deadline);
+      // Only a stored row can bring access back. A pass alone just runs out.
+      if (!saved) return state === "stopped-unsaved" ? REVOKE_NOT_SAVED_WARNING : PASS_REVOKE_NOT_SAVED_WARNING;
+      // Pinpoint checks the pass inside each write. Once it confirms the
+      // revoke, nothing a guest sent before the stop can still be stored.
+      return await beforeDeadline(passRevoked!, deadline) ? null : PASS_NOT_CONFIRMED_WARNING;
+    };
+    // The owner sees every warning, not just the first.
+    const warnings = (await Promise.all([wayInWarning(), saveWarning()])).filter((warning) => warning !== null);
+    return warnings.length ? { stopped: true, warning: warnings.join(" ") } : { stopped: true };
   }
 
   /** The value of `promise`, or false when it does not settle by `deadline`. */
@@ -1342,6 +1349,8 @@ export default async function plugin(bb: BbPluginApi) {
     if (restored && shares.has(restored.id)) {
       return shares.get(restored.id)!.status;
     }
+    // A cancelled replacement leaves the current share exactly as it was.
+    if (signal?.aborted) throw new Error(START_CANCELLED);
     if (!restored) {
       const previousShare = shareStore.getByThread(input.threadId);
       // A revoked row still holds the thread's slot on disk until it is gone.
@@ -1895,10 +1904,12 @@ export default async function plugin(bb: BbPluginApi) {
         // A failed row read must not skip the teardown below.
         bb.log.warn(`could not check the restored share ${restored?.id ?? shareId}: ${String(revokeError)}`);
       }
+      // Another app changed a Tailscale port mid-start. The owner sees why.
+      if (error instanceof TailscalePortChanged) writeAudit(shareId, input.threadId, "start_failed", { reason: error.message });
       const problem = await stopUnusedInfrastructure(input.tunnelMode);
       if (problem) {
         writeAudit(shareId, input.threadId, "stop_failed", { reason: problem });
-        throw new Error(`${error instanceof Error ? error.message : String(error)} ${problem}`);
+        throw Object.assign(new Error(`${error instanceof Error ? error.message : String(error)} ${problem}`), { cleanup: problem });
       }
       throw error;
     }
@@ -1919,7 +1930,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (port === null) {
         return Promise.resolve({ available: false, reason: "The port setting must be an integer between 1 and 65535." });
       }
-      return tailscaleAvailability(configuration.tailscalePath, wayIn, port);
+      return tailscaleAvailability(configuration.tailscalePath, wayIn, port, guestServer?.wayInTargets[wayIn] ?? null);
     };
     const [funnel, serve] = await Promise.all([tailscale("funnel"), tailscale("serve")]);
     return {
@@ -2164,7 +2175,9 @@ export default async function plugin(bb: BbPluginApi) {
           }
           try {
             // A cancel or a newer start or stop aborts this one at its next step.
-            await startShare(input, undefined, pending.controller.signal);
+            const run = startShare(input, undefined, pending.controller.signal);
+            pending.running = run.then(() => null, (error: { cleanup?: string }) => error?.cleanup ?? null);
+            await run;
             pendingStarts.delete(threadId);
           } catch (error) {
             if (current()) pending.error = error instanceof Error ? error.message : String(error);
@@ -2174,8 +2187,14 @@ export default async function plugin(bb: BbPluginApi) {
       })();
       return { share: null, pending: pendingStatus(threadId) };
     },
-    cancelStart({ threadId }) {
-      return { cancelled: supersedePending(threadId) };
+    async cancelStart({ threadId }) {
+      const pending = pendingStarts.get(threadId);
+      const cancelled = supersedePending(threadId);
+      // A start already opening its way in closes it now. Report a close that failed.
+      const problem = pending?.running
+        ? await Promise.race([pending.running, delay(TAILSCALE_STOP_WAIT_MS, WAY_IN_STOP_UNCONFIRMED, { ref: false })])
+        : null;
+      return problem ? { cancelled, warning: `The start was cancelled, but ${problem}` } : { cancelled };
     },
     list() {
       return {

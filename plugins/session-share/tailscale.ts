@@ -13,16 +13,6 @@ const FUNNEL_PORTS_CAPABILITY = "https://tailscale.com/cap/funnel-ports";
 export const TAILSCALE_PORTS = { serve: 443, funnel: 8443 } as const;
 export type TailscaleWayIn = keyof typeof TAILSCALE_PORTS;
 
-/**
- * Whether a Serve proxy target is this plugin's socket for this way in.
- * The socket directory is new on each start, so a handler left by an earlier
- * run of this plugin still counts as its own.
- */
-function ownTarget(target: unknown, wayIn: TailscaleWayIn): boolean {
-  return typeof target === "string" &&
-    new RegExp(`^unix:/.*/bb-session-share-[^/]+/${wayIn}\\.sock$`).test(target);
-}
-
 async function runTailscale(tailscalePath: string, args: string[]): Promise<string> {
   const { stdout } = await execFileAsync(tailscalePath, args, {
     timeout: TAILSCALE_TIMEOUT_MS,
@@ -111,7 +101,7 @@ function isEmpty(value: unknown): boolean {
  * closed: "idle" only when nothing names the port, "ours" only when the port
  * holds exactly our one root handler, and "busy" for anything else.
  */
-function layerUse(layer: Json, port: number, wayIn: TailscaleWayIn): "idle" | "ours" | "busy" {
+function layerUse(layer: Json, port: number, wayIn: TailscaleWayIn, ownTarget: string | null): "idle" | "ours" | "busy" {
   const { TCP: tcp, Web: web, AllowFunnel: allowFunnel } = layer;
   if (!(isEmpty(tcp) || isRecord(tcp)) || !(isEmpty(web) || isRecord(web)) || !(isEmpty(allowFunnel) || isRecord(allowFunnel))) {
     return "busy";
@@ -132,14 +122,18 @@ function layerUse(layer: Json, port: number, wayIn: TailscaleWayIn): "idle" | "o
   const handlers = Object.entries(entry.Handlers);
   if (handlers.length !== 1 || handlers[0]![0] !== "/") return "busy";
   const handler = handlers[0]![1];
-  if (!isRecord(handler) || !hasOnlyKeys(handler, ["Proxy"]) || !ownTarget(handler.Proxy, wayIn)) return "busy";
+  if (!isRecord(handler) || !hasOnlyKeys(handler, ["Proxy"]) || ownTarget === null || handler.Proxy !== ownTarget) return "busy";
   // Serve must never start, or stay, on a port that Funnel makes public.
   if (funnelOn && wayIn === "serve") return "busy";
   return "ours";
 }
 
-/** How the whole Serve config uses the port, including foreground sessions. */
-export function portUse(config: unknown, port: number, wayIn: TailscaleWayIn): "idle" | "ours" | "busy" {
+/**
+ * How the whole Serve config uses the port, including foreground sessions.
+ * Only this runtime's exact socket is ours. A handler left by another
+ * runtime, or by a run that died, is busy.
+ */
+export function portUse(config: unknown, port: number, wayIn: TailscaleWayIn, ownTarget: string | null): "idle" | "ours" | "busy" {
   if (!isRecord(config)) return "busy";
   // Any other top-level key, such as Services, may route the port.
   for (const [key, value] of Object.entries(config)) {
@@ -158,7 +152,7 @@ export function portUse(config: unknown, port: number, wayIn: TailscaleWayIn): "
         if (!["TCP", "Web", "AllowFunnel", "ETag"].includes(key) && !isEmpty(value)) return "busy";
       }
     }
-    const use = layerUse(layer, port, wayIn);
+    const use = layerUse(layer, port, wayIn, ownTarget);
     if (use === "busy") return "busy";
     if (use === "ours") ours = true;
   }
@@ -175,13 +169,15 @@ async function serveConfig(tailscalePath: string): Promise<{ config: unknown } |
 }
 
 /** Why this way in cannot use the port, or null when it can. Never changes anything. */
-async function portProblem(tailscalePath: string, node: TailscaleNode, wayIn: TailscaleWayIn, port: number): Promise<string | null> {
+async function portProblem(
+  tailscalePath: string, node: TailscaleNode, wayIn: TailscaleWayIn, port: number, ownTarget: string | null,
+): Promise<string | null> {
   if (wayIn === "funnel" && !funnelPortAllowed(node.funnelPorts, port)) {
     return `Funnel is not allowed on port ${port} for this node. Pick another port in Configuration.`;
   }
   const read = await serveConfig(tailscalePath);
   if ("reason" in read) return read.reason;
-  if (portUse(read.config, port, wayIn) === "busy") {
+  if (portUse(read.config, port, wayIn, ownTarget) === "busy") {
     return `Port ${port} already serves something else. Pick another port in Configuration.`;
   }
   return null;
@@ -205,14 +201,38 @@ function funnelOnPort(config: unknown, port: number): boolean {
   return Object.entries(flags).some(([hostPort, flag]) => hostPort.endsWith(`:${port}`) && flag !== false);
 }
 
-/** Whether this Tailscale way in can start now. */
-export async function tailscaleAvailability(tailscalePath: string, wayIn: TailscaleWayIn, port: number): Promise<WayInAvailability> {
+/**
+ * Whether the stop is proven: the status parses, Funnel is off for the port
+ * (for Funnel), and no handler on the port points at our socket. Anything
+ * else, such as `[]` or null, is not proof.
+ */
+function stopConfirmed(config: unknown, port: number, wayIn: TailscaleWayIn, target: string): boolean {
+  if (!isRecord(config)) return false;
+  const { Web: web, AllowFunnel: allowFunnel } = config;
+  if (!(isEmpty(web) || isRecord(web)) || !(isEmpty(allowFunnel) || isRecord(allowFunnel))) return false;
+  if (wayIn === "funnel" && funnelOnPort(config, port)) return false;
+  for (const [hostPort, entry] of Object.entries(isRecord(web) ? web : {})) {
+    if (!hostPort.endsWith(`:${port}`)) continue;
+    if (!isRecord(entry) || !(isEmpty(entry.Handlers) || isRecord(entry.Handlers))) return false;
+    const handlers = Object.values(isRecord(entry.Handlers) ? entry.Handlers : {});
+    if (handlers.some((handler) => !isRecord(handler) || handler.Proxy === target)) return false;
+  }
+  return true;
+}
+
+/** The start failed because another app changed the port while it ran. */
+export class TailscalePortChanged extends Error {}
+
+/** Whether this Tailscale way in can start now. `ownTarget` is the open socket, if any. */
+export async function tailscaleAvailability(
+  tailscalePath: string, wayIn: TailscaleWayIn, port: number, ownTarget: string | null = null,
+): Promise<WayInAvailability> {
   const node = await tailscaleNode(tailscalePath);
   if ("reason" in node) return { available: false, reason: node.reason };
   if (wayIn === "funnel" && !node.funnelAllowed) {
     return { available: false, reason: "Funnel is not allowed for this node in the tailnet policy." };
   }
-  const problem = await portProblem(tailscalePath, node, wayIn, port);
+  const problem = await portProblem(tailscalePath, node, wayIn, port, ownTarget);
   return problem ? { available: false, reason: problem } : { available: true, reason: null };
 }
 
@@ -235,13 +255,28 @@ export async function startTailscaleWayIn(options: {
   const node = await tailscaleNode(tailscalePath);
   if ("reason" in node) throw new Error(node.reason);
   if (wayIn === "funnel" && !node.funnelAllowed) throw new Error("Funnel is not allowed for this node in the tailnet policy.");
-  const problem = await portProblem(tailscalePath, node, wayIn, port);
+  const problem = await portProblem(tailscalePath, node, wayIn, port, target);
   if (problem) throw new Error(problem);
   if (signal?.aborted) throw new Error("The start was cancelled.");
   try {
     await runTailscale(tailscalePath, [wayIn, "--bg", "--yes", `--https=${port}`, target]);
   } catch (error) {
     throw new Error(`tailscale ${wayIn} did not start: ${shortError(error)}`);
+  }
+  // Another app may have changed the port between the check and the command.
+  // Check again, and undo at once if the port holds anything but our root.
+  // shortcut: a change in the milliseconds between two tailscale commands is
+  // still possible; the CLI has no compare-and-set. Use the LocalAPI with
+  // ETags if that window matters.
+  const after = await serveConfig(tailscalePath);
+  if ("reason" in after || portUse(after.config, port, wayIn, target) !== "ours") {
+    const changed = `Another app changed port ${port} while ${wayIn === "funnel" ? "Funnel" : "Tailnet"} started, so the share did not start.`;
+    try {
+      await stopTailscaleWayIn(tailscalePath, wayIn, port, target);
+    } catch (error) {
+      throw new TailscalePortChanged(`${changed} ${error instanceof Error ? error.message : String(error)}`);
+    }
+    throw new TailscalePortChanged(`${changed} Session Share removed only its own handler${wayIn === "funnel" ? " and turned Funnel off for the port" : ""}.`);
   }
   let stopped: Promise<void> | null = null;
   return {
@@ -262,9 +297,12 @@ export async function startTailscaleWayIn(options: {
 /**
  * Take this way in off the port and prove it. Tailscale clears AllowFunnel
  * only when the port's last handler goes, so another app's handler on the
- * same port would keep it public. We only start Funnel on an idle port, so
- * the flag is ours: a `serve` set on our own root clears it, then `off`
- * removes our root.
+ * same port would keep it public. A `serve` set on our own root clears the
+ * flag, then `off` removes our root. Each step re-reads the status first and
+ * touches `/` only while it is exactly our socket.
+ * shortcut: another app can still change `/` in the milliseconds between a
+ * read and the next command; the CLI has no compare-and-set. Use the LocalAPI
+ * with ETags if that window matters.
  */
 async function stopTailscaleWayIn(tailscalePath: string, wayIn: TailscaleWayIn, port: number, target: string): Promise<void> {
   const read = async () => {
@@ -272,27 +310,27 @@ async function stopTailscaleWayIn(tailscalePath: string, wayIn: TailscaleWayIn, 
     if ("reason" in result) throw new Error(`Could not check port ${port} after stop. ${result.reason}`);
     return result.config;
   };
-  let config = await read();
-  let root = rootProxy(config, port);
-  if (wayIn === "funnel" && funnelOnPort(config, port)) {
-    if (root !== undefined && root !== target) {
-      throw new Error(`Funnel is still on for port ${port}: another app now holds its root. Run "tailscale funnel status" and turn it off.`);
+  if (wayIn === "funnel" && funnelOnPort(await read(), port)) {
+    // Read again right before the set, so a root another app took meanwhile is left alone.
+    if (rootProxy(await read(), port) !== target) {
+      throw new Error(`Funnel is still on for port ${port}: its root is not this share's socket, so Session Share left it alone. Run "tailscale funnel status" and turn it off.`);
     }
     try {
       await runTailscale(tailscalePath, ["serve", "--bg", "--yes", `--https=${port}`, "--set-path=/", target]);
     } catch (error) {
       throw new Error(`Funnel is still on for port ${port}: ${shortError(error)}`);
     }
-    root = target;
   }
-  if (root === target) {
+  if (rootProxy(await read(), port) === target) {
     try {
       await runTailscale(tailscalePath, ["serve", `--https=${port}`, "--set-path=/", "off"]);
     } catch (error) {
       throw new Error(`tailscale ${wayIn} did not stop on port ${port}: ${shortError(error)}`);
     }
   }
-  config = await read();
-  if (wayIn === "funnel" && funnelOnPort(config, port)) throw new Error(`Funnel is still on for port ${port}.`);
-  if (rootProxy(config, port) === target) throw new Error(`tailscale ${wayIn} did not stop on port ${port}.`);
+  const config = await read();
+  if (wayIn === "funnel" && isRecord(config) && funnelOnPort(config, port)) throw new Error(`Funnel is still on for port ${port}.`);
+  if (!stopConfirmed(config, port, wayIn, target)) {
+    throw new Error(`Tailscale did not confirm that ${wayIn === "funnel" ? "Funnel" : "Tailnet"} stopped on port ${port}. Run "tailscale serve status" and check it.`);
+  }
 }
