@@ -40,14 +40,30 @@ export const SHARE_MIGRATIONS = [
 export function discardFreedPlaintext(database: Database.Database): boolean {
   // Zero pages freed from now on, so later deletes do not leave codes behind.
   database.pragma("secure_delete = ON");
+  if (!scrubPending(database)) return true;
+  // Do not block the event loop behind another writer. A busy file returns
+  // false, and the caller tries again later.
+  const busyTimeout = database.pragma("busy_timeout", { simple: true }) as number;
+  database.pragma("busy_timeout = 0");
+  try {
+    database.exec("VACUUM");
+    if (!checkpointed(database)) return false;
+    database.exec("DELETE FROM session_share_scrub");
+    return checkpointed(database);
+  } catch (error) {
+    if ((error as { code?: string }).code?.startsWith("SQLITE_BUSY") || (error as { code?: string }).code?.startsWith("SQLITE_LOCKED")) return false;
+    throw error;
+  } finally {
+    database.pragma(`busy_timeout = ${Number(busyTimeout) || 0}`);
+  }
+}
+
+/** True while old plaintext codes may still be on disk. */
+export function scrubPending(database: Database.Database): boolean {
   const pending = database
     .prepare("SELECT count(*) AS count FROM session_share_scrub")
     .get() as { count: number };
-  if (pending.count === 0) return true;
-  database.exec("VACUUM");
-  if (!checkpointed(database)) return false;
-  database.exec("DELETE FROM session_share_scrub");
-  return checkpointed(database);
+  return pending.count > 0;
 }
 
 function checkpointed(database: Database.Database): boolean {

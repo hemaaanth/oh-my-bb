@@ -56,7 +56,11 @@ export const rpcContract = defineRpcContract({
   },
   list: {
     input: z.null(),
-    output: z.object({ shares: z.array(shareStatusSchema) }),
+    output: z.object({
+      shares: z.array(shareStatusSchema),
+      /** Present while old plaintext codes may still be on disk. */
+      scrubPending: z.boolean().optional(),
+    }),
   },
   rotate: {
     input: z.object({ shareId: z.string() }).strict(),

@@ -6,6 +6,7 @@ import { rpcContract, type ShareMode, type ShareStatus, type TunnelMode } from "
 import {
   createGuestServer,
   GuestAccessEndedError,
+  type StillAllowed,
   hashAccessCode,
   type GuestMessage,
   type GuestNavigation,
@@ -24,6 +25,7 @@ import {
   SHARE_MIGRATIONS,
   createShareStore,
   discardFreedPlaintext,
+  scrubPending,
   type PersistentShare,
 } from "./share-store.js";
 import { preparedPreviewSchema, PREVIEW_MAX_BYTES } from "./preview-contract.js";
@@ -32,6 +34,8 @@ import { guestListOutputSchema, guestCaptureOutputSchema } from "./guest-review-
 interface ActiveShare {
   status: ShareStatus;
   expiryTimer: NodeJS.Timeout | null;
+  /** Drop guest work that waits to reach the owner, such as a navigation. */
+  endGuestActions(): void;
 }
 
 interface TunnelState {
@@ -240,18 +244,34 @@ export async function retryPreviewHostBusy<T>(
 
 // shortcut: a fixed cap on live shares; make it a setting if owners need more.
 const MAX_LIVE_SHARES = 100;
+const SCRUB_RETRY_FIRST_MS = 1_000;
+const SCRUB_RETRY_MAX_MS = 5 * 60_000;
 
 export default async function plugin(bb: BbPluginApi) {
   const database = bb.storage.database();
   bb.storage.migrate(database, [...SHARE_MIGRATIONS]);
   const shareStore = createShareStore(database);
-  try {
-    if (!discardFreedPlaintext(database)) {
-      bb.log.warn("could not finish removing old access codes from disk; will retry at next start");
+  // Remove old plaintext codes from disk. A busy database is retried with
+  // backoff while the runtime runs; settings show the pending state.
+  let scrubTimer: NodeJS.Timeout | null = null;
+  const scrubOldCodes = (attempt: number): void => {
+    scrubTimer = null;
+    let done = false;
+    try {
+      done = discardFreedPlaintext(database);
+    } catch (error) {
+      bb.log.warn(`could not remove old access codes from disk: ${String(error)}`);
     }
-  } catch (error) {
-    bb.log.warn(`could not remove old access codes from disk: ${String(error)}`);
-  }
+    if (done) {
+      if (attempt > 0) bb.log.info("removed old access codes from disk");
+      return;
+    }
+    if (attempt === 0) bb.log.warn("old access codes are still on disk; retrying while the database is busy");
+    const wait = Math.min(SCRUB_RETRY_MAX_MS, SCRUB_RETRY_FIRST_MS * 2 ** attempt);
+    scrubTimer = setTimeout(() => scrubOldCodes(attempt + 1), wait);
+    scrubTimer.unref?.();
+  };
+  scrubOldCodes(0);
   const settings = bb.settings.define({
     tunnelToken: {
       type: "string",
@@ -416,6 +436,7 @@ export default async function plugin(bb: BbPluginApi) {
         const share = shares.get(shareId);
         if (!share) return;
         share.status.lockedUntil = lockedUntil;
+        share.endGuestActions();
         bb.log.warn(`shared session ${shareId} locked after repeated wrong access codes`);
         bb.realtime.publish("session-share", {
           shareId,
@@ -599,17 +620,23 @@ export default async function plugin(bb: BbPluginApi) {
     return done;
   }
 
-  async function stopShare(shareId: string, reason: string): Promise<boolean> {
+  /**
+   * Revoke a share. It cuts access and persists the revoke at once, without
+   * the owner queue, so a slow start never delays it. Dropping the unused
+   * tunnel and server handles runs in queue order, so it cannot race a start
+   * for the port; the slow stop itself is tracked by `teardown`.
+   */
+  function stopShare(shareId: string, reason: string): boolean {
     const current = shares.get(shareId);
     const persisted = shareStore.get(shareId);
     if (!current && !persisted) return false;
     const threadId = current?.status.threadId ?? persisted!.threadId;
-    // Cut access and persist the revoke first. Tunnel and server teardown can
-    // be slow, so it runs after the caller gets its answer.
+    // A restore in progress may have registered the share already.
+    guestServer?.removeShare(shareId);
     if (current) {
       shares.delete(shareId);
       clearTimeout(current.expiryTimer ?? undefined);
-      guestServer?.removeShare(shareId);
+      current.endGuestActions();
     }
     if (shareIdByThread.get(threadId) === shareId) {
       shareIdByThread.delete(threadId);
@@ -621,7 +648,14 @@ export default async function plugin(bb: BbPluginApi) {
       threadId,
       state: "stopped",
     });
-    if (current) void stopUnusedInfrastructure(current.status.tunnelMode);
+    if (current) {
+      const mode = current.status.tunnelMode;
+      // Drop the handles in queue order, but do not hold the queue while they
+      // stop. A later start awaits `teardown` before it reuses the port.
+      void serialize(async () => {
+        void stopUnusedInfrastructure(mode);
+      });
+    }
     return true;
   }
 
@@ -632,7 +666,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (Date.now() < expiresAt) {
         share.expiryTimer = armExpiry(shareId, expiresAt);
       } else {
-        void serialize(() => stopShare(shareId, "expired"));
+        stopShare(shareId, "expired");
       }
     }, Math.min(2_147_483_647, Math.max(1, expiresAt - Date.now())));
     timer.unref?.();
@@ -691,11 +725,12 @@ export default async function plugin(bb: BbPluginApi) {
     if (!restored) {
       const previousShare = shareStore.getByThread(input.threadId);
       if (previousShare) {
-        await stopShare(previousShare.id, "replaced for thread");
+        stopShare(previousShare.id, "replaced for thread");
       }
     }
 
-    if (!restored && shares.size >= MAX_LIVE_SHARES) {
+    // One admission limit for new and restored shares.
+    if (shares.size >= MAX_LIVE_SHARES) {
       throw new Error(`Stop a shared session first. At most ${MAX_LIVE_SHARES} can be live.`);
     }
     const configuration = await settings.get();
@@ -815,7 +850,7 @@ export default async function plugin(bb: BbPluginApi) {
           return false;
         }
       };
-      const syncOwnerNavigation = async (): Promise<void> => {
+      const syncOwnerNavigation = async (stillAllowed: StillAllowed): Promise<void> => {
         if (!previewUrl) return;
         try {
           const liveTarget = await bb.sdk.plugins.callRpc({
@@ -826,7 +861,8 @@ export default async function plugin(bb: BbPluginApi) {
           });
           if (!liveTarget.url) return;
           if (pendingGuestNavigation) {
-            await moveOwnerToNavigation();
+            // The lookup may outlast the guest's access or the share.
+            if (stillAllowed() && shares.has(shareId)) await moveOwnerToNavigation();
             return;
           }
           const target = approvedNavigationUrl(previewUrl, liveTarget.url);
@@ -873,9 +909,9 @@ export default async function plugin(bb: BbPluginApi) {
         expiresAt,
         reviewEnabled: input.mode === "review",
         previewUrl,
-        getState(participantRef) {
+        getState(participantRef, stillAllowed) {
           return serializeGuest(async () => {
-            await syncOwnerNavigation();
+            await syncOwnerNavigation(stillAllowed);
             const [latestThread, pinpointRows, conversationState] = await Promise.all([
               bb.sdk.threads.get({ threadId: input.threadId }),
               loadGuestRows(participantRef),
@@ -1046,6 +1082,9 @@ export default async function plugin(bb: BbPluginApi) {
           : {}),
       });
       shareAdded = true;
+      if (restored && !shareStore.get(shareId)) {
+        throw new Error("This shared session was revoked while it was restoring.");
+      }
       shareStore.save({
         id: shareId,
         threadId: input.threadId,
@@ -1060,7 +1099,13 @@ export default async function plugin(bb: BbPluginApi) {
         reviewRef,
       });
       const expiryTimer = expiresAt === null ? null : armExpiry(shareId, expiresAt);
-      shares.set(shareId, { status, expiryTimer });
+      shares.set(shareId, {
+        status,
+        expiryTimer,
+        endGuestActions: () => {
+          pendingGuestNavigation = false;
+        },
+      });
       shareIdByThread.set(input.threadId, shareId);
       bb.log.info(`sharing thread ${status.threadId} at ${status.publicUrl}`);
       bb.realtime.publish("session-share", {
@@ -1095,6 +1140,7 @@ export default async function plugin(bb: BbPluginApi) {
       throw new Error("This share is not live. Start a new share to get a code.");
     }
     active.status.lockedUntil = null;
+    active.endGuestActions();
     bb.log.info(`rotated the access code for shared session ${shareId}`);
     bb.realtime.publish("session-share", {
       shareId,
@@ -1164,25 +1210,19 @@ export default async function plugin(bb: BbPluginApi) {
     list() {
       return {
         shares: listKnownShares(),
+        ...(scrubPending(database) ? { scrubPending: true } : {}),
       };
     },
     rotate({ shareId }) {
       return serialize(async () => ({ share: await rotateShareCode(shareId) }));
     },
+    // Revokes skip the owner queue. See stopShare.
     revoke({ shareId }) {
-      return serialize(async () => ({
-        stopped: await stopShare(shareId, "owner revoked"),
-      }));
+      return { stopped: stopShare(shareId, "owner revoked") };
     },
     stop({ threadId }) {
-      return serialize(async () => {
-        const shareId = shareStore.getByThread(threadId)?.id;
-        return {
-          stopped: shareId
-            ? await stopShare(shareId, "owner stopped")
-            : false,
-        };
-      });
+      const shareId = shareStore.getByThread(threadId)?.id;
+      return { stopped: shareId ? stopShare(shareId, "owner stopped") : false };
     },
   });
 
@@ -1302,7 +1342,7 @@ export default async function plugin(bb: BbPluginApi) {
           const threadId = positionals[0] ?? ctx.threadId;
           if (!threadId) return { exitCode: 1, stderr: "No thread id." };
           const shareId = shareStore.getByThread(threadId)?.id;
-          const stopped = shareId ? await serialize(() => stopShare(shareId, "stopped via CLI")) : false;
+          const stopped = shareId ? stopShare(shareId, "stopped via CLI") : false;
           return { exitCode: 0, stdout: stopped ? "Share revoked." : "No stored share for that thread." };
         }
         return { exitCode: 1, stderr: `Unknown command "${command}".\n\n${help}` };
@@ -1316,7 +1356,7 @@ export default async function plugin(bb: BbPluginApi) {
     const now = Date.now();
     for (const persisted of shareStore.list()) {
       if (persisted.expiresAt !== null && persisted.expiresAt <= now) {
-        await stopShare(persisted.id, "expired while runtime was stopped");
+        stopShare(persisted.id, "expired while runtime was stopped");
         continue;
       }
       if (shares.has(persisted.id)) continue;
@@ -1355,6 +1395,7 @@ export default async function plugin(bb: BbPluginApi) {
   });
 
   bb.onDispose(async () => {
+    if (scrubTimer) clearTimeout(scrubTimer);
     await serialize(async () => stopAll("plugin disposed"));
   });
 }

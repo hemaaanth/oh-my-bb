@@ -4,6 +4,7 @@ import {
   makeThreadResponse,
   type FakePluginHost,
 } from "@get-bb/plugin-sdk/testing";
+import Database from "better-sqlite3";
 import { describe, expect, it, vi } from "vitest";
 
 const tunnel = vi.hoisted(() => {
@@ -22,6 +23,7 @@ const tunnel = vi.hoisted(() => {
 vi.mock("./tunnel.js", () => ({ startCloudflareTunnel: tunnel.start }));
 
 import plugin from "./server.js";
+import { SHARE_MIGRATIONS } from "./share-store.js";
 
 async function availablePort(): Promise<number> {
   const server = createServer();
@@ -477,6 +479,232 @@ describe("persistent session shares", () => {
       await instance.harness.lifecycle.dispose();
     }
   });
+
+  it("cuts guest access within one second while another start waits for a slow teardown", async () => {
+    const instance = createFakePluginHost({
+      pluginId: "session-share",
+      settings: { viewerPort: String(await availablePort()), customHostname: "share.example.test", tunnelToken: "test-token" },
+      sdk: { threads: { get: async ({ threadId }) => makeThreadResponse({ id: threadId, environmentId: null }), timeline: async () => ({ rows: [] }) as never } },
+    });
+    try {
+      await plugin(instance.bb);
+      const kept = await start(instance, "thr_kept");
+      const custom = await start(instance, "thr_custom", "custom");
+      const guest = await unlock(kept, kept.accessCode!);
+      const cookie = guest.headers.get("set-cookie")!.split(";", 1)[0]!;
+      // The custom tunnel is the last of its mode, so its stop takes 3 s.
+      tunnel.stop.mockImplementationOnce(() => new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 3_000)));
+      await instance.harness.behavior.callRpc("revoke", { shareId: custom.id });
+      // This start waits for the slow stop before it touches the port.
+      const waiting = start(instance, "thr_next");
+      await new Promise((resolve) => setTimeout(resolve, 200));
+
+      const startedAt = performance.now();
+      await instance.harness.behavior.callRpc("revoke", { shareId: kept.id });
+      const state = await fetch(`${kept.localUrl}api/state`, { headers: { cookie } });
+      expect(performance.now() - startedAt).toBeLessThan(1_000);
+      expect([401, 404]).toContain(state.status);
+      await expect(waiting).resolves.toMatchObject({ accessCode: expect.any(String) });
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  }, 15_000);
+
+  async function reviewHost(callRpc: (method: string, input: { url?: string }) => Promise<unknown>, port?: number) {
+    return quickHost(port ?? await availablePort(), {
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, environmentId: "env_review" }),
+        timeline: async () => ({ rows: [] }) as never,
+      },
+      environments: { get: async () => ({ hostId: "host_review" }) as never },
+      plugins: { callRpc: (async ({ method, input }: { method: string; input: { url?: string } }) => callRpc(method, input)) as never },
+    });
+  }
+
+  async function startReview(instance: FakePluginHost) {
+    const share = ((await instance.harness.behavior.callRpc("start", {
+      threadId: "thr_review", durationMinutes: 60, mode: "review", tunnelMode: "quick",
+    })) as { share: StartedShare }).share;
+    const guest = await unlock(share, share.accessCode!);
+    const cookie = guest.headers.get("set-cookie")!.split(";", 1)[0]!;
+    const state = await fetch(`${share.localUrl}api/state`, { headers: { cookie } });
+    const { csrfToken } = (await state.json()) as { csrfToken: string };
+    return { share, cookie, csrfToken };
+  }
+
+  function guestNavigate(share: StartedShare, cookie: string, csrfToken: string, url: string) {
+    return fetch(`${share.localUrl}api/navigation`, {
+      method: "POST",
+      headers: { cookie, "content-type": "application/json", "x-share-csrf": csrfToken, origin: new URL(share.localUrl).origin },
+      body: JSON.stringify({ url }),
+    });
+  }
+
+  it("does not move the owner's Pinpoint panel for a guest whose access ended", async () => {
+    const previewUrl = "http://preview.example.test/";
+    const moves: string[] = [];
+    let lookupGate: Promise<void> | null = null;
+    let lookupStarted: (() => void) | null = null;
+    const instance = await reviewHost(async (method, input) => {
+      if (method === "liveTarget") {
+        lookupStarted?.();
+        if (lookupGate) await lookupGate;
+        return { url: previewUrl };
+      }
+      if (method === "listGuest") return { rows: [] };
+      if (method === "navigateLiveTarget") {
+        moves.push(input.url!);
+        // The owner panel is busy, so the move stays pending.
+        return { ok: false };
+      }
+      return { ok: true };
+    });
+    try {
+      await plugin(instance.bb);
+      const { share, cookie, csrfToken } = await startReview(instance);
+      expect((await guestNavigate(share, cookie, csrfToken, `${previewUrl}next`)).status).toBe(200);
+      expect(moves).toEqual([`${previewUrl}next`]);
+
+      const { promise: gate, resolve: release } = Promise.withResolvers<void>();
+      const { promise: started, resolve: markStarted } = Promise.withResolvers<void>();
+      lookupGate = gate;
+      lookupStarted = markStarted;
+      const poll = fetch(`${share.localUrl}api/state`, { headers: { cookie } }).then((response) => response.status, () => 0);
+      await started;
+      await instance.harness.behavior.callRpc("revoke", { shareId: share.id });
+      release();
+      expect(await poll).not.toBe(200);
+      expect(moves).toHaveLength(1);
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
+  it("drops a pending guest navigation when the code rotates", async () => {
+    const previewUrl = "http://preview.example.test/";
+    const moves: string[] = [];
+    const instance = await reviewHost(async (method, input) => {
+      if (method === "liveTarget") return { url: previewUrl };
+      if (method === "listGuest") return { rows: [] };
+      if (method === "navigateLiveTarget") {
+        moves.push(input.url!);
+        return { ok: false };
+      }
+      return { ok: true };
+    });
+    try {
+      await plugin(instance.bb);
+      const { share, cookie, csrfToken } = await startReview(instance);
+      expect((await guestNavigate(share, cookie, csrfToken, `${previewUrl}next`)).status).toBe(200);
+      const rotated = (await instance.harness.behavior.callRpc("rotate", { shareId: share.id })) as { share: StartedShare };
+      // A new guest's poll must not replay the old guest's navigation.
+      const fresh = await unlock(share, rotated.share.accessCode!);
+      const freshCookie = fresh.headers.get("set-cookie")!.split(";", 1)[0]!;
+      expect((await fetch(`${share.localUrl}api/state`, { headers: { cookie: freshCookie } })).status).toBe(200);
+      expect(moves).toEqual([`${previewUrl}next`]);
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
+  it("drops a pending guest navigation when the share locks", async () => {
+    const previewUrl = "http://preview.example.test/";
+    const moves: string[] = [];
+    const viewerPort = await availablePort();
+    const instance = await reviewHost(async (method, input) => {
+      if (method === "liveTarget") return { url: previewUrl };
+      if (method === "listGuest") return { rows: [] };
+      if (method === "navigateLiveTarget") {
+        moves.push(input.url!);
+        return { ok: false };
+      }
+      return { ok: true };
+    }, viewerPort);
+    try {
+      await plugin(instance.bb);
+      const { share, cookie, csrfToken } = await startReview(instance);
+      expect((await guestNavigate(share, cookie, csrfToken, `${previewUrl}next`)).status).toBe(200);
+      const attempts = Array.from({ length: 30 }, (_, index) => new Promise<number>((resolve, reject) => {
+        const outgoing = httpRequest({
+          host: "127.0.0.1", port: viewerPort, method: "POST", path: `/s/${share.id}/api/unlock`,
+          headers: {
+            host: "share.example.test",
+            origin: "https://share.example.test",
+            "cf-connecting-ip": `198.51.100.${index}`,
+            "content-type": "application/json",
+          },
+        }, (incoming) => { incoming.resume(); incoming.on("end", () => resolve(incoming.statusCode ?? 0)); });
+        outgoing.on("error", reject);
+        outgoing.end(JSON.stringify({ accessCode: "incorrect" }));
+      }));
+      expect((await Promise.all(attempts)).every((status) => status === 401)).toBe(true);
+      await vi.waitFor(async () => {
+        const listed = (await instance.harness.behavior.callRpc("list", null)) as { shares: StartedShare[] };
+        expect(listed.shares[0]?.lockedUntil).toBeGreaterThan(Date.now());
+      });
+      await fetch(`${share.localUrl}api/state`, { headers: { cookie } });
+      expect(moves).toEqual([`${previewUrl}next`]);
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
+  it("retries the old-code scrub during the runtime until the database is free", async () => {
+    const instance = quickHost(await availablePort());
+    let other: Database.Database | null = null;
+    try {
+      // Apply the migrations first. They leave the scrub marker pending.
+      const database = instance.bb.storage.database() as unknown as Database.Database;
+      instance.bb.storage.migrate(database as never, [...SHARE_MIGRATIONS]);
+      // Another connection holds the write lock while the plugin starts.
+      other = new Database(database.name);
+      other.exec("BEGIN IMMEDIATE");
+      await plugin(instance.bb);
+      expect(await instance.harness.behavior.callRpc("list", null)).toEqual({ shares: [], scrubPending: true });
+      other.exec("COMMIT");
+      await vi.waitFor(async () => {
+        expect(await instance.harness.behavior.callRpc("list", null)).toEqual({ shares: [] });
+      }, { timeout: 5_000, interval: 100 });
+      const current = instance.bb.storage.database() as unknown as Database.Database;
+      expect(current.prepare("SELECT count(*) AS count FROM session_share_scrub").get()).toEqual({ count: 0 });
+    } finally {
+      other?.close();
+      await instance.harness.lifecycle.dispose();
+    }
+  }, 15_000);
+
+  it("applies the live-share cap to restored shares", async () => {
+    let instance = quickHost(await availablePort());
+    try {
+      await plugin(instance.bb);
+      for (let index = 0; index < 100; index += 1) await start(instance, `thr_restore_${index}`);
+      instance = await instance.harness.lifecycle.reload(plugin);
+      // Rows written before the cap existed can exceed it.
+      const database = instance.bb.storage.database() as unknown as Database.Database;
+      database.exec(`INSERT INTO persistent_shares
+        (id, thread_id, title, mode, tunnel_mode, public_url, access_code, access_code_salt, access_code_hash, preview_url, started_at, expires_at, review_ref)
+        SELECT 'share_legacy_' || substr(id, 7), 'thr_legacy_' || substr(id, 7), title, mode, tunnel_mode, public_url, '',
+          access_code_salt, access_code_hash, preview_url, 1, expires_at, review_ref
+        FROM persistent_shares LIMIT 3`);
+      const legacy = database.prepare("SELECT id FROM persistent_shares WHERE id LIKE 'share_legacy_%'").all() as Array<{ id: string }>;
+      expect(legacy).toHaveLength(3);
+
+      const service = instance.harness.behavior.runService("restore-shares");
+      await vi.waitFor(async () => {
+        const listed = (await instance.harness.behavior.callRpc("list", null)) as { shares: Array<{ id: string; ready: boolean }> };
+        expect(listed.shares.filter((share) => share.ready)).toHaveLength(100);
+      }, { timeout: 20_000, interval: 100 });
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      service.controller.abort();
+      await service.done;
+      const listed = (await instance.harness.behavior.callRpc("list", null)) as { shares: Array<{ id: string; ready: boolean; localUrl: string }> };
+      expect(listed.shares.filter((share) => share.ready)).toHaveLength(100);
+      const origin = new URL(listed.shares.find((share) => share.ready)!.localUrl).origin;
+      for (const { id } of legacy) expect((await fetch(`${origin}/s/${id}/`)).status).toBe(404);
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  }, 60_000);
 
   it("caps the number of live shares", async () => {
     const instance = quickHost(await availablePort());

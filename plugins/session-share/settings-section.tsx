@@ -28,11 +28,14 @@ function SessionShareSettings() {
   const { openUrl } = useBbNavigate();
   const [shares, setShares] = useState<ShareStatus[]>([]);
   const [message, setMessage] = useState("");
+  const [scrubPending, setScrubPending] = useState(false);
   // A rotated code is shown once in this page's memory; the server keeps only its hash.
   const [shownCodes, setShownCodes] = useState<Record<string, string>>({});
 
   async function refresh() {
-    setShares((await rpc.call("list", null)).shares);
+    const result = await rpc.call("list", null);
+    setShares(result.shares);
+    setScrubPending(result.scrubPending === true);
   }
 
   useEffect(() => {
@@ -72,6 +75,12 @@ function SessionShareSettings() {
 
   return (
     <div className="space-y-4">
+      {scrubPending && (
+        <p className="flex gap-2 rounded-md border border-warning/30 bg-warning/10 p-2 text-xs text-warning-text" role="alert">
+          <Icon name="Info" className="mt-0.5 size-3.5 shrink-0" />
+          Old access codes are still on disk. The database was busy, so Session Share will try again soon.
+        </p>
+      )}
       <details className="group overflow-hidden rounded-lg border border-border bg-card">
         <summary className="flex cursor-pointer list-none items-center justify-between gap-2 border-border px-4 py-3 text-sm group-open:border-b [&::-webkit-details-marker]:hidden">
           <span>Shared sessions</span>

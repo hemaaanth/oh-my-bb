@@ -19,6 +19,8 @@ import type { GuestRow } from "./guest-review-contract.js";
 
 const COOKIE_NAME = "bb_session_share";
 const MAX_BODY_BYTES = 64 * 1024;
+const UNLOCK_BODY_BYTES = 1024;
+const UNLOCK_BODY_TIMEOUT_MS = 10_000;
 const SESSION_TTL_MS = 4 * 60 * 60 * 1_000;
 const ATTEMPT_WINDOW_MS = 10 * 60 * 1_000;
 const MAX_ATTEMPTS = 12;
@@ -151,7 +153,7 @@ export interface GuestShareRegistration {
    * serves this share only for this Host. Null while no tunnel is known.
    */
   publicHost?(): string | null;
-  getState(participantRef: string): Promise<GuestState>;
+  getState(participantRef: string, stillAllowed: StillAllowed): Promise<GuestState>;
   submitFeedback(input: GuestFeedback, participantRef: string, stillAllowed: StillAllowed): Promise<GuestCaptureResult | void>;
   uploadScreenshot?(input: { token: string; kind: "element" | "viewport"; mime: "image/png" | "image/webp" | "image/jpeg"; screenshot: string }): Promise<void>;
   navigate?(url: string, stillAllowed: StillAllowed): Promise<GuestNavigation>;
@@ -173,6 +175,8 @@ interface GuestServerOptions {
   log(message: string): void;
   /** Called once when a share locks after too many wrong codes. */
   onLockout?(shareId: string, lockedUntil: number): void;
+  /** How long an unlock body may take to arrive. Tests shorten it. */
+  unlockBodyTimeoutMs?: number;
 }
 
 interface RegisteredGuestShare extends GuestShareRegistration {
@@ -329,20 +333,33 @@ function requestCookie(request: IncomingMessage): string | null {
 async function readBody(
   request: IncomingMessage,
   maxBytes = MAX_BODY_BYTES,
+  timeoutMs?: number,
 ): Promise<Buffer> {
-  const chunks: Buffer[] = [];
-  let bytes = 0;
-  for await (const chunk of request) {
-    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    bytes += buffer.length;
-    if (bytes > maxBytes) throw new Error("request body is too large");
-    chunks.push(buffer);
+  // A slow sender loses its connection when the time is up.
+  const timer = timeoutMs === undefined
+    ? null
+    : setTimeout(() => request.destroy(new Error("request body timed out")), timeoutMs);
+  try {
+    const chunks: Buffer[] = [];
+    let bytes = 0;
+    for await (const chunk of request) {
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      bytes += buffer.length;
+      if (bytes > maxBytes) throw new Error("request body is too large");
+      chunks.push(buffer);
+    }
+    return Buffer.concat(chunks);
+  } finally {
+    if (timer) clearTimeout(timer);
   }
-  return Buffer.concat(chunks);
 }
 
-async function readJson(request: IncomingMessage): Promise<unknown> {
-  const body = await readBody(request);
+async function readJson(
+  request: IncomingMessage,
+  maxBytes?: number,
+  timeoutMs?: number,
+): Promise<unknown> {
+  const body = await readBody(request, maxBytes, timeoutMs);
   if (body.length === 0) return {};
   return JSON.parse(body.toString("utf8")) as unknown;
 }
@@ -586,16 +603,6 @@ export async function createGuestServer(
           sendJson(response, 429, { error: "Too many attempts. Try again later." });
           return;
         }
-        if (share.failuresResetAt <= now) {
-          share.failedAttempts = 0;
-          share.failuresResetAt = now + ATTEMPT_WINDOW_MS;
-        }
-        // Burst limit: checks in flight plus confirmed failures. It refuses
-        // parallel guesses before the slow hash, but never locks the share.
-        if (share.failedAttempts + share.pendingChecks >= SHARE_LOCK_THRESHOLD) {
-          sendJson(response, 429, { error: "Too many attempts. Try again later." });
-          return;
-        }
         bucket.count += 1;
         // Always store the bucket. An expired one is replaced, not kept.
         attempts.set(attemptKey, bucket);
@@ -603,11 +610,35 @@ export async function createGuestServer(
           if (expiredBucket.resetsAt <= now) attempts.delete(key);
         }
         capMap(attempts, MAX_ATTEMPT_BUCKETS);
+        // Read the small body first. A slow sender must not hold a check slot.
+        const body = unlockBodySchema.parse(await readJson(
+          request,
+          UNLOCK_BODY_BYTES,
+          options.unlockBodyTimeoutMs ?? UNLOCK_BODY_TIMEOUT_MS,
+        ));
+        const readAt = Date.now();
+        if (!shareLive(readAt)) {
+          sendJson(response, 410, { error: "This shared session is unavailable." });
+          return;
+        }
+        if (share.lockedUntil > readAt) {
+          sendJson(response, 429, { error: LOCKED_MESSAGE });
+          return;
+        }
+        if (share.failuresResetAt <= readAt) {
+          share.failedAttempts = 0;
+          share.failuresResetAt = readAt + ATTEMPT_WINDOW_MS;
+        }
+        // Burst limit: checks in flight plus confirmed failures. It refuses
+        // parallel guesses before the slow hash, but never locks the share.
+        if (share.failedAttempts + share.pendingChecks >= SHARE_LOCK_THRESHOLD) {
+          sendJson(response, 429, { error: "Too many attempts. Try again later." });
+          return;
+        }
         share.pendingChecks += 1;
         let correct = false;
         const credentials = { salt: share.accessCodeSalt, hash: share.accessCodeHash };
         try {
-          const body = unlockBodySchema.parse(await readJson(request));
           correct = await verifyAccessCode(body.accessCode, credentials.salt, credentials.hash);
         } finally {
           share.pendingChecks -= 1;
@@ -773,7 +804,7 @@ export async function createGuestServer(
       }
 
       if (request.method === "GET" && route === "api/state") {
-        const state = await share.getState(session.participantRef);
+        const state = await share.getState(session.participantRef, stillAllowed);
         if (!stillAllowed()) throw new GuestAccessEndedError();
         sendJson(response, 200, {
           ...state,

@@ -541,7 +541,7 @@ describe("guest server", () => {
     const review = { ...shareStatus("share_race", "review"), expiresAt: null };
     await server.addShare({
       ...base,
-      getState: async (participant) => { await held(); return base.getState(participant); },
+      getState: async (participant, stillAllowed) => { await held(); return base.getState(participant, stillAllowed); },
       loadScreenshot: async () => { await held(); return { mime: "image/png", data: "cGl4ZWxz" }; },
       navigate,
       proxyRequest: async () => {
@@ -834,6 +834,67 @@ describe("guest server", () => {
       expect(guesses.filter((response) => response.status === 401)).toHaveLength(30);
       expect(guesses.filter((response) => response.status === 429)).toHaveLength(10);
       expect(onLockout).toHaveBeenCalledTimes(1);
+    });
+
+    function stalledUnlock(server: GuestServerHandle, shareId: string, clientIp: string) {
+      const outgoing = httpRequest({
+        host: "127.0.0.1",
+        port: Number(new URL(server.tunnelUrl).port),
+        method: "POST",
+        path: `/s/${shareId}/api/unlock`,
+        headers: {
+          host: tunnelHost,
+          origin: `https://${tunnelHost}`,
+          "cf-connecting-ip": clientIp,
+          "content-type": "application/json",
+          "content-length": "100",
+        },
+      });
+      const status = new Promise<number>((resolve) => {
+        outgoing.on("response", (incoming) => {
+          incoming.resume();
+          resolve(incoming.statusCode ?? 0);
+        });
+        outgoing.on("error", () => resolve(0));
+      });
+      // Part of the body, then nothing more.
+      outgoing.write('{"accessCode":"');
+      return { status, outgoing };
+    }
+
+    it("does not let stalled unlock bodies hold the burst limit", async () => {
+      const server = await createGuestServer({ port: 0, log: vi.fn() });
+      handles.push(server);
+      const status = { ...shareStatus("share_stalled", "view"), expiresAt: null };
+      await server.addShare(registration(status));
+      const stalled = Array.from({ length: 30 }, (_, index) => stalledUnlock(server, status.id, `198.51.100.${index}`));
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        expect((await tunnelUnlock(server, status.id, codeFor(status), "203.0.113.20")).status).toBe(200);
+        // A rotate while the bodies stall leaves no slot behind.
+        const rotated = await hashAccessCode("rotated-code-1234");
+        expect(server.replaceAccessCredentials(status.id, rotated)).toBe(true);
+        expect((await tunnelUnlock(server, status.id, "rotated-code-1234", "203.0.113.21")).status).toBe(200);
+      } finally {
+        for (const request of stalled) request.outgoing.destroy();
+      }
+    });
+
+    it("ends an unlock whose body does not arrive in time", async () => {
+      const server = await createGuestServer({ port: 0, log: vi.fn(), unlockBodyTimeoutMs: 200 });
+      handles.push(server);
+      const status = { ...shareStatus("share_slow_body", "view"), expiresAt: null };
+      await server.addShare(registration(status));
+      const stalled = stalledUnlock(server, status.id, "198.51.100.1");
+      try {
+        const result = await Promise.race([
+          stalled.status,
+          new Promise<string>((resolve) => setTimeout(() => resolve("still open"), 2_000)),
+        ]);
+        expect(result).not.toBe("still open");
+      } finally {
+        stalled.outgoing.destroy();
+      }
     });
 
     it("trusts cf-connecting-ip only on the tunnel listener, under the share's own host", async () => {
