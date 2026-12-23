@@ -4,6 +4,7 @@ import {
   MAX_DRAFT_CHARS,
   MAX_DRAFTS,
   MAX_RETRIES,
+  ReadTimeoutError,
   type FollowedConversation,
   type FollowedEvent,
   type FollowerChange,
@@ -22,6 +23,8 @@ function fakeThread() {
   let hold: Promise<void> | null = null;
   const order: string[] = [];
   let afterRecent: (() => void) | null = null;
+  let inFlight = 0;
+  let maxInFlight = 0;
   const source = {
     subscribe(onChange: (change: FollowerChange) => void) {
       calls.subscribe += 1;
@@ -51,13 +54,20 @@ function fakeThread() {
         throw new Error("BB is away");
       }
       const loaded = { ...conversation, messages: [...conversation.messages] };
-      if (hold) await hold;
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      try {
+        if (hold) await hold;
+      } finally {
+        inFlight -= 1;
+      }
       return loaded;
     },
     render: (_id: string, markdown: string) => `<p>${markdown}</p>`,
   };
-  const append = (type: string, data: unknown) => {
-    events.push({ seq: events.length + 1, type, data });
+  // Item events name their provider thread, like BB's.
+  const append = (type: string, data: Record<string, unknown>) => {
+    events.push({ seq: events.length + 1, type, data: type.startsWith("item/") ? { providerThreadId: "p1", ...data } : data });
     return events.length;
   };
   return {
@@ -66,7 +76,10 @@ function fakeThread() {
     append,
     /** BB says the thread changed. */
     wake: (changes: string[] = ["events-appended"]) => notify?.({ changes }),
-    reconnect: () => notify?.({ changes: [], reconnected: true }),
+    reconnect: () => notify?.({ changes: [], connected: true, reconnected: true }),
+    disconnect: () => notify?.({ changes: [], connected: false, reconnected: false }),
+    /** The most timeline reads that were waiting at the same time. */
+    maxInFlight: () => maxInFlight,
     setConversation(next: Partial<FollowedConversation>) {
       conversation = { ...conversation, ...next };
     },
@@ -118,6 +131,7 @@ async function writeMessage(thread: ReturnType<typeof fakeThread>, itemId: strin
   thread.setConversation({ messages: [row(`row-${itemId}`, "assistant", "Hello world", started, completed)], maxSeq: completed });
   thread.wake();
   await settle();
+  return started;
 }
 
 describe("thread follower", () => {
@@ -154,11 +168,13 @@ describe("thread follower", () => {
     follower.join(viewer.listener, null);
     await settle();
     expect(viewer.received.map((event) => event.type)).toEqual(["snapshot"]);
-    await writeMessage(thread, "m1");
+    const started = await writeMessage(thread, "m1");
+    // A draft's id is the seq of its message start. Item ids stay inside.
+    const id = String(started);
     const drafts = viewer.received.filter((event) => event.type === "draft").map((event) => event.data);
     expect(drafts).toEqual([
-      { id: "m1", html: "<p>Hello </p>" },
-      { id: "m1", html: "<p>Hello world</p>" },
+      { id, html: "<p>Hello </p>" },
+      { id, html: "<p>Hello world</p>" },
     ]);
     const final = viewer.last()!;
     expect(final.type).toBe("snapshot");
@@ -183,7 +199,7 @@ describe("thread follower", () => {
     thread.setConversation({ messages: [row("partial", "assistant", "Half", started, started + 1)], status: "active" });
     thread.wake(["events-appended", "status-changed"]);
     await settle();
-    expect(viewer.last()).toMatchObject({ type: "snapshot", data: { messages: [], drafts: [{ id: "m1", html: "<p>Half</p>" }], status: "active" } });
+    expect(viewer.last()).toMatchObject({ type: "snapshot", data: { messages: [], drafts: [{ id: String(started), html: "<p>Half</p>" }], status: "active" } });
     follower.stop();
   });
 
@@ -210,11 +226,11 @@ describe("thread follower", () => {
     const viewer = guest();
     follower.join(viewer.listener, null);
     await settle();
-    expect(viewer.last()!.data).toMatchObject({ drafts: [{ id: "m1", html: "<p>Already </p>" }] });
+    expect(viewer.last()!.data).toMatchObject({ drafts: [{ id: "1", html: "<p>Already </p>" }] });
     thread.append("item/agentMessage/delta", { itemId: "m1", delta: "here" });
     thread.wake();
     await settle();
-    expect(viewer.last()).toMatchObject({ type: "draft", data: { id: "m1", html: "<p>Already here</p>" } });
+    expect(viewer.last()).toMatchObject({ type: "draft", data: { id: "1", html: "<p>Already here</p>" } });
     follower.stop();
   });
 
@@ -244,7 +260,7 @@ describe("thread follower", () => {
     const late = guest();
     follower.join(late.listener, seen);
     expect(late.received).toHaveLength(1);
-    expect(late.received[0]).toMatchObject({ type: "snapshot", data: { drafts: [{ id: "m1", html: "<p>One two</p>" }] } });
+    expect(late.received[0]).toMatchObject({ type: "snapshot", data: { drafts: [{ id: "1", html: "<p>One two</p>" }] } });
     // Event ids only grow, and each guest got each id at most once.
     const ids = back.received.map((event) => event.id);
     expect(new Set(ids).size).toBe(ids.length);
@@ -380,14 +396,20 @@ describe("thread follower", () => {
     thread.append("item/started", { parentToolCallId: "call-1", item: { type: "agentMessage", id: "sub1", text: "" } });
     thread.append("item/started", { item: { type: "agentMessage", id: "sub2", text: "", parentToolCallId: "call-2" } });
     thread.append("item/started", { item: { type: "agentMessage", id: "hidden", text: "", presentation: { suppress: true } } });
-    for (const itemId of ["sub1", "sub2", "hidden"]) thread.append("item/agentMessage/delta", { itemId, delta: "secret" });
+    thread.append("item/agentMessage/delta", { itemId: "sub1", parentToolCallId: "call-1", delta: "secret" });
+    thread.append("item/agentMessage/delta", { itemId: "sub2", parentToolCallId: "call-2", delta: "secret" });
     thread.append("item/completed", { parentToolCallId: "call-1", item: { type: "agentMessage", id: "sub1", text: "secret" } });
+    thread.wake();
+    await settle();
+    // A nested message does not change the timeline, so nothing reloads.
+    expect(thread.calls.loadConversation).toBe(loads);
+    // A hidden message streams no draft. Its text waits for the timeline,
+    // which hides it.
+    thread.append("item/agentMessage/delta", { itemId: "hidden", delta: "secret" });
     thread.wake();
     await settle();
     expect(viewer.received.filter((event) => event.type === "draft")).toEqual([]);
     expect(JSON.stringify(viewer.received)).not.toContain("secret");
-    // A nested message ending does not change the timeline, so nothing reloads.
-    expect(thread.calls.loadConversation).toBe(loads);
     follower.stop();
   });
 
@@ -403,8 +425,10 @@ describe("thread follower", () => {
     }
     thread.wake();
     await settle();
-    const streamed = new Set(viewer.received.filter((event) => event.type === "draft").map((event) => (event.data as { id: string }).id));
-    expect(streamed.size).toBe(MAX_DRAFTS);
+    // The messages past the cap reload the timeline, so one snapshot carries the drafts.
+    const draftIds = () => (viewer.last()!.data as { drafts: { id: string }[] }).drafts.map((draft) => draft.id);
+    expect(draftIds()).toHaveLength(MAX_DRAFTS);
+    expect(draftIds()).toContain("1");
     const loads = thread.calls.loadConversation;
     thread.append("item/agentMessage/delta", { itemId: "m0", delta: "y".repeat(MAX_DRAFT_CHARS) });
     thread.wake();
@@ -412,8 +436,7 @@ describe("thread follower", () => {
     // The long draft is gone. The guest waits for the timeline.
     expect(thread.calls.loadConversation).toBe(loads + 1);
     expect(viewer.last()).toMatchObject({ type: "snapshot" });
-    const drafts = (viewer.last()!.data as { drafts: { id: string }[] }).drafts.map((draft) => draft.id);
-    expect(drafts).not.toContain("m0");
+    expect(draftIds()).not.toContain("1");
     expect(JSON.stringify(viewer.received)).not.toContain("yyyy");
     follower.stop();
   });
@@ -474,7 +497,7 @@ describe("thread follower", () => {
     thread.wake();
     await settle();
     await settle();
-    expect(viewer.last()).toMatchObject({ type: "draft", data: { id: "m1", html: `<p>${"a".repeat(2_100)}</p>` } });
+    expect(viewer.last()).toMatchObject({ type: "draft", data: { id: "1", html: `<p>${"a".repeat(2_100)}</p>` } });
     follower.stop();
   });
 
@@ -495,7 +518,8 @@ describe("thread follower", () => {
     expect(thread.calls.loadConversation).toBe(loads + 1);
     await new Promise((resolve) => setTimeout(resolve, 20 * (MAX_RETRIES + 2)));
     await settle();
-    expect(thread.calls.loadConversation).toBe(loads + 1 + MAX_RETRIES);
+    // The first failure and two retries: 3 failed reads in a row close the streams.
+    expect(thread.calls.loadConversation).toBe(loads + MAX_RETRIES);
     expect(viewer.failed).toHaveBeenCalledOnce();
     expect(follower.running()).toBe(false);
     expect(follower.listenerCount()).toBe(0);
@@ -506,18 +530,187 @@ describe("thread follower", () => {
     thread.setConversation({ messages: [row("hello", "user", "Hello", 1)] });
     const follower = createFollower(thread.source);
     const loaded = await Promise.all(Array.from({ length: 5 }, () => follower.load()));
-    for (const conversation of loaded) expect(conversation!.messages.map((message) => message.id)).toEqual(["hello"]);
+    for (const conversation of loaded) expect(conversation.messages.map((message) => message.id)).toEqual(["hello"]);
     expect(thread.calls).toMatchObject({ subscribe: 1, recentEvents: 1, loadConversation: 1 });
     await follower.load();
     expect(thread.calls).toMatchObject({ subscribe: 1, recentEvents: 1, loadConversation: 1 });
     follower.stop();
   });
 
-  it("answers null from load when BB cannot be read, so api/state reads directly", async () => {
+  it("reads BB directly for api/state when the follower cannot load", async () => {
     const thread = fakeThread();
+    thread.setConversation({ messages: [row("hello", "user", "Hello", 1)] });
     thread.failNextLoads(1);
     const follower = createFollower(thread.source);
-    expect(await follower.load()).toBeNull();
+    const loaded = await follower.load();
+    expect(loaded.messages.map((message) => message.id)).toEqual(["hello"]);
+    expect(thread.calls.loadConversation).toBe(2);
     expect(follower.running()).toBe(false);
+  });
+
+  it("streams no nested delta, and matches a delta by its provider thread and item id", async () => {
+    const thread = fakeThread();
+    const follower = createFollower(thread.source);
+    const viewer = guest();
+    follower.join(viewer.listener, null);
+    await settle();
+    thread.append("item/started", { item: { type: "agentMessage", id: "m1", text: "" } });
+    // A nested agent and another provider thread reuse the item id.
+    thread.append("item/agentMessage/delta", { itemId: "m1", parentToolCallId: "call-1", delta: "nested secret" });
+    thread.append("item/agentMessage/delta", { itemId: "m1", providerThreadId: "p2", delta: "other secret" });
+    thread.append("item/agentMessage/delta", { itemId: "m1", delta: "Shown" });
+    thread.wake();
+    await settle();
+    expect(JSON.stringify(viewer.received)).not.toContain("secret");
+    // The other thread's delta has no draft here, so the timeline reloads. Its snapshot carries the draft.
+    expect(viewer.last()).toMatchObject({ type: "snapshot", data: { drafts: [{ id: "1", html: "<p>Shown</p>" }] } });
+    follower.stop();
+  });
+
+  it("drops a read that started before a reconnect, and runs one read at a time", async () => {
+    const thread = fakeThread();
+    const follower = createFollower(thread.source);
+    const viewer = guest();
+    follower.join(viewer.listener, null);
+    await settle();
+    // A read starts and sees text from before the disconnect. BB is slow.
+    const release = thread.holdLoads();
+    thread.setConversation({ messages: [row("old", "assistant", "Text from before", 1)] });
+    thread.wake(["status-changed"]);
+    await settle();
+    thread.setConversation({ messages: [row("new", "assistant", "Current", 1)] });
+    thread.reconnect();
+    expect(follower.conversation()).toBeNull();
+    for (let index = 0; index < 4; index += 1) {
+      thread.wake(["history-rewritten"]);
+      await settle();
+    }
+    release();
+    await settle();
+    expect(thread.maxInFlight()).toBe(1);
+    expect(JSON.stringify(viewer.received)).not.toContain("Text from before");
+    expect(viewer.last()).toMatchObject({ type: "snapshot", data: { messages: [{ id: "new" }] } });
+    follower.stop();
+  });
+
+  it("shows the current text of a reply that started before the event tail", async () => {
+    const thread = fakeThread();
+    const started = thread.append("item/started", { item: { type: "agentMessage", id: "m1", text: "" } });
+    let last = 0;
+    for (let index = 0; index < 100; index += 1) last = thread.append("item/agentMessage/delta", { itemId: "m1", delta: "a" });
+    thread.setConversation({ messages: [row("partial", "assistant", "a", started, last)], status: "active" });
+    const follower = createFollower(thread.source, { lateReloadMs: 40 });
+    const viewer = guest();
+    follower.join(viewer.listener, null);
+    await settle();
+    expect(viewer.last()).toMatchObject({ type: "snapshot", data: { messages: [{ id: "partial" }], drafts: [] } });
+    const loads = thread.calls.loadConversation;
+    // A delta with no start reloads the timeline, which has the partial text.
+    last = thread.append("item/agentMessage/delta", { itemId: "m1", delta: "b" });
+    thread.setConversation({ messages: [row("partial", "assistant", "ab", started, last)] });
+    thread.wake();
+    await settle();
+    expect(thread.calls.loadConversation).toBe(loads + 1);
+    expect(viewer.last()).toMatchObject({ type: "snapshot", data: { messages: [{ text: "ab" }], drafts: [] } });
+    // The next delta waits for the throttle, then reloads once.
+    last = thread.append("item/agentMessage/delta", { itemId: "m1", delta: "c" });
+    thread.setConversation({ messages: [row("partial", "assistant", "abc", started, last)] });
+    thread.wake();
+    await settle();
+    expect(thread.calls.loadConversation).toBe(loads + 1);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    await settle();
+    expect(thread.calls.loadConversation).toBe(loads + 2);
+    expect(viewer.last()).toMatchObject({ type: "snapshot", data: { messages: [{ text: "abc" }] } });
+    follower.stop();
+  });
+
+  it("never shows a timeline row and the draft that covers it together", async () => {
+    const thread = fakeThread();
+    const asked = thread.append("client/turn/requested", {});
+    thread.setConversation({ messages: [row("question", "user", "Question", asked)] });
+    const follower = createFollower(thread.source);
+    const viewer = guest();
+    follower.join(viewer.listener, null);
+    await settle();
+    const started = thread.append("item/started", { item: { type: "agentMessage", id: "m1", text: "" } });
+    const first = thread.append("item/agentMessage/delta", { itemId: "m1", delta: "Part " });
+    thread.append("item/agentMessage/delta", { itemId: "m1", delta: "two" });
+    // BB's partial row starts at a delta, after the message start.
+    thread.setConversation({ messages: [row("question", "user", "Question", asked), row("partial", "assistant", "Part", first, first)], status: "active" });
+    thread.wake(["events-appended", "status-changed"]);
+    await settle();
+    expect(started).toBeLessThan(first);
+    expect(viewer.last()).toMatchObject({
+      type: "snapshot",
+      data: { messages: [{ id: "question" }], drafts: [{ id: String(started), html: "<p>Part two</p>" }] },
+    });
+    expect((viewer.last()!.data as { messages: unknown[] }).messages).toHaveLength(1);
+    follower.stop();
+  });
+
+  it("answers api/state within the read deadline when BB hangs", async () => {
+    const thread = fakeThread();
+    const follower = createFollower(thread.source, { readTimeoutMs: 250 });
+    const viewer = guest();
+    follower.join(viewer.listener, null);
+    const release = thread.holdLoads();
+    const began = Date.now();
+    await expect(follower.load()).rejects.toBeInstanceOf(ReadTimeoutError);
+    // One deadline, plus a little slack for a busy test machine.
+    expect(Date.now() - began).toBeLessThan(2_000);
+    // The hung read closed the streams. The pages poll.
+    await settle();
+    expect(viewer.failed).toHaveBeenCalledOnce();
+    expect(follower.running()).toBe(false);
+    release();
+    thread.setConversation({ messages: [row("hello", "user", "Hello", 1)] });
+    expect((await follower.load()).messages.map((message) => message.id)).toEqual(["hello"]);
+    follower.stop();
+  });
+
+  it("stays stopped: nothing queued after a stop starts it again", async () => {
+    const thread = fakeThread();
+    const follower = createFollower(thread.source);
+    await follower.load();
+    follower.stop();
+    await expect(follower.load()).rejects.toThrow("stopped");
+    const late = guest();
+    follower.join(late.listener, null);
+    expect(late.failed).toHaveBeenCalledOnce();
+    expect(thread.calls).toMatchObject({ subscribe: 1, unsubscribe: 1 });
+    expect(follower.running()).toBe(false);
+  });
+
+  it("drops its copy when realtime goes away, and api/state shares one direct read", async () => {
+    const thread = fakeThread();
+    thread.setConversation({ messages: [row("hello", "user", "Hello", 1)] });
+    const follower = createFollower(thread.source, { idleMs: 100 });
+    const viewer = guest();
+    follower.join(viewer.listener, null);
+    await settle();
+    expect(follower.conversation()).not.toBeNull();
+    thread.disconnect();
+    // Wake-ups are lost now. The copy goes, and the pages poll.
+    expect(follower.conversation()).toBeNull();
+    expect(viewer.failed).toHaveBeenCalledOnce();
+    const again = guest();
+    follower.join(again.listener, null);
+    expect(again.failed).toHaveBeenCalledOnce();
+    thread.setConversation({ messages: [row("missed", "user", "Missed", 2)] });
+    const loads = thread.calls.loadConversation;
+    const polled = await Promise.all([follower.load(), follower.load(), follower.load()]);
+    for (const conversation of polled) expect(conversation.messages.map((message) => message.id)).toEqual(["missed"]);
+    expect(thread.calls.loadConversation).toBe(loads + 1);
+    // Realtime is back. The follower reads everything again.
+    thread.reconnect();
+    await settle();
+    expect(follower.conversation()!.messages.map((message) => message.id)).toEqual(["missed"]);
+    // With no guest and no poll, a follower cut off from realtime stops after the grace.
+    thread.disconnect();
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(follower.running()).toBe(false);
+    expect(thread.calls.unsubscribe).toBe(1);
+    follower.stop();
   });
 });

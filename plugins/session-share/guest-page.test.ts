@@ -319,6 +319,69 @@ describe("guest page live updates", () => {
     }
   });
 
+  it("opens a new stream with no resume id when a poll redraws during a reconnect", async () => {
+    const { FakeStream, opened } = fakeEventSource();
+    const { dom } = openPage("https://share.example.test/s/share_x/", { name: "Sam", role: "viewer" }, 0, FakeStream);
+    try {
+      await settle();
+      const live = opened[0]!;
+      live.onopen!();
+      live.emit("snapshot", "a.7", { messages: [], drafts: [{ id: "m1", html: "<p>Half</p>" }], status: "active", maxSeq: 7 });
+      // api/state is slow now. A poll answers after the stream reconnects.
+      const fetchNow = dom.window.fetch;
+      dom.window.fetch = (async (...args: Parameters<typeof fetch>) => {
+        await new Promise((resolve) => setTimeout(resolve, 2_100));
+        return fetchNow(...args);
+      }) as never;
+      live.onerror!();
+      await vi.waitFor(() => expect(opened).toHaveLength(2), { timeout: 3_000, interval: 10 });
+      // The reconnect sent its old id.
+      const resuming = opened[1]!;
+      expect(resuming.url).toBe("./api/stream?after=a.7");
+      // The poll redraws the timeline without the draft. A stream that resumes
+      // after the old id never resends the draft, so it goes.
+      await vi.waitFor(() => expect(dom.window.document.getElementById("message-polled")).not.toBeNull(), { timeout: 5_000, interval: 10 });
+      expect(dom.window.document.getElementById("draft-m1")).toBeNull();
+      expect(resuming.closed).toBe(true);
+      expect(opened.at(-1)!.url).toBe("./api/stream");
+      expect(opened.at(-1)!.closed).toBe(false);
+    } finally {
+      dom.window.close();
+    }
+  }, 20_000);
+
+  it("keeps backing off for a stream that opens but sends no event", async () => {
+    const { FakeStream, opened } = fakeEventSource();
+    const { dom } = openPage("https://share.example.test/s/share_x/", { name: "Sam", role: "viewer" }, 0, FakeStream);
+    const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+    try {
+      await settle();
+      opened[0]!.onopen!();
+      opened[0]!.onerror!();
+      // The first retry waits 2 s.
+      await wait(2_500);
+      let live = opened.at(-1)!;
+      expect(opened.length).toBeGreaterThan(1);
+      // It opens and fails again before any event. The wait doubles to 4 s.
+      live.onopen!();
+      live.onerror!();
+      const count = opened.length;
+      await wait(2_500);
+      expect(opened.length).toBe(count);
+      await wait(2_000);
+      expect(opened.length).toBe(count + 1);
+      // A good event starts the backoff over at 2 s.
+      live = opened.at(-1)!;
+      live.onopen!();
+      live.emit("snapshot", "a.1", { messages: [], drafts: [], status: "idle", maxSeq: 1 });
+      live.onerror!();
+      await wait(2_500);
+      expect(opened.length).toBe(count + 2);
+    } finally {
+      dom.window.close();
+    }
+  }, 20_000);
+
   it("polls api/state when the browser has no EventSource", async () => {
     const { dom, calls } = openPage("https://share.example.test/s/share_x/", { name: "Sam", role: "viewer" });
     try {

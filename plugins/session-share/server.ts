@@ -795,10 +795,8 @@ export default async function plugin(bb: BbPluginApi) {
         });
         const offConnection = bb.sdk.subscribe({
           event: "realtime:connection",
-          callback: (event) => {
-            // Wake-ups may have been lost while BB was away.
-            if (event.reconnected) onChange({ changes: [], reconnected: true });
-          },
+          // Wake-ups are lost while realtime is away. The follower drops its copy.
+          callback: (event) => onChange({ changes: [], connected: event.state === "connected", reconnected: event.reconnected }),
         });
         return () => {
           offThread();
@@ -1637,17 +1635,15 @@ export default async function plugin(bb: BbPluginApi) {
         getState(participantRef, stillAllowed) {
           const allowed = guestAllowed(stillAllowed);
           return serializeGuest(async () => {
+            // A request that waited here must not touch a share that ended.
+            if (!allowed()) throw new GuestAccessEndedError();
             await syncOwnerNavigation();
-            // The follower holds one copy of the conversation for every guest.
-            // A cold page load starts it, so 5 guests read BB as often as 1.
-            // Null when it cannot start; then this reads BB directly.
-            const followed = follower ? await follower.load() : null;
+            // The follower's copy while it is fresh, else one direct BB read.
+            // It never waits longer than the read deadline.
             const [latestThread, pinpointRows, conversationState] = await Promise.all([
-              followed || !previewUrl ? null : bb.sdk.threads.get({ threadId: input.threadId }),
+              previewUrl ? bb.sdk.threads.get({ threadId: input.threadId }) : null,
               loadGuestRows(participantRef, allowed),
-              followed ?? (previewUrl
-                ? Promise.resolve({ messages: [], maxSeq: 0, status: "" })
-                : conversation(input.threadId, renderMessage)),
+              follower ? follower.load() : { messages: [], maxSeq: 0, status: "" },
             ]);
             const {
               accessCode: _accessCode,
@@ -2057,7 +2053,9 @@ export default async function plugin(bb: BbPluginApi) {
   async function stopAll(reason: string): Promise<void> {
     for (const share of shares.values()) {
       if (share.expiryTimer) clearTimeout(share.expiryTimer);
-      // A follower holds a BB subscription. None may outlive the plugin.
+      // Guest calls already queued end here. A follower holds a BB
+      // subscription. None may outlive the plugin.
+      share.endGuestActions();
       share.follower?.stop();
     }
     shares.clear();

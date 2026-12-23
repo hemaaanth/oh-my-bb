@@ -1477,7 +1477,8 @@ describe("live stream", () => {
     thread.append("item/started", { item: { type: "agentMessage", id: "m1" } });
     thread.append("item/agentMessage/delta", { itemId: "m1", delta: "Typing" });
     await waitFor(() => stream.events.some((event) => event.event === "draft"));
-    expect(JSON.parse(stream.events.find((event) => event.event === "draft")!.data)).toEqual({ id: "m1", html: "<p>Typing</p>" });
+    // A draft's id is the seq of its message start.
+    expect(JSON.parse(stream.events.find((event) => event.event === "draft")!.data)).toEqual({ id: "1", html: "<p>Typing</p>" });
     thread.finish("m1", "Typing done");
     await waitFor(() => stream.events.at(-1)!.event === "snapshot" && stream.events.length > 2);
     const final = JSON.parse(stream.events.at(-1)!.data);
@@ -1529,12 +1530,12 @@ describe("live stream", () => {
     thread.append("item/agentMessage/delta", { itemId: "m1", delta: " two" });
     await waitFor(() => same.events.length === 1);
     expect(same.events[0]).toMatchObject({ event: "draft" });
-    expect(JSON.parse(same.events[0]!.data)).toEqual({ id: "m1", html: "<p>One two</p>" });
+    expect(JSON.parse(same.events[0]!.data)).toEqual({ id: "1", html: "<p>One two</p>" });
     same.close();
     const behind = await listen(server, "share_live", { cookie }, `?after=${encodeURIComponent(lastId)}`);
     await waitFor(() => behind.events.length === 1);
     expect(behind.events[0]!.event).toBe("snapshot");
-    expect(JSON.parse(behind.events[0]!.data).drafts).toEqual([{ id: "m1", html: "<p>One two</p>" }]);
+    expect(JSON.parse(behind.events[0]!.data).drafts).toEqual([{ id: "1", html: "<p>One two</p>" }]);
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(behind.events).toHaveLength(1);
     behind.close();

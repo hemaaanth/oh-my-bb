@@ -51,9 +51,10 @@ function renderMessages(messages,drafts=[]){const initial=!hasLoaded,follow=init
 // replaces it with the final text.
 function renderDraft(draft){const follow=atBottom();let card=document.getElementById('draft-'+draft.id);if(card)card.querySelector('.body').innerHTML=draft.html;else{const empty=timeline.querySelector('.empty');if(empty)empty.remove();timeline.append(messageCard('assistant','draft-'+draft.id,draft.html))}if(follow)scrollToLatest('auto');else newActivity.classList.remove('hidden')}
 function startStream(){streamTimer=0;if(stopped||stream||!window.EventSource)return;const source=new EventSource('./api/stream'+(lastEventId?'?after='+encodeURIComponent(lastEventId):''));stream=source;
-  source.onopen=()=>{if(stream===source){streaming=true;streamDelay=0}};
-  source.addEventListener('snapshot',(event)=>{if(stream!==source)return;lastEventId=event.lastEventId;const data=JSON.parse(event.data);activeDot.classList.toggle('hidden',data.status!=='active');lastMaxSeq=data.maxSeq;renderMessages(data.messages,data.drafts)});
-  source.addEventListener('draft',(event)=>{if(stream!==source)return;lastEventId=event.lastEventId;renderDraft(JSON.parse(event.data))});
+  source.onopen=()=>{if(stream===source)streaming=true};
+  // Only a good event proves the stream works. Then the backoff starts over.
+  source.addEventListener('snapshot',(event)=>{if(stream!==source)return;lastEventId=event.lastEventId;const data=JSON.parse(event.data);streamDelay=0;activeDot.classList.toggle('hidden',data.status!=='active');lastMaxSeq=data.maxSeq;renderMessages(data.messages,data.drafts)});
+  source.addEventListener('draft',(event)=>{if(stream!==source)return;lastEventId=event.lastEventId;renderDraft(JSON.parse(event.data));streamDelay=0});
   // Access ended. api/state tells the page what to show.
   source.addEventListener('ended',()=>{if(stream!==source)return;dropStream(true);loadState().catch(()=>{})});
   source.onerror=()=>{if(stream===source)dropStream(false)}}
@@ -104,7 +105,8 @@ async function loadState(){
   title.textContent=data.share.title;expiry.textContent=data.expiresIn;
   activeDot.classList.toggle('hidden',data.thread.status!=='active');
   // Polling drew the timeline without drafts, so the stream must resend everything.
-  if(!streaming&&data.maxSeq!==lastMaxSeq){lastMaxSeq=data.maxSeq;lastEventId='';renderMessages(data.messages)}
+  // A stream that is still connecting already sent its old id. Open a new one.
+  if(!streaming&&data.maxSeq!==lastMaxSeq){lastMaxSeq=data.maxSeq;lastEventId='';if(stream){stream.close();stream=null}renderMessages(data.messages)}
   finishBoot();
   if(!stream&&!streamTimer)startStream();
 }

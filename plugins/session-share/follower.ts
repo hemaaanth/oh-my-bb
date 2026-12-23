@@ -39,8 +39,10 @@ export interface FollowedConversation {
 }
 
 export interface FollowerChange {
-  /** BB's `thread:changed` changes. Empty after a realtime reconnect. */
+  /** BB's `thread:changed` changes. Empty for a realtime connection change. */
   changes: readonly string[];
+  /** The realtime connection state, on a connection change. */
+  connected?: boolean;
   /** True after the realtime connection came back. Wake-ups may be lost. */
   reconnected?: boolean;
 }
@@ -82,19 +84,27 @@ export interface Follower {
   /** Adds a guest stream. Returns the function that removes it. */
   join(listener: FollowerListener, lastEventId: string | null): () => void;
   /**
-   * Starts the follower if needed and waits for its first load, so a page
-   * load costs no extra BB reads. Null when the follower cannot load.
+   * The conversation for api/state. It is the follower's copy while realtime
+   * is connected and the copy is fresh. Otherwise it is a direct BB read,
+   * shared by every caller that asks at the same moment. A cold call starts
+   * the follower and waits for its first load, so a page load costs no extra
+   * BB reads. It never waits longer than the read deadline.
    */
-  load(): Promise<FollowedConversation | null>;
+  load(): Promise<FollowedConversation>;
   /** The current conversation, or null when the follower has not loaded. */
   conversation(): FollowedConversation | null;
   listenerCount(): number;
   running(): boolean;
+  /** Stops for good. Later calls never start the follower again. */
   stop(): void;
 }
 
 interface Draft {
+  /** The id guests see. The seq of the message start is unique in the thread. */
+  id: string;
   startedSeq: number;
+  /** The seq of the newest delta. A timeline row in this range is partial. */
+  lastSeq: number;
   text: string;
   html: string;
 }
@@ -107,27 +117,46 @@ export const MAX_DRAFTS = 4;
 export const MAX_DRAFT_CHARS = 100_000;
 /** Failed reads in a row before the streams close and the pages poll. */
 export const MAX_RETRIES = 3;
+/** The longest any BB read may take. Then the streams close and the pages poll. */
+export const READ_TIMEOUT_MS = 10_000;
+
+export class ReadTimeoutError extends Error {
+  constructor(ms: number) {
+    super(`BB did not answer within ${ms} ms`);
+  }
+}
+
+/** Rejects when `promise` takes longer than `ms`. */
+export function withDeadline<T>(promise: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new ReadTimeoutError(ms)), ms);
+  });
+  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+}
 
 function record(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" ? value as Record<string, unknown> : null;
 }
 
-function agentItem(event: FollowedEvent): { id: string; type: string; nested: boolean } | null {
-  const data = record(event.data);
-  const item = record(data?.item);
-  if (!item || typeof item.id !== "string" || typeof item.type !== "string") return null;
-  return { id: item.id, type: item.type, nested: Boolean(data?.parentToolCallId || item.parentToolCallId) };
+/** A message is known by its provider thread and its item id. */
+function itemKey(data: Record<string, unknown>, itemId: unknown): string | null {
+  if (typeof itemId !== "string") return null;
+  const provider = typeof data.providerThreadId === "string" ? data.providerThreadId : "";
+  return `${provider}\u0000${itemId}`;
 }
 
-/**
- * The id of an agent message that api/state would show, or null. The
- * timeline is read without nested rows, and it hides suppressed items.
- */
-function shownAgentMessage(event: FollowedEvent): string | null {
-  const item = agentItem(event);
-  if (item?.type !== "agentMessage" || item.nested) return null;
-  const presentation = record(record(record(event.data)?.item)?.presentation);
-  return presentation?.suppress === true ? null : item.id;
+function agentItem(event: FollowedEvent): { key: string; type: string; nested: boolean; suppressed: boolean } | null {
+  const data = record(event.data);
+  const item = record(data?.item);
+  const key = data && item ? itemKey(data, item.id) : null;
+  if (!key || typeof item!.type !== "string") return null;
+  return {
+    key,
+    type: item!.type,
+    nested: Boolean(data!.parentToolCallId || item!.parentToolCallId),
+    suppressed: record(item!.presentation)?.suppress === true,
+  };
 }
 
 function deferred(): { promise: Promise<void>; resolve: () => void } {
@@ -143,38 +172,56 @@ export function createFollower(
     idleMs?: number;
     /** Wait before retrying a failed read. */
     retryMs?: number;
+    /** The longest a BB read may take. */
+    readTimeoutMs?: number;
+    /** At most one timeline reload this often for a message whose start was not read. */
+    lateReloadMs?: number;
     log?: (message: string) => void;
   } = {},
 ): Follower {
   const idleMs = options.idleMs ?? 10_000;
   const retryMs = options.retryMs ?? 2_000;
+  const readTimeoutMs = options.readTimeoutMs ?? READ_TIMEOUT_MS;
+  const lateReloadMs = options.lateReloadMs ?? 1_000;
   const listeners = new Set<FollowerListener>();
   // A new instance id on every start, so an old event id never matches.
   let instance = "";
   let version = 0;
+  // Bumped on start, stop, rewrite, compaction and realtime changes. The
+  // result of a read that started before a bump is dropped.
   let generation = 0;
   let unsubscribe: (() => void) | null = null;
+  // Set by stop(). Nothing starts the follower again.
+  let closed = false;
+  // Wake-ups are lost while realtime is away, so the copy is not used then.
+  let connected = true;
   let snapshot: FollowedConversation | null = null;
   let cursor = 0;
   const drafts = new Map<string, Draft>();
   let wantFull = false;
   let wantConversation = false;
   let wantEvents = false;
-  let reading: Promise<void> | null = null;
+  // One read at a time, so a stale read never runs beside a newer one.
+  let reading = false;
+  // A direct read for api/state that callers at the same moment share.
+  let direct: Promise<FollowedConversation> | null = null;
   let idleTimer: ReturnType<typeof setTimeout> | null = null;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let lateTimer: ReturnType<typeof setTimeout> | null = null;
+  let nextLateReload = 0;
   let failures = 0;
-  // Settles when a load ends, or when the follower stops or drops its copy.
+  // Settles when a load ends, or when the follower drops its copy.
   let ready = deferred();
 
   const currentId = () => `${instance}.${version}`;
+  const read = <T>(promise: Promise<T>) => withDeadline(promise, readTimeoutMs);
 
   function visibleMessages(): GuestMessage[] {
     if (!snapshot) return [];
-    const started = [...drafts.values()].map((draft) => draft.startedSeq);
+    const streaming = [...drafts.values()];
     return snapshot.messages
-      // A row that covers a streaming message is partial. The draft shows it.
-      .filter((message) => !started.some((seq) => seq >= message.sourceSeqStart && seq <= message.sourceSeqEnd))
+      // A row that overlaps a streaming message is partial. The draft shows it.
+      .filter((message) => !streaming.some((draft) => draft.startedSeq <= message.sourceSeqEnd && draft.lastSeq >= message.sourceSeqStart))
       .map(({ sourceSeqStart: _start, sourceSeqEnd: _end, ...message }) => message);
   }
 
@@ -184,7 +231,7 @@ export function createFollower(
       type: "snapshot",
       data: {
         messages: visibleMessages(),
-        drafts: [...drafts].map(([id, draft]) => ({ id, html: draft.html })),
+        drafts: [...drafts.values()].map((draft) => ({ id: draft.id, html: draft.html })),
         status: snapshot?.status ?? "idle",
         maxSeq: snapshot?.maxSeq ?? 0,
       },
@@ -201,39 +248,53 @@ export function createFollower(
     }
   }
 
-  /** Applies events to the drafts. Returns the ids of drafts that changed. */
-  function apply(events: FollowedEvent[]): { changed: Set<string>; reload: boolean } {
+  /** Closes every stream. The pages poll, and api/state reads BB directly. */
+  function failAll() {
+    for (const listener of [...listeners]) listener.fail();
+    listeners.clear();
+  }
+
+  /**
+   * Applies events to the drafts. Returns the keys of drafts that changed.
+   * `late` means a shown message streams without a draft.
+   */
+  function apply(events: FollowedEvent[]): { changed: Set<string>; reload: boolean; late: boolean } {
     const changed = new Set<string>();
     let reload = false;
+    let late = false;
     for (const event of events) {
       cursor = Math.max(cursor, event.seq);
+      const data = record(event.data);
       if (event.type === "item/started") {
         // Only messages the timeline shows get a draft, and only a few at once.
-        const id = shownAgentMessage(event);
-        if (id && !drafts.has(id) && drafts.size < MAX_DRAFTS) {
-          drafts.set(id, { startedSeq: event.seq, text: "", html: "" });
+        // The timeline is read without nested rows, and it hides suppressed items.
+        const item = agentItem(event);
+        if (item?.type === "agentMessage" && !item.nested && !item.suppressed && !drafts.has(item.key) && drafts.size < MAX_DRAFTS) {
+          drafts.set(item.key, { id: String(event.seq), startedSeq: event.seq, lastSeq: event.seq, text: "", html: "" });
         }
       } else if (event.type === "item/agentMessage/delta") {
-        const data = record(event.data);
-        const itemId = typeof data?.itemId === "string" ? data.itemId : "";
-        const delta = typeof data?.delta === "string" ? data.delta : "";
-        // Only a message whose start was read gets a draft, so a draft never
-        // starts in the middle of a message.
-        const draft = drafts.get(itemId);
-        if (draft && delta) {
-          if (draft.text.length + delta.length > MAX_DRAFT_CHARS) {
-            // Too long to stream. Stop the draft; the timeline shows the text.
-            drafts.delete(itemId);
-            changed.delete(itemId);
-            reload = true;
-          } else {
-            draft.text += delta;
-            changed.add(itemId);
-          }
+        // A nested message never streams.
+        if (!data || data.parentToolCallId) continue;
+        const key = itemKey(data, data.itemId);
+        const delta = typeof data.delta === "string" ? data.delta : "";
+        const draft = key ? drafts.get(key) : undefined;
+        if (!draft) {
+          // The start was not read, or the draft was dropped. A draft never
+          // starts mid-message, so the timeline shows the partial text.
+          late = true;
+        } else if (draft.text.length + delta.length > MAX_DRAFT_CHARS) {
+          // Too long to stream. Stop the draft; the timeline shows the text.
+          drafts.delete(key!);
+          changed.delete(key!);
+          reload = true;
+        } else if (delta) {
+          draft.text += delta;
+          draft.lastSeq = event.seq;
+          changed.add(key!);
         }
       } else if (event.type === "item/completed") {
         const item = agentItem(event);
-        if (item && drafts.delete(item.id)) changed.delete(item.id);
+        if (item && drafts.delete(item.key)) changed.delete(item.key);
         if (item && !item.nested && (item.type === "agentMessage" || item.type === "userMessage")) reload = true;
       } else {
         // Turn changes and user messages change the conversation.
@@ -241,26 +302,37 @@ export function createFollower(
         reload = true;
       }
     }
-    return { changed, reload };
+    return { changed, reload, late };
   }
 
-  async function renderDrafts(ids: Iterable<string>, gen: number) {
-    for (const id of ids) {
-      const draft = drafts.get(id);
+  async function renderDrafts(keys: Iterable<string>, gen: number) {
+    for (const key of keys) {
+      const draft = drafts.get(key);
       if (!draft) continue;
-      const html = await source.render(`draft-${id}`, draft.text);
+      const html = await source.render(`draft-${draft.id}`, draft.text);
       if (gen !== generation) return;
-      if (drafts.get(id) === draft) draft.html = html;
+      if (drafts.get(key) === draft) draft.html = html;
     }
+  }
+
+  /** True when a late message may reload the timeline now. Else a timer reloads it soon. */
+  function lateReloadDue(): boolean {
+    if (Date.now() >= nextLateReload) return true;
+    lateTimer ??= setTimeout(() => {
+      lateTimer = null;
+      wantConversation = true;
+      schedule();
+    }, nextLateReload - Date.now());
+    return false;
   }
 
   async function fullLoad(gen: number) {
     // Events first, then the timeline. So the timeline has every completion
     // in these events, and the cursor never skips one. A message that started
     // before these events gets no draft; the timeline shows it.
-    const recent = await source.recentEvents();
+    const recent = await read(source.recentEvents());
     if (gen !== generation) return;
-    const conversation = await source.loadConversation();
+    const conversation = await read(source.loadConversation());
     if (gen !== generation) return;
     drafts.clear();
     cursor = 0;
@@ -269,31 +341,30 @@ export function createFollower(
     await renderDrafts(changed, gen);
   }
 
-  async function readEvents(gen: number): Promise<{ changed: Set<string>; reload: boolean }> {
+  async function readEvents(gen: number): Promise<{ changed: Set<string>; reload: boolean; late: boolean }> {
     const changed = new Set<string>();
     let reload = false;
+    let late = false;
     let more = true;
     for (let page = 0; more && page < MAX_PAGES_PER_READ; page += 1) {
-      const events = await source.listEvents(cursor);
-      if (gen !== generation) return { changed, reload: false };
+      const events = await read(source.listEvents(cursor));
+      if (gen !== generation) break;
       const result = apply(events);
-      for (const id of result.changed) changed.add(id);
+      for (const key of result.changed) changed.add(key);
       reload ||= result.reload;
+      late ||= result.late;
       more = events.length >= PAGE_SIZE;
     }
     // The last page was full. Read the rest in the next batch.
     if (more) wantEvents = true;
-    for (const id of [...changed]) if (!drafts.has(id)) changed.delete(id);
-    return { changed, reload };
+    for (const key of [...changed]) if (!drafts.has(key)) changed.delete(key);
+    return { changed, reload, late };
   }
 
-  async function drain() {
-    const gen = generation;
+  async function drain(gen: number) {
     while (gen === generation && (wantFull || wantConversation || wantEvents)) {
       if (wantFull) {
-        wantFull = false;
-        wantConversation = false;
-        wantEvents = false;
+        wantFull = wantConversation = wantEvents = false;
         await fullLoad(gen);
         if (gen !== generation) return;
         ready.resolve();
@@ -302,12 +373,12 @@ export function createFollower(
         continue;
       }
       const reloadAsked = wantConversation;
-      wantConversation = false;
-      wantEvents = false;
-      const { changed, reload } = await readEvents(gen);
+      wantConversation = wantEvents = false;
+      const { changed, reload, late } = await readEvents(gen);
       if (gen !== generation) return;
-      if (reload || reloadAsked) {
-        const conversation = await source.loadConversation();
+      if (reload || reloadAsked || (late && lateReloadDue())) {
+        nextLateReload = Date.now() + lateReloadMs;
+        const conversation = await read(source.loadConversation());
         if (gen !== generation) return;
         snapshot = conversation;
         await renderDrafts(changed, gen);
@@ -319,11 +390,11 @@ export function createFollower(
       } else {
         await renderDrafts(changed, gen);
         if (gen !== generation) return;
-        for (const id of changed) {
-          const draft = drafts.get(id);
+        for (const key of changed) {
+          const draft = drafts.get(key);
           if (!draft) continue;
           version += 1;
-          broadcast({ id: currentId(), type: "draft", data: { id, html: draft.html } });
+          broadcast({ id: currentId(), type: "draft", data: { id: draft.id, html: draft.html } });
         }
       }
     }
@@ -331,9 +402,11 @@ export function createFollower(
 
   function schedule() {
     // While a retry waits, only its timer reads again.
-    if (reading || retryTimer || !unsubscribe) return;
+    if (reading || retryTimer || !unsubscribe || !connected) return;
+    if (!wantFull && !wantConversation && !wantEvents) return;
     const gen = generation;
-    reading = drain()
+    reading = true;
+    drain(gen)
       .then(() => {
         if (gen === generation) failures = 0;
       }, (error: unknown) => {
@@ -342,136 +415,158 @@ export function createFollower(
         // Read everything again after a failure.
         wantFull = true;
         failures += 1;
-        if (!snapshot || failures > MAX_RETRIES) {
-          // Close the streams. The pages fall back to polling.
-          for (const listener of [...listeners]) listener.fail();
-          listeners.clear();
-          stop();
+        if (error instanceof ReadTimeoutError || !snapshot || failures >= MAX_RETRIES) {
+          // Close the streams. The pages poll, and api/state reads BB directly.
+          failAll();
+          halt();
           return;
         }
         retryTimer = setTimeout(() => {
           retryTimer = null;
-          if (gen === generation) schedule();
+          schedule();
         }, retryMs);
       })
       .finally(() => {
-        if (gen !== generation) return;
-        reading = null;
-        if (wantFull || wantConversation || wantEvents) schedule();
+        // Only the read itself clears this, so reads never overlap.
+        reading = false;
+        schedule();
       });
   }
 
-  /** Drops the copy at once. A read that started before is dropped too. */
-  function reset() {
+  /** Drops the copy and the drafts at once. A read that started before is dropped too. */
+  function dropCopy() {
     generation += 1;
     snapshot = null;
     cursor = 0;
     drafts.clear();
-    reading = null;
     failures = 0;
+    direct = null;
     if (retryTimer) clearTimeout(retryTimer);
-    retryTimer = null;
-    wantFull = true;
-    wantConversation = wantEvents = false;
+    if (lateTimer) clearTimeout(lateTimer);
+    retryTimer = lateTimer = null;
+    wantFull = wantConversation = wantEvents = false;
     ready.resolve();
     ready = deferred();
   }
 
-  function copy(): FollowedConversation | null {
-    return snapshot ? { ...snapshot, messages: [...snapshot.messages] } : null;
+  /** Drops the copy and reads everything again. */
+  function reset() {
+    dropCopy();
+    wantFull = true;
+  }
+
+  function halt() {
+    dropCopy();
+    unsubscribe?.();
+    unsubscribe = null;
+    if (idleTimer) clearTimeout(idleTimer);
+    idleTimer = null;
   }
 
   function armIdle() {
     if (idleTimer) clearTimeout(idleTimer);
     idleTimer = setTimeout(() => {
       idleTimer = null;
-      if (listeners.size === 0) stop();
+      if (listeners.size === 0) halt();
     }, idleMs);
   }
 
   function onChange(change: FollowerChange) {
-    if (change.reconnected) wantFull = true;
+    if (change.connected === false) {
+      // Wake-ups are lost from now on. The copy is stale, so it goes now.
+      if (connected) {
+        connected = false;
+        reset();
+        failAll();
+        // Polling pages keep it alive. Else it stops after the grace.
+        armIdle();
+      }
+      return;
+    }
+    // Realtime is back, or BB says so with a thread change. Wake-ups may have
+    // been lost, so the copy goes and everything is read again.
+    if (!connected || change.reconnected) {
+      connected = true;
+      reset();
+    }
     for (const kind of change.changes) {
       // Removed text must not reach a guest, so the old copy goes now.
       if (kind === "history-compacted" || kind === "history-rewritten") reset();
       else if (kind === "events-appended") wantEvents = true;
       else if (kind === "status-changed" || kind === "title-changed") wantConversation = true;
     }
-    // Keep reading in the idle grace too. api/state and a guest who comes
-    // back both use this copy, so it must not go stale.
+    // Keep reading in the idle grace too. A guest who comes back uses this copy.
     schedule();
   }
 
-  function start() {
-    instance = randomBytes(6).toString("base64url");
-    version = 0;
-    reset();
-    unsubscribe = source.subscribe(onChange);
-    schedule();
+  /** Starts the follower if it is not running. False when it cannot start. */
+  function ensureStarted(): boolean {
+    if (unsubscribe) return true;
+    if (closed) return false;
+    try {
+      instance = randomBytes(6).toString("base64url");
+      version = 0;
+      reset();
+      unsubscribe = source.subscribe(onChange);
+      schedule();
+      return true;
+    } catch (error) {
+      options.log?.(`live updates could not start: ${String(error)}`);
+      halt();
+      return false;
+    }
   }
 
-  function stop() {
-    generation += 1;
-    unsubscribe?.();
-    unsubscribe = null;
-    snapshot = null;
-    drafts.clear();
-    reading = null;
-    wantFull = wantConversation = wantEvents = false;
-    if (idleTimer) clearTimeout(idleTimer);
-    if (retryTimer) clearTimeout(retryTimer);
-    idleTimer = retryTimer = null;
-    ready.resolve();
+  function copy(): FollowedConversation | null {
+    return snapshot ? { ...snapshot, messages: [...snapshot.messages] } : null;
+  }
+
+  function directRead(): Promise<FollowedConversation> {
+    if (direct) return direct;
+    const shared = read(source.loadConversation());
+    direct = shared;
+    void shared.catch(() => {}).finally(() => {
+      if (direct === shared) direct = null;
+    });
+    return shared;
   }
 
   return {
     join(listener, lastEventId) {
-      if (idleTimer) {
-        clearTimeout(idleTimer);
-        idleTimer = null;
+      if (!ensureStarted() || !connected) {
+        if (unsubscribe && listeners.size === 0) armIdle();
+        listener.fail();
+        return () => {};
       }
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = null;
       listeners.add(listener);
-      if (!unsubscribe) {
-        try {
-          start();
-        } catch (error) {
-          options.log?.(`live updates could not start: ${String(error)}`);
-          listeners.delete(listener);
-          stop();
-          listener.fail();
-          return () => {};
-        }
-      } else if (snapshot && lastEventId !== currentId()) {
-        // A guest that saw the newest event gets nothing. Any other guest
-        // gets the whole current state from memory, without a BB read.
-        listener.send(snapshotEvent());
-      }
+      // A guest that saw the newest event gets nothing. Any other guest
+      // gets the whole current state from memory, without a BB read.
+      if (snapshot && lastEventId !== currentId()) listener.send(snapshotEvent());
       return () => {
-        if (!listeners.delete(listener) || listeners.size > 0 || !unsubscribe) return;
-        armIdle();
+        if (listeners.delete(listener) && listeners.size === 0 && unsubscribe) armIdle();
       };
     },
-    async load() {
-      if (!unsubscribe) {
-        try {
-          start();
-        } catch (error) {
-          options.log?.(`live updates could not start: ${String(error)}`);
-          stop();
-          return null;
-        }
-      }
+    load() {
+      if (closed) return Promise.reject(new Error("Live updates for this share have stopped."));
+      if (!ensureStarted()) return directRead();
       // A polling page keeps the follower alive. It stops when pages stop asking.
       if (listeners.size === 0) armIdle();
-      while (!snapshot && unsubscribe) await ready.promise;
-      return copy();
+      return withDeadline((async () => {
+        // A cold start: wait for the first load, so pages share it.
+        if (connected && !snapshot && failures === 0) await ready.promise;
+        const fresh = connected && failures === 0 ? copy() : null;
+        return fresh ?? directRead();
+      })(), readTimeoutMs);
     },
     conversation: copy,
     listenerCount: () => listeners.size,
     running: () => unsubscribe !== null,
     stop() {
+      closed = true;
       listeners.clear();
-      stop();
+      halt();
     },
   };
 }
