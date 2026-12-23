@@ -42,7 +42,7 @@ import {
   type AnnotationSeverity,
 } from "./lib/afs-vocabulary";
 import type { ResolutionScope } from "./lib/afs";
-import { annotationConversation } from "./lib/annotation-conversation";
+import { annotationConversation, guestLabel } from "./lib/annotation-conversation";
 import { replyPlaceholderFor } from "./lib/reply-policy";
 import { normalizeBrowserUrl, samePage } from "./lib/browser-url";
 import { LIVE_TARGET_HEARTBEAT_MS } from "./lib/live-target";
@@ -86,7 +86,7 @@ export interface ViewRow {
   kind: PinpointAnnotation["annotation"]["kind"];
   textOld: string | null;
   textNew: string | null;
-  thread: { id?: string; role: "human" | "agent"; content: string; guest?: boolean; ownerEdited?: boolean }[];
+  thread: { id?: string; role: "human" | "agent"; content: string; guest?: boolean; guestRef?: string; ownerEdited?: boolean }[];
   /** Scope classification recorded at resolve time (declared or inferred). */
   scope: ResolutionScope | null;
   /** Agent-asserted diff receipt (already capped server-side). */
@@ -121,9 +121,11 @@ function view(r: PinpointAnnotation | GuestRow): ViewRow {
     comment: a.comment,
     authorRole: a.pinpoint.authorRole,
     authoredByGuest,
+    ...(context?.guestReview ? { authorGuestRef: context.guestReview.participantRef } : {}),
     ownerEdited: context?.guestOriginal !== undefined || a.pinpoint.ownerEdited === true,
     thread: a.thread.map((m) => ({
       role: m.role, content: m.content, ...(m.guest ? { guest: true } : {}),
+      ...("guestParticipantRef" in m && typeof m.guestParticipantRef === "string" ? { guestRef: m.guestParticipantRef } : {}),
       ...("id" in m && typeof m.id === "string" ? { id: m.id } : {}),
       ownerEdited: ("guestOriginalContent" in m && m.guestOriginalContent !== undefined) || ("ownerEdited" in m && m.ownerEdited === true),
     })),
@@ -1970,7 +1972,7 @@ export function FeedbackRow({
         ) : (
           <div key={i} className="relative mt-1.5 px-2 py-1.5">
             <span className="text-[9px] font-semibold uppercase tracking-wider text-[#8a8a8a]">
-              {m.guest ? (m.ownerEdited ? "Guest · edited" : "Guest") : "You"}
+              {m.guest ? `${guestLabel(m.guestRef)}${m.ownerEdited ? " · edited" : ""}` : "You"}
             </span>
             {editingGuest && (pendingMessage || pendingCapture) ? (
               <GuestTextEditor value={pendingMessage?.content ?? pendingCapture!.comment} label={pendingMessage ? "Edit guest reply" : "Edit guest comment"} onCancel={cancelGuestEdit}

@@ -96,7 +96,7 @@ Every guest call needs a pass. A call without one fails input validation. There 
 
 A screenshot upload receipt is bound to the pass that `captureGuest` used. An upload is refused once that pass expires, is replaced by a renewal, or is revoked. `captureGuest` checks its pass again inside the write, after it loads the thread, so a revoke during that wait leaves no row and no receipt.
 
-A review sees owner rows and its own guest rows. It cannot list, reply to, delete or read screenshots of another review's guest rows. Each guest reply records its `reviewRef`. A review sees only its own guest replies, including on shared owner rows; `guestPending` counts only those replies. Older guest replies on owner rows without a `reviewRef` are hidden from every review. Owner views still show every reply. Guests cannot move the owner's Pinpoint panel. Pinpoint 0.3.0 removed `navigateLiveTarget`. Session Share keeps a separate preview position for each guest.
+A review sees owner rows and its own guest rows. It cannot list, reply to, delete or read screenshots of another review's guest rows. Each guest reply records its `reviewRef` and the sending guest's `participantRef`. Owner views label guest text with a short tag from the `participantRef`. A review sees only its own guest replies, including on shared owner rows; `guestPending` counts only those replies. Older guest replies on owner rows without a `reviewRef` are hidden from every review. Owner views still show every reply. Guests cannot move the owner's Pinpoint panel. Pinpoint 0.3.0 removed `navigateLiveTarget`. Session Share keeps a separate preview position for each guest.
 
 | RPC | Input and result |
 | --- | --- |
