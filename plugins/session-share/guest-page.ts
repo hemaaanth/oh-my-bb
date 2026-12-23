@@ -1,77 +1,12 @@
-const unavailableHeading = "This shared session is unavailable.";
-const unavailableDescription =
-  "This link was revoked, expired, or does not exist. Ask the owner for a new link.";
+import { createHash } from "node:crypto";
 
-const faviconLinks = `<link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png" media="(prefers-color-scheme: light)" />
-<link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32-dark.png" media="(prefers-color-scheme: dark)" />`;
-
-function escapeAttribute(value: string): string {
-  return value
-    .replaceAll("&", "&amp;")
-    .replaceAll('"', "&quot;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;");
-}
-
-function openGraphMeta(imageUrl: string): string {
-  return `<meta property="og:title" content="Shared session" />
-<meta property="og:type" content="website" />
-<meta property="og:image" content="${escapeAttribute(imageUrl)}" />
-<meta property="og:image:type" content="image/png" />
-<meta property="og:image:width" content="1200" />
-<meta property="og:image:height" content="630" />
-<meta name="twitter:card" content="summary_large_image" />`;
-}
-
-function minimalPage(
-  title: string,
-  heading: string,
-  description: string | null,
-): string {
-  return `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>${title}</title>
-${faviconLinks}
-<style>
+// Inline blocks are static. The CSP allows them by hash, so the page does not
+// need 'unsafe-inline'. Keep every interpolation out of these constants.
+const MINIMAL_STYLE = String.raw`
 *{box-sizing:border-box}html{color-scheme:dark}body{min-height:100vh;margin:0;display:grid;align-items:start;padding:max(24px,env(safe-area-inset-top)) max(20px,env(safe-area-inset-right)) max(24px,env(safe-area-inset-bottom)) max(20px,env(safe-area-inset-left));background:#09090b;color:#e4e4e7;font:14px/1.6 Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}main{width:min(720px,100%);margin:20vh auto 0}h1{margin:0;font-size:18px;line-height:1.35;font-weight:550;letter-spacing:-.015em}p{max-width:520px;margin:8px 0 0;color:#a1a1aa}
-</style>
-</head>
-<body><main><h1>${heading}</h1>${description ? `<p>${description}</p>` : ""}</main></body>
-</html>`;
-}
+`;
 
-export const LANDING_PAGE_HTML = minimalPage(
-  "AI chat session sharing",
-  "AI chat session sharing",
-  "Private, temporary links for sharing AI conversations.",
-);
-
-export function renderUnavailablePage(): string {
-  return minimalPage(
-    "Shared session unavailable",
-    unavailableHeading,
-    unavailableDescription,
-  );
-}
-
-export function renderGuestPage(
-  authenticated: boolean,
-  reviewEnabled: boolean,
-  openGraphImageUrl: string,
-): string {
-  return String.raw`<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>Shared session</title>
-${faviconLinks}
-${openGraphMeta(openGraphImageUrl)}
-${reviewEnabled ? '<link rel="stylesheet" href="./pinpoint-styles.css" />' : ""}
-<style>
+const GUEST_STYLE = String.raw`
 :root{color-scheme:light;--canvas:#fafafa;--surface:#fff;--raised:#f4f4f5;--line:#e4e4e7;--ink:#27272a;--muted:#71717a;--subtle:#a1a1aa;--accent:#4f46e5;--danger:#dc2626;--success:#16a34a;--shadow:0 24px 70px rgba(24,24,27,.08)}
 @media(prefers-color-scheme:dark){:root{color-scheme:dark;--canvas:#09090b;--surface:#111113;--raised:#18181b;--line:#27272a;--ink:#e4e4e7;--muted:#a1a1aa;--subtle:#71717a;--accent:#a5b4fc;--danger:#fb7185;--success:#4ade80;--shadow:0 24px 80px rgba(0,0,0,.38)}}
 *{box-sizing:border-box}html{min-height:100%;scroll-behavior:auto}body{min-height:100vh;margin:0;background:var(--canvas);color:var(--ink);font:14px/1.65 Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility;font-feature-settings:"kern","liga","cv05","cv10"}button,input,textarea{font:inherit}.hidden{display:none!important}.boot{position:fixed;inset:0;z-index:80;display:grid;place-items:center;background:var(--canvas);color:var(--muted);font-size:13px}body:not(.booting)>.boot{display:none}
@@ -86,27 +21,9 @@ ${reviewEnabled ? '<link rel="stylesheet" href="./pinpoint-styles.css" />' : ""}
 .proxy-error{position:fixed;top:12px;left:50%;z-index:60;width:min(680px,calc(100% - 24px));translate:-50% 0;padding:11px 14px;border:1px solid color-mix(in srgb,var(--danger) 45%,var(--line));border-radius:10px;background:var(--surface);color:var(--danger);box-shadow:var(--shadow);font-size:13px;font-weight:500}
 @media(max-width:850px){.site-header{height:44px;padding:0 14px}.layout{display:block;padding:18px 14px 72px}.message{padding:18px}.message.assistant{padding:16px 0 24px}}
 @media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important}.primary:active{scale:1}}
-</style>
-</head>
-<body class="booting">
-<div id="boot" class="boot" role="status"><span id="boot-status">Opening shared session…</span></div>
-<div id="login" class="login${authenticated ? " hidden" : ""}">
-  <form id="login-form" class="login-inner">
-    <h1>Private session</h1><p>Enter the access code that came with this link.</p>
-    <label class="field" for="access-code"><span>Access code</span><input id="access-code" name="accessCode" type="text" autocomplete="one-time-code" autocapitalize="none" spellcheck="false" required autofocus placeholder="quiet-river-4821" /></label>
-    <button class="primary" type="submit">Continue</button><div id="login-error" class="login-error" role="alert"></div>
-  </form>
-</div>
-<div id="unavailable" class="unavailable hidden"><div class="unavailable-inner"><h1>${unavailableHeading}</h1><p>${unavailableDescription}</p></div></div>
-<div id="proxy-error" class="proxy-error hidden" role="alert"></div>
-<div id="shared-session" class="shell${authenticated && !reviewEnabled ? "" : " hidden"}">
-  <header class="site-header"><div class="session-title"><span id="active-dot" class="active-dot hidden" aria-label="Agent active"></span><strong id="title">Shared session</strong></div><span id="expiry" class="expiry">Connecting…</span></header>
-  <main id="layout" class="layout"><section id="timeline" class="timeline"><div class="empty">Connecting…</div></section></main>
-</div>
-<div id="pinpoint-stage" class="pinpoint-stage${authenticated && reviewEnabled ? "" : " hidden"}"><div id="pinpoint-root" class="pinpoint-root"></div></div>
-<button id="new-activity" class="new-activity hidden" type="button">Jump to latest</button>
-${reviewEnabled ? '<script src="./pinpoint-controller.js"></script>' : ""}
-<script>
+`;
+
+const GUEST_SCRIPT = String.raw`
 const bootStatus=document.getElementById('boot-status'),login=document.getElementById('login'),loginForm=document.getElementById('login-form'),accessCode=document.getElementById('access-code'),loginError=document.getElementById('login-error'),unavailable=document.getElementById('unavailable'),proxyError=document.getElementById('proxy-error'),sharedSession=document.getElementById('shared-session'),timeline=document.getElementById('timeline'),title=document.getElementById('title'),expiry=document.getElementById('expiry'),activeDot=document.getElementById('active-dot'),pinpointStage=document.getElementById('pinpoint-stage'),pinpointRoot=document.getElementById('pinpoint-root'),newActivity=document.getElementById('new-activity');
 let csrf='',lastMaxSeq=-1,hasLoaded=false,stopped=false,knownExpiresAt=0;
 const reducedMotion=window.matchMedia('(prefers-reduced-motion: reduce)');
@@ -156,7 +73,114 @@ async function loadState(){
 async function poll(){try{await loadState()}catch{if(knownExpiresAt>0&&Date.now()>=knownExpiresAt)showUnavailable();else if(document.body.classList.contains('booting'))bootStatus.textContent='Reconnecting…';else expiry.textContent='Reconnecting…'}finally{if(!stopped)setTimeout(poll,2000)}}
 loginForm.addEventListener('submit',async(event)=>{event.preventDefault();loginError.textContent='';const response=await fetch('./api/unlock',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({accessCode:accessCode.value.trim()})});if(!response.ok){const data=await response.json().catch(()=>({error:'Could not unlock this session.'}));loginError.textContent=data.error;return}accessCode.value='';hasLoaded=false;await loadState()});
 poll();
-</script>
+`;
+
+function cspHash(source: string): string {
+  return `'sha256-${createHash("sha256").update(source, "utf8").digest("base64")}'`;
+}
+
+export const GUEST_CONTENT_SECURITY_POLICY = [
+  "default-src 'self'",
+  `script-src 'self' ${cspHash(GUEST_SCRIPT)}`,
+  `style-src 'self' ${cspHash(MINIMAL_STYLE)} ${cspHash(GUEST_STYLE)}`,
+  "img-src 'self' data:",
+  "frame-ancestors 'none'",
+  "base-uri 'none'",
+  "form-action 'self'",
+].join("; ");
+
+const unavailableHeading = "This shared session is unavailable.";
+const unavailableDescription =
+  "This link was revoked, expired, or does not exist. Ask the owner for a new link.";
+
+const faviconLinks = `<link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png" media="(prefers-color-scheme: light)" />
+<link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32-dark.png" media="(prefers-color-scheme: dark)" />`;
+
+function escapeAttribute(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;");
+}
+
+function openGraphMeta(imageUrl: string): string {
+  return `<meta property="og:title" content="Shared session" />
+<meta property="og:type" content="website" />
+<meta property="og:image" content="${escapeAttribute(imageUrl)}" />
+<meta property="og:image:type" content="image/png" />
+<meta property="og:image:width" content="1200" />
+<meta property="og:image:height" content="630" />
+<meta name="twitter:card" content="summary_large_image" />`;
+}
+
+function minimalPage(
+  title: string,
+  heading: string,
+  description: string | null,
+): string {
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>${title}</title>
+${faviconLinks}
+<style>${MINIMAL_STYLE}</style>
+</head>
+<body><main><h1>${heading}</h1>${description ? `<p>${description}</p>` : ""}</main></body>
+</html>`;
+}
+
+export const LANDING_PAGE_HTML = minimalPage(
+  "AI chat session sharing",
+  "AI chat session sharing",
+  "Private, temporary links for sharing AI conversations.",
+);
+
+export function renderUnavailablePage(): string {
+  return minimalPage(
+    "Shared session unavailable",
+    unavailableHeading,
+    unavailableDescription,
+  );
+}
+
+export function renderGuestPage(
+  authenticated: boolean,
+  reviewEnabled: boolean,
+  openGraphImageUrl: string,
+): string {
+  return String.raw`<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Shared session</title>
+${faviconLinks}
+${openGraphMeta(openGraphImageUrl)}
+${reviewEnabled ? '<link rel="stylesheet" href="./pinpoint-styles.css" />' : ""}
+<style>${GUEST_STYLE}</style>
+</head>
+<body class="booting">
+<div id="boot" class="boot" role="status"><span id="boot-status">Opening shared session…</span></div>
+<div id="login" class="login${authenticated ? " hidden" : ""}">
+  <form id="login-form" class="login-inner">
+    <h1>Private session</h1><p>Enter the access code that came with this link.</p>
+    <label class="field" for="access-code"><span>Access code</span><input id="access-code" name="accessCode" type="text" autocomplete="one-time-code" autocapitalize="none" spellcheck="false" required autofocus placeholder="quiet-river-4821" /></label>
+    <button class="primary" type="submit">Continue</button><div id="login-error" class="login-error" role="alert"></div>
+  </form>
+</div>
+<div id="unavailable" class="unavailable hidden"><div class="unavailable-inner"><h1>${unavailableHeading}</h1><p>${unavailableDescription}</p></div></div>
+<div id="proxy-error" class="proxy-error hidden" role="alert"></div>
+<div id="shared-session" class="shell${authenticated && !reviewEnabled ? "" : " hidden"}">
+  <header class="site-header"><div class="session-title"><span id="active-dot" class="active-dot hidden" aria-label="Agent active"></span><strong id="title">Shared session</strong></div><span id="expiry" class="expiry">Connecting…</span></header>
+  <main id="layout" class="layout"><section id="timeline" class="timeline"><div class="empty">Connecting…</div></section></main>
+</div>
+<div id="pinpoint-stage" class="pinpoint-stage${authenticated && reviewEnabled ? "" : " hidden"}"><div id="pinpoint-root" class="pinpoint-root"></div></div>
+<button id="new-activity" class="new-activity hidden" type="button">Jump to latest</button>
+${reviewEnabled ? '<script src="./pinpoint-controller.js"></script>' : ""}
+<script>${GUEST_SCRIPT}</script>
 </body>
 </html>`;
 }

@@ -17,6 +17,7 @@ import {
 import type { rpcContract, ShareStatus } from "./contract";
 import {
   expiryLabel,
+  keepLiveCodes,
   RevokeConfirmation,
   SETTINGS_REFRESH_MS,
   useShareSignals,
@@ -27,9 +28,14 @@ function SessionShareSettings() {
   const { openUrl } = useBbNavigate();
   const [shares, setShares] = useState<ShareStatus[]>([]);
   const [message, setMessage] = useState("");
+  const [scrubPending, setScrubPending] = useState(false);
+  // A rotated code is shown once in this page's memory; the server keeps only its hash.
+  const [shownCodes, setShownCodes] = useState<Record<string, string>>({});
 
   async function refresh() {
-    setShares((await rpc.call("list", null)).shares);
+    const result = await rpc.call("list", null);
+    setShares(result.shares);
+    setScrubPending(result.scrubPending === true);
   }
 
   useEffect(() => {
@@ -41,11 +47,24 @@ function SessionShareSettings() {
     return () => window.clearInterval(timer);
   }, []);
   useShareSignals(() => void refresh().catch(() => undefined));
+  // Forget a code as soon as its share is revoked or ends.
+  useEffect(() => setShownCodes((current) => keepLiveCodes(current, shares)), [shares]);
 
   async function revoke(shareId: string) {
-    await rpc.call("revoke", { shareId });
-    setMessage("Share revoked.");
+    const result = await rpc.call("revoke", { shareId });
+    setMessage(result.warning ?? "Share revoked.");
     await refresh();
+  }
+
+  async function rotate(shareId: string) {
+    try {
+      const { share } = await rpc.call("rotate", { shareId });
+      if (share.accessCode) setShownCodes((current) => ({ ...current, [shareId]: share.accessCode! }));
+      setMessage("New access code created. The old code no longer works.");
+      await refresh();
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "Could not rotate the access code.");
+    }
   }
 
   function copy(value: string, label: string) {
@@ -56,6 +75,12 @@ function SessionShareSettings() {
 
   return (
     <div className="space-y-4">
+      {scrubPending && (
+        <p className="flex gap-2 rounded-md border border-warning/30 bg-warning/10 p-2 text-xs text-warning-text" role="alert">
+          <Icon name="Info" className="mt-0.5 size-3.5 shrink-0" />
+          Old access codes are still on disk. The database was busy, so Session Share will try again soon.
+        </p>
+      )}
       <details className="group overflow-hidden rounded-lg border border-border bg-card">
         <summary className="flex cursor-pointer list-none items-center justify-between gap-2 border-border px-4 py-3 text-sm group-open:border-b [&::-webkit-details-marker]:hidden">
           <span>Shared sessions</span>
@@ -127,15 +152,32 @@ function SessionShareSettings() {
                           <Icon name="ExternalLink" />
                         </Button>
                       </div>
+                      {share.lockedUntil !== null && share.lockedUntil > Date.now() && (
+                        <p className="flex gap-2 rounded-md border border-warning/30 bg-warning/10 p-2 text-xs text-warning-text" role="alert">
+                          <Icon name="Info" className="mt-0.5 size-3.5 shrink-0" />
+                          Locked after too many wrong codes. Rotate the code to unlock it now.
+                        </p>
+                      )}
                       <div className="flex items-center justify-between gap-3 text-xs">
                         <span className="text-muted-foreground">Access code</span>
-                        <button
-                          className="font-mono text-foreground hover:underline"
-                          onClick={() => copy(share.accessCode, "Access code")}
-                          type="button"
-                        >
-                          {share.accessCode}
-                        </button>
+                        <span className="flex items-center gap-2">
+                          {shownCodes[share.id] ? (
+                            <button
+                              className="font-mono text-foreground hover:underline"
+                              onClick={() => copy(shownCodes[share.id]!, "Access code")}
+                              title="Shown once. It is not stored."
+                              type="button"
+                            >
+                              {shownCodes[share.id]}
+                            </button>
+                          ) : (
+                            <span className="text-muted-foreground">Hidden</span>
+                          )}
+                          <Button onClick={() => void rotate(share.id)} size="sm" type="button" variant="ghost">
+                            <Icon name="RotateCcw" />
+                            Rotate code
+                          </Button>
+                        </span>
                       </div>
                     </div>
                   }
@@ -161,9 +203,9 @@ function SetupGuide() {
       <div className="mt-3 space-y-3 border-t border-border pt-3 text-sm text-muted-foreground">
         <p>Install cloudflared on the BB server machine. Session Share never downloads or installs it. Set its path in Configuration if it is not on PATH.</p>
         <p>A configured custom hostname is used automatically. Otherwise, Session Share creates a temporary Cloudflare hostname. For a named tunnel, configure its token and route only the isolated viewer port, not BB.</p>
-        <p>Open Session Share beside Scripts in a thread&apos;s ⋯ menu. Choose what to share and a duration, then Start sharing. Send the link and access code privately. Stored shares restore after restart; temporary hostnames may change.</p>
+        <p>Open Session Share beside Scripts in a thread&apos;s ⋯ menu. Choose what to share and a duration, then Start sharing. Send the link and access code privately. Stored shares restore after restart; temporary hostnames may change. The tunnel stops when no share is live.</p>
         <p>The dialog checks for an active Pinpoint preview and selects Review when one is available. Review requires a compatible Pinpoint installation and a site open in that thread. Session Share never installs or enables Pinpoint. <UrlLink href="/settings/plugins/pinpoint" className="underline">Pinpoint settings</UrlLink></p>
-        <p>Access codes remain in the local plugin database so owners can copy them again. Guest cookies expire after four hours or at the share expiry, whichever comes first. Until revoked links have no automatic share expiry.</p>
+        <p>Each access code is shown once, when the share starts or when you rotate it. The plugin keeps only a salted hash. Use Rotate code if the code is lost or a link locks after too many wrong codes. Guest cookies expire after four hours or at the share expiry, whichever comes first. Until revoked links have no automatic share expiry.</p>
       </div>
     </details>
   );

@@ -49,6 +49,16 @@ export function useShareSignals(onChange: () => void, threadId?: string) {
   }, [connection]);
 }
 
+/** Keep shown codes only for shares that are still live. */
+export function keepLiveCodes<T>(
+  codes: Record<string, T>,
+  shares: readonly { id: string }[],
+): Record<string, T> {
+  const live = new Set(shares.map((share) => share.id));
+  const kept = Object.entries(codes).filter(([id]) => live.has(id));
+  return kept.length === Object.keys(codes).length ? codes : Object.fromEntries(kept);
+}
+
 export function expiryLabel(expiresAt: number | null): string {
   if (expiresAt === null) return "Until revoked";
   const remainingMinutes = Math.max(

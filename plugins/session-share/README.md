@@ -26,29 +26,37 @@ Use BB's native Session Share Configuration form. Existing setting IDs are uncha
 | `tunnelToken` | Native secret for an existing named Cloudflare tunnel. |
 | `customHostname` | Exact subdomain routed to that named tunnel, such as `share.example.com`. |
 | `cloudflaredPath` | Existing executable name or path. Defaults to `cloudflared`. |
-| `viewerPort` | Isolated loopback viewer port. Defaults to `43127`. |
+| `viewerPort` | Loopback port for tunnel traffic only. Defaults to `43127`. |
 
-Install cloudflared yourself on the BB server machine. Session Share does not download it, install it, or change Cloudflare ingress. In Custom mode, route the configured hostname only to the isolated viewer port. Never route it to BB's server port. A configured named tunnel stays running across share revocations, matching the existing lifecycle. A fresh install with no settings or stored shares starts no tunnel.
+Install cloudflared yourself on the BB server machine. Session Share does not download it, install it, or change Cloudflare ingress. In Custom mode, route the configured hostname only to the viewer port. Never route it to BB's server port. The tunnel and the guest viewer stop when no share is live, and start again with the next share. A fresh install with no settings or stored shares starts no tunnel. cloudflared receives only `PATH`, `HOME` and, for a named tunnel, `TUNNEL_TOKEN` from the BB environment.
+
+The guest server has two loopback listeners. The tunnel listener on `viewerPort` answers a share only under that share's public hostname; other hosts get 421. The local listener uses a random port. It answers only its own `127.0.0.1` or `localhost` address. It serves the share's `localUrl` for loopback checks on the BB machine. The dialog's Open viewer link opens the public URL, through the tunnel. Do not set an HTTP Host Header override on the named tunnel route.
+
+Known limit: cloudflared quick tunnels cannot target a Unix socket, so the tunnel listener is a TCP port. A local process can reach it and set `cf-connecting-ip`. That changes only per-address attempt budgets. The share-wide lock does not use that header.
 
 **More** contains collapsed **Shared sessions** management and the **Setup guide**. Section headings have no subtitles. Session Share is a single action in the same thread-menu group as Scripts, with no standalone header button or divider. It opens a compact sharing dialog. Revoke confirmation identifies the session and focuses Cancel first.
 
 ## Sharing and lifecycle
 
-Open **Session Share** in a thread's **⋯ menu**. Choose Conversation or Pinpoint review and a duration, then **Start sharing**. The dialog defaults to three hours; the CLI retains its one-hour default. The dialog uses your custom hostname automatically when one is configured. An incomplete named-tunnel setup blocks creation instead of falling back to a temporary URL. Without a custom hostname, it uses a temporary URL. Active shares offer Open viewer, Copy link, Copy access code and Revoke. Send the URL and access code privately. Anyone with both can unlock the viewer.
+Open **Session Share** in a thread's **⋯ menu**. Choose Conversation or Pinpoint review and a duration, then **Start sharing**. The dialog defaults to three hours; the CLI retains its one-hour default. The dialog uses your custom hostname automatically when one is configured. An incomplete named-tunnel setup blocks creation instead of falling back to a temporary URL. Without a custom hostname, it uses a temporary URL. Active shares offer Open viewer, Copy link, Rotate code and Revoke. The access code is shown once, when the share starts or when you rotate it. Copy it then. Rotate code makes a new code, ends every guest session and clears a lockout. Send the URL and access code privately. Anyone with both can unlock the viewer.
 
 Errors and copy notices use a fixed-height message area, so controls do not move when feedback appears. Longer messages remain scrollable without being truncated.
 
 Quick URLs can change after restart or tunnel recovery. Custom URLs and share paths remain stable. Stored shares restore automatically until expiry or revocation. Plugin disposal closes only its viewer and tunnel subprocesses. It does not stop unrelated tunnels. Tunnel tokens are passed in the child environment, not command arguments, and are redacted from logs and errors.
 
-Guest access codes are scrypt-hashed for unlock checks. The original code is also stored in the local plugin database so the owner can copy it again. Protect that database and its backups as credentials. Guest cookies are HttpOnly, Secure and SameSite=Lax. Sessions expire after four hours or at share expiry, whichever comes first. Revocation removes guest sessions and preview capabilities. A link set to Until revoked has no automatic share expiry.
+Guest access codes are stored only as a salted scrypt hash. Version 0.3.0 removes plaintext codes from existing rows; those shares keep working with their stored hash. On the first start after that upgrade, the plugin vacuums the database and truncates its WAL so the old codes are not left in free pages. If another connection holds the database, the plugin tries again while it runs, after 1 s and then with doubling waits up to 5 minutes. Until that succeeds, settings shows a warning that old access codes are still on disk. Deleted rows are zeroed from then on. Copies made outside the plugin, such as backups or filesystem snapshots, are not reached. Guest cookies are HttpOnly, Secure and SameSite=Lax. Sessions expire after four hours or at share expiry, whichever comes first. Revocation does not wait in the owner queue. It ends guest access and saves the revoke at once, even while a start or a tunnel stop is still running. If the database cannot delete the row, access still closes and the tunnel still stops. The owner sees a warning. The plugin records the revoke in BB's key-value store, never restores that row, and retries the delete after 1 s and then with doubling waits up to 5 minutes. A restore that a revoke interrupts stops before it opens the viewer or tunnel. A later start waits for the old tunnel and viewer to stop before it reuses the viewer port. Revocation and rotation remove guest sessions and preview capabilities. Requests already waiting on data are checked again before they answer or write. A guest navigation that could not reach the owner's Pinpoint panel is dropped on revoke, rotate, expiry and lockout, even when its Pinpoint call ends later. It is retried only while the guest who asked for it still has access. A link set to Until revoked has no automatic share expiry.
 
-Guest write APIs require JSON, a valid guest session, matching share scope and a CSRF header. Cross-origin API writes are rejected. Password checks reserve their attempt budget before hashing, including concurrent requests.
+Every guest POST, including unlock, needs an Origin header that matches the request's host. A missing Origin is refused. Guest write APIs also require JSON, a valid guest session, matching share scope and a CSRF header. `x-forwarded-*` headers are ignored. `cf-connecting-ip` is read only on the tunnel listener, where Cloudflare sets it. Each guest address has its own budget of 12 attempts per window. The unlock body is read before any check starts. It is capped at 1 KiB and must arrive within 10 seconds, so a slow sender holds no check slot. Checks still running count toward a burst limit, which refuses extra parallel guesses but never locks the share. Only codes checked and found wrong count toward the lock. After 30 wrong codes in ten minutes a share locks for 15 minutes; the owner sees a notice in the dialog and in settings, and Rotate code unlocks it. Lock state is kept in memory and resets on restart.
+
+The guest page uses a hash-based Content Security Policy with no `'unsafe-inline'`. The link preview image and page title name no project or thread before unlock. Guest sessions, attempt counters and screenshot receipts have size caps that evict the oldest entries. At most 100 shares can be live at once. The same limit applies when stored shares are restored; extra stored shares stay saved but do not start.
 
 ## Optional Pinpoint review
 
 Opening the sharing dialog checks for an active Pinpoint preview in that thread and selects Pinpoint review when one is available. A manual Conversation selection is not overwritten by a late response. Missing or inactive Pinpoint defaults to Conversation. Pinpoint is not probed at plugin startup or while the dialog is closed. Restoring a previously selected Review share is also an authorized integration use. Session Share never installs or enables Pinpoint.
 
 Review requires Pinpoint's versioned guest-preview isolation contract. Resource access is GET-only and bound to the selected app origin, share and guest-session expiry. The resource capability is not feedback authority. Every prepared response must carry the sandbox CSP and other safety headers. Incompatible legacy output fails closed. BB and guest cookies, Authorization headers and plugin tokens are never sent to reviewed apps. Cross-origin redirects, embedded URL credentials, known BB origins and the BB server port are rejected. Responses are bounded to 32 MiB and 15 seconds.
+
+Known exception: the reviewed page runs with Pinpoint's preview CSP, which allows `'unsafe-inline'` so the reviewed app and Pinpoint's picker can run. It is contained by the CSP `sandbox` directive (`allow-scripts allow-forms allow-popups`), which never includes `allow-same-origin`. The preview therefore runs in an opaque origin and cannot read the guest page, its cookies or its storage. Responses with any other sandbox are refused.
 
 Guest Review supports captures, replies and deletion of the participant's own still-held captures. Captures and replies stay held for owner review. They cannot dispatch agent messages, run integrations or enter agent tool output until the owner explicitly releases them in Pinpoint. Guests cannot approve, dismiss, redispatch, reopen, send or submit learning. Owner-adopted captures cannot be deleted by guests.
 
@@ -62,10 +70,11 @@ Review deliberately uses the full browser viewport so the reviewed page retains 
 bb session-share start [<thread-id>] [--minutes N|0] [--mode view|review] [--tunnel quick|custom]
 bb session-share list
 bb session-share status [<thread-id>]
+bb session-share rotate [<thread-id>]
 bb session-share stop [<thread-id>]
 ```
 
-The thread defaults to the caller's current thread. Zero minutes means Until revoked. CLI output includes access codes; do not paste it into public logs or tickets. Starting a share creates an external tunnel and must be an intentional owner action.
+The thread defaults to the caller's current thread. Zero minutes means Until revoked. `start` and `rotate` print the access code once; `list` and `status` never show it. Do not paste that output into public logs or tickets. Starting a share creates an external tunnel and must be an intentional owner action.
 
 ## Assets and licensing
 

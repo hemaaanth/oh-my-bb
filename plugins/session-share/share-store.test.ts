@@ -1,8 +1,12 @@
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import Database from "better-sqlite3";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   SHARE_MIGRATIONS,
   createShareStore,
+  discardFreedPlaintext,
   type PersistentShare,
 } from "./share-store.js";
 
@@ -29,7 +33,6 @@ function persistentShare(
     mode: "view",
     tunnelMode: "custom",
     publicUrl: "https://share.example.test/s/share_one/",
-    accessCode: "quiet-river-4821",
     accessCredentials: {
       salt: Buffer.from("salt"),
       hash: Buffer.from("hash"),
@@ -98,11 +101,82 @@ describe("persistent share store", () => {
     for (const row of rows) {
       expect(row.reviewRef).toMatch(/^review_[a-f0-9]{64}$/);
       expect(row.reviewRef).not.toBe(row.id);
-      expect(row.accessCode).toBe("synthetic-code");
       expect(row.accessCredentials).toEqual({ salt: Buffer.from("salt"), hash: Buffer.from("hash") });
       expect(row.publicUrl).toBe(`https://review.example.test/s/${row.id.slice(6)}/`);
     }
     store.save(rows[0]!);
     expect(store.get(rows[0]!.id)?.reviewRef).toBe(rows[0]!.reviewRef);
+  });
+
+  it("removes plaintext access codes from existing rows and never writes them", () => {
+    const database = new Database(":memory:");
+    databases.push(database);
+    for (const migration of SHARE_MIGRATIONS.slice(0, 4)) database.exec(migration);
+    database
+      .prepare(`INSERT INTO persistent_shares (
+        id, thread_id, title, mode, tunnel_mode, public_url, access_code, access_code_salt, access_code_hash, started_at
+      ) VALUES ('share_old', 'thr_old', 'Old', 'view', 'custom', 'https://x.test/s/share_old/', 'synthetic-code', ?, ?, 100)`)
+      .run(Buffer.from("salt"), Buffer.from("hash"));
+    for (const migration of SHARE_MIGRATIONS.slice(4)) database.exec(migration);
+    const store = createShareStore(database);
+    store.save(persistentShare());
+    store.updateCredentials("share_old", { salt: Buffer.from("salt2"), hash: Buffer.from("hash2") });
+
+    const codes = database.prepare(`SELECT access_code FROM persistent_shares`).all();
+    expect(codes).toEqual([{ access_code: "" }, { access_code: "" }]);
+    const dump = JSON.stringify(database.prepare(`SELECT * FROM persistent_shares`).all());
+    expect(dump).not.toContain("synthetic-code");
+    expect(store.get("share_old")?.accessCredentials).toEqual({
+      salt: Buffer.from("salt2"),
+      hash: Buffer.from("hash2"),
+    });
+  });
+
+  it("scrubs old plaintext codes from the database file and its WAL on upgrade", () => {
+    const directory = mkdtempSync(join(tmpdir(), "session-share-scrub-"));
+    try {
+      const file = join(directory, "data.db");
+      // Same file settings as the plugin host: WAL journal, incremental vacuum.
+      const database = new Database(file);
+      databases.push(database);
+      database.pragma("auto_vacuum = INCREMENTAL");
+      database.pragma("journal_mode = WAL");
+      for (const migration of SHARE_MIGRATIONS.slice(0, 4)) database.exec(migration);
+      const insert = database.prepare(`INSERT INTO persistent_shares (
+        id, thread_id, title, mode, tunnel_mode, public_url, access_code, access_code_salt, access_code_hash, started_at
+      ) VALUES (?, ?, 'Old', 'view', 'custom', ?, ?, ?, ?, 100)`);
+      insert.run("share_main", "thr_main", "https://x.test/s/share_main/", "legacy-code-4242", Buffer.from("salt"), Buffer.from("hash"));
+      // An older version deleted revoked rows without zeroing them. Enough
+      // rows to free whole pages, which only a VACUUM rewrites.
+      for (let index = 0; index < 200; index += 1) {
+        insert.run(`share_gone_${index}`, `thr_gone_${index}`, `https://x.test/${"p".repeat(200)}`, `legacy-code-${5000 + index}`, Buffer.from("salt"), Buffer.from("hash"));
+      }
+      database.prepare("DELETE FROM persistent_shares WHERE id LIKE 'share_gone_%'").run();
+      database.pragma("wal_checkpoint(TRUNCATE)");
+      insert.run("share_wal", "thr_wal", "https://x.test/s/share_wal/", "legacy-code-7373", Buffer.from("salt"), Buffer.from("hash"));
+      const onDisk = () => [file, `${file}-wal`]
+        .filter((path) => existsSync(path))
+        .map((path) => readFileSync(path).toString("latin1"))
+        .join("\n");
+      expect(onDisk()).toContain("legacy-code-4242");
+      expect(onDisk()).toContain("legacy-code-7373");
+      expect(onDisk()).toContain("legacy-code-5199");
+
+      // The host runs each pending migration in a transaction, then the plugin starts.
+      for (const migration of SHARE_MIGRATIONS.slice(4)) database.transaction(() => database.exec(migration))();
+      expect(discardFreedPlaintext(database)).toBe(true);
+
+      expect(onDisk()).not.toContain("legacy-code-4242");
+      expect(onDisk()).not.toContain("legacy-code-7373");
+      expect(onDisk()).not.toMatch(/legacy-code-\d{4}/);
+      expect(database.prepare("SELECT count(*) AS count FROM session_share_scrub").get()).toEqual({ count: 0 });
+      expect(database.pragma("secure_delete", { simple: true })).toBe(1);
+      // A second start has nothing to scrub and keeps the rows.
+      expect(discardFreedPlaintext(database)).toBe(true);
+      expect(createShareStore(database).list().map((row) => row.id).sort()).toEqual(["share_main", "share_wal"]);
+    } finally {
+      for (const database of databases.splice(0)) database.close();
+      rmSync(directory, { recursive: true, force: true });
+    }
   });
 });

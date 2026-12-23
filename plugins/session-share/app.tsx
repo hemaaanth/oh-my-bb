@@ -187,6 +187,8 @@ function SessionSharePanel({ threadId }: { threadId: string }) {
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const [messageIsError, setMessageIsError] = useState(false);
+  // The server stores only a hash, so the code lives here until the dialog closes.
+  const [shownCode, setShownCode] = useState<{ shareId: string; code: string } | null>(null);
 
   async function refresh() {
     const version = ++requestVersion.current;
@@ -221,6 +223,10 @@ function SessionSharePanel({ threadId }: { threadId: string }) {
     return () => { requestVersion.current++; };
   }, [threadId]);
   useShareSignals(() => void refresh().catch(reportRefreshError), threadId);
+  // Forget a shown code as soon as its share is revoked, replaced or ends.
+  useEffect(() => {
+    if (shownCode && shownCode.shareId !== share?.id) setShownCode(null);
+  }, [share?.id, shownCode]);
   const preparing = share !== null && !share.ready;
   useEffect(() => {
     const timer = window.setInterval(
@@ -267,9 +273,30 @@ function SessionSharePanel({ threadId }: { threadId: string }) {
         tunnelMode,
       });
       setShare(result.share);
+      if (result.share.accessCode) setShownCode({ shareId: result.share.id, code: result.share.accessCode });
       announce(
         result.share.ready ? "Public viewer is ready." : "Publishing DNS…",
       );
+    } catch (error) {
+      announce(error instanceof Error ? error.message : String(error), true);
+    } finally {
+      operation.current = false;
+      setBusy(false);
+    }
+  }
+
+  async function rotate() {
+    if (operation.current || !share) return;
+    const shareId = share.id;
+    operation.current = true;
+    requestVersion.current++;
+    setBusy(true);
+    announce("");
+    try {
+      const result = await rpc.call("rotate", { shareId });
+      setShare(result.share);
+      if (result.share.accessCode) setShownCode({ shareId, code: result.share.accessCode });
+      announce("New access code created. The old code no longer works.");
     } catch (error) {
       announce(error instanceof Error ? error.message : String(error), true);
     } finally {
@@ -286,9 +313,9 @@ function SessionSharePanel({ threadId }: { threadId: string }) {
     setBusy(true);
     announce("");
     try {
-      await rpc.call("revoke", { shareId });
+      const result = await rpc.call("revoke", { shareId });
       setShare((current) => current?.id === shareId ? null : current);
-      announce("Share revoked.");
+      announce(result.warning ?? "Share revoked.", Boolean(result.warning));
     } catch (error) {
       announce(error instanceof Error ? error.message : String(error), true);
       throw error;
@@ -314,6 +341,8 @@ function SessionSharePanel({ threadId }: { threadId: string }) {
 
   if (share) {
     const remainingLabel = expiryLabel(share.expiresAt);
+    const code = shownCode?.shareId === share.id ? shownCode.code : null;
+    const locked = share.lockedUntil !== null && share.lockedUntil > Date.now();
     return (
       <>
       <div className="min-h-0 space-y-5 overflow-y-auto p-4">
@@ -343,13 +372,36 @@ function SessionSharePanel({ threadId }: { threadId: string }) {
             onCopyFailed={() => announce("Could not copy the link.", true)}
             value={share.publicUrl}
           />
-          <CopyField
-            label="Access code"
-            onCopied={() => announce("Access code copied.")}
-            onCopyFailed={() => announce("Could not copy the access code.", true)}
-            value={share.accessCode}
-          />
+          {code ? (
+            <div className="space-y-1.5">
+              <CopyField
+                label="Access code"
+                onCopied={() => announce("Access code copied.")}
+                onCopyFailed={() => announce("Could not copy the access code.", true)}
+                value={code}
+              />
+              <p className="text-xs text-muted-foreground">
+                Copy it now. It is shown once and is not stored.
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-1.5">
+              <span className="text-xs font-medium text-muted-foreground">Access code</span>
+              <p className="border-b border-border pb-2 text-xs text-muted-foreground">
+                Hidden. Rotate the code to get a new one.
+              </p>
+            </div>
+          )}
         </div>
+
+        {locked && (
+          <div className="flex gap-2 rounded-lg border border-warning/30 bg-warning/10 p-3 text-xs text-warning-text" role="alert">
+            <Icon name="Info" className="mt-0.5 size-3.5 shrink-0" />
+            <p>
+              This link is locked after too many wrong codes. Rotate the code to unlock it now.
+            </p>
+          </div>
+        )}
 
         <div className="flex items-center gap-2">
           <Button
@@ -360,6 +412,10 @@ function SessionSharePanel({ threadId }: { threadId: string }) {
           >
             Open viewer
             <Icon name="ExternalLink" />
+          </Button>
+          <Button disabled={busy} onClick={() => void rotate()} type="button" variant="outline">
+            <Icon name="RotateCcw" />
+            Rotate code
           </Button>
           <RevokeConfirmation title={share.title} onConfirm={stop}>
             <Button aria-label="Revoke" className="text-destructive hover:text-destructive" disabled={busy} size="icon" type="button" variant="ghost">
