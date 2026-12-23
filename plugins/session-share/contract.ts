@@ -11,8 +11,6 @@ export const shareGuestSchema = z
     createdAt: z.number(),
     /** Set once the guest opened the link. Each link works once. */
     redeemedAt: z.number().nullable(),
-    /** Serve shares only: the guest's Tailscale login, lowercased. Null for invite guests. */
-    login: z.string().nullable(),
     /** True while the guest's page is open now. Kept in memory only. */
     watching: z.boolean().optional(),
   })
@@ -32,16 +30,9 @@ export const auditRowSchema = z
     reason: z.string(),
   })
   .strict();
-/** The way in. Cloudflare quick or custom, Tailscale Funnel (public) or Tailscale Serve (tailnet only). */
-export const tunnelModeSchema = z.enum(["quick", "custom", "funnel", "serve"]);
+/** The way in: a Cloudflare quick tunnel or the owner's named tunnel. */
+export const tunnelModeSchema = z.enum(["quick", "custom"]);
 export const wayInAvailabilitySchema = z.object({ available: z.boolean(), reason: z.string().nullable() }).strict();
-/** A Tailscale login as sent in Tailscale-User-Login: plain ASCII, one @, no spaces. */
-export const tailnetLoginSchema = z
-  .string()
-  .trim()
-  .max(254)
-  .regex(/^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+$/, "Use a Tailscale login like name@example.com.")
-  .transform((login) => login.toLowerCase());
 
 export const shareStatusSchema = z
   .object({
@@ -88,8 +79,6 @@ export const rpcContract = defineRpcContract({
       waysIn: z.object({
         quick: wayInAvailabilitySchema,
         custom: wayInAvailabilitySchema,
-        funnel: wayInAvailabilitySchema,
-        serve: wayInAvailabilitySchema,
       }),
       pinpointTargetUrl: z.string().nullable(),
       pending: pendingStartSchema.nullable(),
@@ -113,7 +102,7 @@ export const rpcContract = defineRpcContract({
       })
       .strict(),
     /**
-     * Serve starts at once. A public way in returns at once with `pending`, and
+     * Every way in is public, so start returns at once with `pending`. The share
      * opens later, only if the owner approves in the thread and nobody cancelled.
      */
     output: z.object({ share: shareStatusSchema.nullable(), pending: pendingStartSchema.nullable() }),
@@ -121,7 +110,7 @@ export const rpcContract = defineRpcContract({
   /** Cancel a pending public start of the thread. Its confirm form closes and nothing opens. */
   cancelStart: {
     input: z.object({ threadId: z.string() }).strict(),
-    output: z.object({ cancelled: z.boolean(), warning: z.string().optional() }),
+    output: z.object({ cancelled: z.boolean() }),
   },
   list: {
     input: z.null(),
@@ -142,12 +131,10 @@ export const rpcContract = defineRpcContract({
         shareId: z.string(),
         name: z.string().trim().min(1).max(60),
         role: guestRoleSchema,
-        /** Required on Serve shares and refused elsewhere. The guest is let in by this login, not a link. */
-        login: tailnetLoginSchema.optional(),
       })
       .strict(),
-    /** The link holds the invite secret. It is shown once and stored only as a hash. Null for tailnet guests. */
-    output: z.object({ guest: shareGuestSchema, link: z.string().nullable() }),
+    /** The link holds the invite secret. It is shown once and stored only as a hash. */
+    output: z.object({ guest: shareGuestSchema, link: z.string() }),
   },
   guests: {
     input: z.object({ shareId: z.string() }).strict(),

@@ -1,5 +1,4 @@
 import { request as httpRequest } from "node:http";
-import { dirname } from "node:path";
 import { z } from "zod";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -259,7 +258,7 @@ describe("guest server", () => {
     function addGuest(store: ReturnType<typeof testStore>, shareId: string, role: "viewer" | "reviewer") {
       const secret = `${shareId}-${role}-secret-value-0123456789abcdef`;
       const id = `guest-${role}-${shareId.replace(/_/g, "-")}`;
-      store.addGuest({ id, shareId, name: `Pat ${role}`, role, login: null, createdAt: 1, redeemedAt: null, inviteHash: hashSecret(secret) });
+      store.addGuest({ id, shareId, name: `Pat ${role}`, role, createdAt: 1, redeemedAt: null, inviteHash: hashSecret(secret) });
       return { id, secret };
     }
 
@@ -1212,15 +1211,11 @@ describe("guest server", () => {
 });
 
 describe("ways in", () => {
-  const nodeHost = "node.example.ts.net";
-  type WayIn = "quick" | "custom" | "funnel" | "serve";
-  const waysIn: WayIn[] = ["quick", "custom", "funnel", "serve"];
+  const publicHost = "share.example.com";
+  type WayIn = "quick" | "custom";
+  const waysIn: WayIn[] = ["quick", "custom"];
 
-  /**
-   * Send a raw request to one listener, over TCP or the Unix socket. The Host
-   * is what each front sends: Cloudflare keeps the public host, real Tailscale
-   * sends `localhost` to a Unix socket, and the owner uses the loopback address.
-   */
+  /** Send a raw request to one listener with the Host each front sends. */
   function send(
     server: GuestServerHandle,
     wayIn: WayIn | "local",
@@ -1228,13 +1223,10 @@ describe("ways in", () => {
     options: { method?: string; headers?: Record<string, string | string[]>; body?: string } = {},
   ): Promise<{ status: number; headers: Record<string, string | string[] | undefined>; text: string }> {
     const target = wayIn === "local" ? server.localUrl : server.wayInTargets[wayIn]!;
-    const where = target.startsWith("unix:")
-      ? { socketPath: target.slice("unix:".length) }
-      : { host: "127.0.0.1", port: Number(new URL(target).port) };
-    const host = wayIn === "local" ? new URL(target).host : target.startsWith("unix:") ? "localhost" : nodeHost;
+    const host = wayIn === "local" ? new URL(target).host : publicHost;
     return new Promise((resolve, reject) => {
       const outgoing = httpRequest(
-        { ...where, path, method: options.method ?? "GET", headers: { host, ...options.headers } },
+        { host: "127.0.0.1", port: Number(new URL(target).port), path, method: options.method ?? "GET", headers: { host, ...options.headers } },
         (incoming) => {
           const chunks: Buffer[] = [];
           incoming.on("data", (chunk: Buffer) => chunks.push(chunk));
@@ -1251,9 +1243,8 @@ describe("ways in", () => {
   }
 
   async function setup() {
-    const onAudit = vi.fn();
     const store = testStore();
-    const server = await createGuestServer({ port: 0, store, log: vi.fn(), onAudit });
+    const server = await createGuestServer({ port: 0, store, log: vi.fn() });
     handles.push(server);
     const ids = {} as Record<WayIn, string>;
     for (const wayIn of waysIn) {
@@ -1262,101 +1253,22 @@ describe("ways in", () => {
       status.tunnelMode = wayIn;
       const { accessCode: _accessCode, ...rest } = registration(status);
       // Every share uses the same host, so only the way in tells them apart.
-      await server.addShare({ ...rest, publicHost: () => nodeHost });
-      // A login guest on every share: only the Serve listener may read it.
-      store.addGuest({
-        id: `guest-${wayIn}`, shareId: status.id, name: "Pat", role: "reviewer", login: "pat@example.com",
-        createdAt: 1, redeemedAt: null, inviteHash: hashSecret(`unused-${wayIn}-0123456789abcdef0123456789`),
-      });
+      await server.addShare({ ...rest, publicHost: () => publicHost });
       ids[wayIn] = status.id;
     }
-    const audits = () => onAudit.mock.calls.map(([shareId, entry]) => ({ shareId, ...(entry as object) }) as {
-      shareId: string; event: string; guestName: string | null; reason: string;
-    });
-    return { server, store, ids, audits };
+    return { server, store, ids };
   }
-
-  const pat = { "tailscale-user-login": "pat@example.com" };
 
   it("answers a share only on the listener of its own way in", async () => {
     const { server, ids } = await setup();
     for (const listener of waysIn) {
       for (const wayIn of waysIn) {
-        const page = await send(server, listener, `/s/${ids[wayIn]}/`, { headers: pat });
+        const page = await send(server, listener, `/s/${ids[wayIn]}/`);
         expect(page.status, `${wayIn} share on the ${listener} listener`).toBe(listener === wayIn ? 200 : 404);
-        const state = await send(server, listener, `/s/${ids[wayIn]}/api/state`, { headers: pat });
+        const state = await send(server, listener, `/s/${ids[wayIn]}/api/state`);
         if (listener !== wayIn) expect(state.status).toBe(404);
       }
     }
-  });
-
-  it("never reads a Tailscale login sent through Cloudflare or Funnel", async () => {
-    const { server, ids } = await setup();
-    for (const wayIn of ["quick", "custom", "funnel"] as const) {
-      const state = await send(server, wayIn, `/s/${ids[wayIn]}/api/state`, {
-        headers: { ...pat, "tailscale-user-name": "Pat", "tailscale-user-profile-pic": "https://example.com/p.png" },
-      });
-      expect(state.status, wayIn).toBe(401);
-      expect(state.headers["set-cookie"], wayIn).toBeUndefined();
-      expect(state.text).not.toContain(`Shared ${ids[wayIn]}`);
-    }
-  });
-
-  it("lets a listed login in on Serve, case-insensitively, with a session cookie", async () => {
-    const { server, ids, audits } = await setup();
-    const state = await send(server, "serve", `/s/${ids.serve}/api/state`, {
-      headers: { "tailscale-user-login": "Pat@Example.COM" },
-    });
-    expect(state.status).toBe(200);
-    expect(JSON.parse(state.text).guest).toMatchObject({ name: "Pat", role: "reviewer" });
-    expect(String(state.headers["set-cookie"])).toContain("HttpOnly");
-    expect(audits()).toContainEqual(expect.objectContaining({ shareId: ids.serve, event: "joined", reason: "Tailscale login" }));
-  });
-
-  it("fails closed on a missing, empty, malformed, repeated or Funnel-marked login", async () => {
-    const { server, ids, audits } = await setup();
-    const cases: Array<[Record<string, string | string[]>, string]> = [
-      [{}, "no Tailscale login"],
-      [{ "tailscale-user-login": "" }, "empty Tailscale login"],
-      [{ "tailscale-user-login": "pat" }, "malformed Tailscale login"],
-      [{ "tailscale-user-login": "pat@example.com\u00e9" }, "malformed Tailscale login"],
-      [{ "tailscale-user-login": ["pat@example.com", "sam@example.com"] }, "malformed Tailscale login"],
-      [{ ...pat, "tailscale-funnel-request": "?1" }, "Funnel request on the tailnet way in"],
-    ];
-    for (const [headers, reason] of cases) {
-      const state = await send(server, "serve", `/s/${ids.serve}/api/state`, { headers });
-      expect(state.status, reason).toBe(403);
-      expect(state.headers["set-cookie"]).toBeUndefined();
-      expect(audits().at(-1)).toMatchObject({ shareId: ids.serve, event: "refused", reason });
-    }
-    // The landing page needs a login too.
-    expect((await send(server, "serve", "/")).status).toBe(403);
-  });
-
-  it("refuses an unlisted login with 403 and an activity row", async () => {
-    const { server, ids, audits } = await setup();
-    const state = await send(server, "serve", `/s/${ids.serve}/api/state`, {
-      headers: { "tailscale-user-login": "sam@example.com" },
-    });
-    expect(state.status).toBe(403);
-    expect(audits()).toContainEqual(expect.objectContaining({
-      shareId: ids.serve, event: "refused", guestName: "sam@example.com", reason: "login not on the list",
-    }));
-  });
-
-  it("refuses invite and password unlocks on Serve", async () => {
-    const { server, ids, audits } = await setup();
-    for (const route of ["api/redeem", "api/unlock"]) {
-      const response = await send(server, "serve", `/s/${ids.serve}/${route}`, {
-        method: "POST",
-        headers: { ...pat, "content-type": "application/json", origin: `https://${nodeHost}` },
-        body: JSON.stringify({ invite: `unused-serve-0123456789abcdef0123456789`, accessCode: "x" }),
-      });
-      expect(response.status, route).toBe(403);
-      // Refused before any session or cookie, even for a listed login.
-      expect(response.headers["set-cookie"], route).toBeUndefined();
-    }
-    expect(audits().some((entry) => entry.event === "joined")).toBe(false);
   });
 
   it("binds a session to the listener it was made on, loopback included", async () => {
@@ -1364,85 +1276,46 @@ describe("ways in", () => {
     const listeners = ["local", ...waysIn] as const;
     for (const wayIn of waysIn) {
       for (const madeOn of listeners) {
+        const invite = `invite-${wayIn}-${madeOn}-0123456789abcdef0123456789`;
+        store.addGuest({
+          id: `guest-${wayIn}-${madeOn}`, shareId: ids[wayIn], name: "Pat", role: "reviewer",
+          createdAt: 1, redeemedAt: null, inviteHash: hashSecret(invite),
+        });
         // The cookie token and its hashes, as the server makes them.
         const token = `token-${wayIn}-${madeOn}-0123456789abcdef`;
         const proxyHash = hashSecret(hashSecret(`proxy:${token}`).toString("base64url"));
-        store.createGuestSession({
-          shareId: ids[wayIn], guestId: `guest-${wayIn}`, tokenHash: hashSecret(token), proxyHash,
+        expect(store.redeemInvite({
+          shareId: ids[wayIn], inviteHash: hashSecret(invite), tokenHash: hashSecret(token), proxyHash,
           expiresAt: Date.now() + 60_000, listener: madeOn,
-        }, Date.now());
+        }, Date.now())).not.toBeNull();
         const cookie = `bb_session_share=${token}`;
         for (const sentOn of listeners) {
           const label = `${wayIn} share, session made on ${madeOn}, sent on ${sentOn}`;
-          const state = await send(server, sentOn, `/s/${ids[wayIn]}/api/state`, { headers: { cookie, ...pat } });
+          const state = await send(server, sentOn, `/s/${ids[wayIn]}/api/state`, { headers: { cookie } });
           if (sentOn !== "local" && sentOn !== wayIn) expect(state.status, label).toBe(404);
           else if (sentOn === madeOn) {
             expect(state.status, label).toBe(200);
             expect(state.headers["set-cookie"], label).toBeUndefined();
-          } else if (sentOn === "serve") {
-            // Serve ignores the cookie and lets the listed login in with a new session.
-            expect(state.status, label).toBe(200);
-            expect(String(state.headers["set-cookie"]), label).not.toContain(token);
           } else expect(state.status, label).toBe(401);
         }
       }
     }
   });
 
-  it("ends a tailnet guest's access at once when they are removed", async () => {
-    const { server, store, ids } = await setup();
-    const first = await send(server, "serve", `/s/${ids.serve}/api/state`, { headers: pat });
-    expect(first.status).toBe(200);
-    const cookie = String(first.headers["set-cookie"]).split(";")[0]!;
-    const again = await send(server, "serve", `/s/${ids.serve}/api/state`, { headers: { ...pat, cookie } });
-    expect(again.status).toBe(200);
-    expect(again.headers["set-cookie"]).toBeUndefined();
-    expect(store.removeGuest(ids.serve, "guest-serve")).toBe(true);
-    server.endGuest(ids.serve, "guest-serve");
-    const after = await send(server, "serve", `/s/${ids.serve}/api/state`, { headers: { ...pat, cookie } });
-    expect(after.status).toBe(403);
-  });
-
-  it("does not let another login reuse a tailnet guest's cookie", async () => {
-    const { server, ids } = await setup();
-    const first = await send(server, "serve", `/s/${ids.serve}/api/state`, { headers: pat });
-    const cookie = String(first.headers["set-cookie"]).split(";")[0]!;
-    const other = await send(server, "serve", `/s/${ids.serve}/api/state`, {
-      headers: { "tailscale-user-login": "sam@example.com", cookie },
-    });
-    expect(other.status).toBe(403);
-  });
-
-  it.skipIf(process.platform === "win32")("listens for Funnel and Serve on 0600 Unix sockets", async () => {
-    const { stat } = await import("node:fs/promises");
-    const { server } = await setup();
-    for (const wayIn of ["funnel", "serve"] as const) {
-      const path = server.wayInTargets[wayIn]!.slice("unix:".length);
-      const info = await stat(path);
-      expect(info.isSocket()).toBe(true);
-      expect(info.mode & 0o777).toBe(0o600);
-      expect(info.uid).toBe(process.getuid?.());
-      // The socket is made before chmod, inside a 0700 directory of the BB user.
-      const directory = await stat(dirname(path));
-      expect(directory.mode & 0o777).toBe(0o700);
-      expect(directory.uid).toBe(process.getuid?.());
-    }
-  });
-
   it("opens a listener only for a way in in use, and closes it on request", async () => {
     const server = await createGuestServer({ port: 0, store: testStore(), log: vi.fn() });
     handles.push(server);
-    expect(server.wayInTargets).toEqual({ quick: null, custom: null, funnel: null, serve: null });
+    expect(server.wayInTargets).toEqual({ quick: null, custom: null });
     const status = shareStatus("share_lazy", "review");
     status.access = "invite";
-    status.tunnelMode = "serve";
+    status.tunnelMode = "quick";
     const { accessCode: _accessCode, ...rest } = registration(status);
-    await server.addShare({ ...rest, publicHost: () => nodeHost });
+    await server.addShare({ ...rest, publicHost: () => publicHost });
     const targets = server.wayInTargets;
-    expect(targets).toMatchObject({ quick: null, custom: null, funnel: null });
-    expect(targets.serve).toMatch(/^unix:\/.+\/serve\.sock$/);
-    await server.closeWayIn("serve");
-    expect(server.wayInTargets.serve).toBeNull();
+    expect(targets.custom).toBeNull();
+    expect(targets.quick).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+    await server.closeWayIn("quick");
+    expect(server.wayInTargets.quick).toBeNull();
     await expect(send(server, "local", "/")).resolves.toMatchObject({ status: expect.any(Number) });
   });
 });

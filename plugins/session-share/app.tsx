@@ -59,35 +59,14 @@ interface ConfigurationState {
   waysIn: Record<TunnelMode, WayInAvailability>;
 }
 
-/** The three choices in the dialog. Cloudflare is quick or custom, from settings. */
-type WayInChoice = "cloudflare" | "funnel" | "serve";
-const WAY_IN_CHOICES: readonly { choice: WayInChoice; label: string; detail: string }[] = [
-  { choice: "cloudflare", label: "Cloudflare", detail: "Public link. Cloudflare can read this traffic. Use Funnel or Tailnet to avoid that." },
-  { choice: "funnel", label: "Funnel", detail: "Public link through Tailscale Funnel. Tailscale cannot read the traffic." },
-  { choice: "serve", label: "Tailnet", detail: "Only people on your tailnet. Each guest is let in by their Tailscale login." },
-];
 const WAY_IN_NAMES: Record<TunnelMode, string> = {
   quick: "a Cloudflare quick tunnel",
   custom: "your Cloudflare custom hostname",
-  funnel: "Tailscale Funnel",
-  serve: "Tailscale Serve",
 };
-const WAY_IN_SHORT: Record<TunnelMode, string> = { quick: "Cloudflare", custom: "Cloudflare", funnel: "Funnel", serve: "Tailnet" };
 
-function tunnelModeFor(choice: WayInChoice, configuration: ConfigurationState): TunnelMode {
-  if (choice !== "cloudflare") return choice;
-  return configuration.customHostname.trim() ? "custom" : "quick";
-}
-
-function Warning({ children, role, tone = "warning" }: { children: React.ReactNode; role?: "alert"; tone?: "warning" | "error" }) {
+function Warning({ children, role }: { children: React.ReactNode; role?: "alert" }) {
   return (
-    <div
-      className={cn(
-        "flex gap-2 rounded-lg border p-3 text-xs",
-        tone === "error" ? "border-destructive/30 bg-destructive/10 text-destructive-text" : "border-warning/30 bg-warning/10 text-warning-text",
-      )}
-      role={role}
-    >
+    <div className="flex gap-2 rounded-lg border border-warning/30 bg-warning/10 p-3 text-xs text-warning-text" role={role}>
       <Icon name="Info" className="mt-0.5 size-3.5 shrink-0" />
       <div className="min-w-0">{children}</div>
     </div>
@@ -304,19 +283,14 @@ function WatchingDot() {
   return <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-success" />;
 }
 
-/**
- * Named guests of an invite share. Each guest gets one link that works once.
- * On a tailnet share, each guest is a Tailscale login instead, and gets no link.
- */
+/** Named guests of an invite share. Each guest gets one link that works once. */
 function GuestsSection({
   shareId,
   reviewEnabled,
-  tailnet,
   announce,
 }: {
   shareId: string;
   reviewEnabled: boolean;
-  tailnet: boolean;
   announce(text: string, isError?: boolean): void;
 }) {
   const rpc = useRpc<typeof rpcContract>();
@@ -334,10 +308,8 @@ function GuestsSection({
     setAdding(true);
     announce("");
     try {
-      const result = await rpc.call("addGuest", tailnet
-        ? { shareId, name: trimmed.slice(0, 60), role, login: trimmed }
-        : { shareId, name: trimmed, role });
-      if (result.link) setShownLink({ guestId: result.guest.id, name: result.guest.name, link: result.link });
+      const result = await rpc.call("addGuest", { shareId, name: trimmed, role });
+      setShownLink({ guestId: result.guest.id, name: result.guest.name, link: result.link });
       setName("");
       await load();
     } catch (error) {
@@ -378,7 +350,7 @@ function GuestsSection({
         </SectionHeading>
         {guests.length === 0 ? (
           <p className="text-xs text-muted-foreground">
-            {tailnet ? "No guests yet. Add a Tailscale login. Only listed logins get in." : "No guests yet. Add one to get a link."}
+            No guests yet. Add one to get a link.
           </p>
         ) : (
           <ul className="m-0 list-none divide-y divide-border rounded-md border border-border p-0">
@@ -386,20 +358,15 @@ function GuestsSection({
               <li className="flex h-10 items-center gap-2 pl-3 pr-1 text-xs" key={guest.id}>
                 <span
                   className="min-w-0 flex-1 truncate"
-                  // A tooltip only when the name or login is cut off.
+                  // A tooltip only when the name is cut off.
                   onMouseEnter={(event) => {
                     const cell = event.currentTarget;
-                    cell.title = cell.scrollWidth > cell.clientWidth ? guest.login ?? guest.name : "";
+                    cell.title = cell.scrollWidth > cell.clientWidth ? guest.name : "";
                   }}
                 >
-                  <span className="text-sm text-foreground">{guest.login ?? guest.name}</span>
-                  {/* A login is already unique, so it needs no guest tag. */}
-                  {!guest.login && (
-                    <>
-                      {" "}
-                      <span className="font-mono text-muted-foreground" title={guest.id}>{guestTag(guest.id)}</span>
-                    </>
-                  )}
+                  <span className="text-sm text-foreground">{guest.name}</span>
+                  {" "}
+                  <span className="font-mono text-muted-foreground" title={guest.id}>{guestTag(guest.id)}</span>
                 </span>
                 <span className="w-[4.5rem] shrink-0 rounded border border-border text-center leading-5 text-muted-foreground">
                   {guest.role === "reviewer" ? "Reviewer" : "Viewer"}
@@ -411,7 +378,7 @@ function GuestsSection({
                     Watching
                   </span>
                 ) : (
-                  <span className="w-[5.25rem] shrink-0 whitespace-nowrap text-muted-foreground">{guest.redeemedAt ? "Joined" : tailnet ? "Not seen yet" : "Link not used"}</span>
+                  <span className="w-[5.25rem] shrink-0 whitespace-nowrap text-muted-foreground">{guest.redeemedAt ? "Joined" : "Link not used"}</span>
                 )}
                 <Button
                   aria-label={`Remove ${guest.name}`}
@@ -443,13 +410,13 @@ function GuestsSection({
         )}
       </section>
       <section className="space-y-1.5">
-        <SectionHeading>{tailnet ? "Add tailnet guest" : "Add guest"}</SectionHeading>
+        <SectionHeading>Add guest</SectionHeading>
         <div className="flex h-8 items-stretch gap-2">
           <input
-            aria-label={tailnet ? "Tailscale login" : "Guest name"}
+            aria-label="Guest name"
             className="min-w-0 flex-1 rounded-md border border-input bg-transparent px-3 text-sm text-foreground outline-none placeholder:text-muted-foreground focus:ring-1 focus:ring-ring"
             disabled={adding}
-            maxLength={tailnet ? 254 : 60}
+            maxLength={60}
             onChange={(event) => setName(event.target.value)}
             onKeyDown={(event) => {
               if (event.key === "Enter") {
@@ -457,7 +424,7 @@ function GuestsSection({
                 void add();
               }
             }}
-            placeholder={tailnet ? "name@example.com" : "Guest name"}
+            placeholder="Guest name"
             value={name}
           />
           {reviewEnabled && (
@@ -543,13 +510,9 @@ function SessionSharePanel({ threadId, onClose }: { threadId: string; onClose():
   const requestVersion = useRef(0);
   const operation = useRef(false);
   const [durationMinutes, setDurationMinutes] = useState("180");
-  const [wayIn, setWayIn] = useState<WayInChoice | null>(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const [messageIsError, setMessageIsError] = useState(false);
-  // A cancel or revoke whose cleanup failed, such as Funnel still on. It is
-  // the most important thing to read, so it gets the body, not the footer.
-  const [cleanupWarning, setCleanupWarning] = useState<string | null>(null);
   // The server stores only a hash, so the code lives here until the dialog closes.
   const [shownCode, setShownCode] = useState<{ shareId: string; code: string } | null>(null);
 
@@ -559,17 +522,12 @@ function SessionSharePanel({ threadId, onClose }: { threadId: string; onClose():
     if (version !== requestVersion.current) return;
     setShare(result.share);
     setPending(result.pending);
-    const next: ConfigurationState = {
+    setConfiguration({
       customHostname: result.customHostname,
       cloudflaredAvailable: result.cloudflaredAvailable,
       customConfigured: result.customConfigured,
       waysIn: result.waysIn,
-    };
-    setConfiguration(next);
-    // Start on the first way in that works. Cloudflare first, as before.
-    setWayIn((current) => current
-      ?? WAY_IN_CHOICES.find(({ choice }) => next.waysIn[tunnelModeFor(choice, next)].available)?.choice
-      ?? "cloudflare");
+    });
     if (!checkedTarget.current) {
       checkedTarget.current = true;
       if (result.share) {
@@ -629,13 +587,12 @@ function SessionSharePanel({ threadId, onClose }: { threadId: string; onClose():
   }
 
   async function start() {
-    if (operation.current || !configuration || !mode || !wayIn) return;
+    if (operation.current || !configuration || !mode) return;
     operation.current = true;
     requestVersion.current++;
-    const tunnelMode = tunnelModeFor(wayIn, configuration);
+    const tunnelMode: TunnelMode = configuration.customHostname.trim() ? "custom" : "quick";
     setBusy(true);
     announce("");
-    setCleanupWarning(null);
     try {
       const result = await rpc.call("start", {
         threadId,
@@ -648,7 +605,7 @@ function SessionSharePanel({ threadId, onClose }: { threadId: string; onClose():
       if (result.share) {
         announce(result.share.ready ? "Viewer is ready. Add a guest to get a link." : "Publishing DNS…");
       } else {
-        // A public way in waits for the owner's OK in the thread composer,
+        // Every start waits for the owner's OK in the thread composer,
         // which this dialog covers. Approving there opens the dialog again.
         onClose();
       }
@@ -666,10 +623,8 @@ function SessionSharePanel({ threadId, onClose }: { threadId: string; onClose():
     requestVersion.current++;
     setBusy(true);
     try {
-      const result = await rpc.call("cancelStart", { threadId });
+      await rpc.call("cancelStart", { threadId });
       setPending(null);
-      // A cleanup that failed, such as Funnel still on, is never a clean cancel.
-      setCleanupWarning(result.warning ?? null);
       announce("");
     } catch (error) {
       announce(error instanceof Error ? error.message : String(error), true);
@@ -709,8 +664,7 @@ function SessionSharePanel({ threadId, onClose }: { threadId: string; onClose():
     try {
       const result = await rpc.call("revoke", { shareId });
       setShare((current) => current?.id === shareId ? null : current);
-      setCleanupWarning(result.warning ?? null);
-      announce(result.warning ? "" : "Share revoked.");
+      announce(result.warning ?? "Share revoked.", Boolean(result.warning));
     } catch (error) {
       announce(error instanceof Error ? error.message : String(error), true);
       throw error;
@@ -758,15 +712,13 @@ function SessionSharePanel({ threadId, onClose }: { threadId: string; onClose():
             <span className="ml-auto whitespace-nowrap text-muted-foreground">
               {share.mode === "review" ? "Review" : "View"}
               {" · "}
-              {WAY_IN_SHORT[share.tunnelMode]}
-              {" · "}
               {remainingLabel}
             </span>
           </div>
         </section>
 
         <CopyField
-          label={share.tunnelMode === "serve" ? "Tailnet link" : "Public link"}
+          label="Public link"
           onCopied={() => announce("Link copied.")}
           onCopyFailed={() => announce("Could not copy the link.", true)}
           value={share.publicUrl}
@@ -776,11 +728,8 @@ function SessionSharePanel({ threadId, onClose }: { threadId: string; onClose():
             <p>The address changed after a restart. Links you have not sent yet name the old address: resend them.</p>
           </Warning>
         )}
-        {share.tunnelMode === "quick" || share.tunnelMode === "custom" ? (
-          <p className="text-xs text-muted-foreground">Cloudflare can read this traffic. Use Funnel or Tailnet to avoid that.</p>
-        ) : null}
         {share.access === "invite" ? (
-          <GuestsSection announce={announce} key={share.id} reviewEnabled={share.mode === "review"} shareId={share.id} tailnet={share.tunnelMode === "serve"} />
+          <GuestsSection announce={announce} key={share.id} reviewEnabled={share.mode === "review"} shareId={share.id} />
         ) : code ? (
           <div className="space-y-1.5">
             <CopyField
@@ -865,7 +814,6 @@ function SessionSharePanel({ threadId, onClose }: { threadId: string; onClose():
             <span className="font-medium text-foreground">
               {pending.error ? "Did not start" : "Waiting for your OK"}
             </span>
-            <span className="ml-auto whitespace-nowrap text-muted-foreground">{WAY_IN_SHORT[pending.tunnelMode]}</span>
           </div>
         </section>
         {pending.error ? (
@@ -888,11 +836,10 @@ function SessionSharePanel({ threadId, onClose }: { threadId: string; onClose():
   }
 
   const missingPinpointTarget = mode === "review" && !targetUrl;
-  const chosen = wayIn ? WAY_IN_CHOICES.find(({ choice }) => choice === wayIn)! : null;
-  const chosenAvailability = wayIn ? configuration.waysIn[tunnelModeFor(wayIn, configuration)] : null;
+  const availability = configuration.waysIn[configuration.customHostname.trim() ? "custom" : "quick"];
   const sharingUnavailable =
     !mode ||
-    !chosenAvailability?.available ||
+    !availability.available ||
     missingPinpointTarget;
 
   return (
@@ -904,20 +851,6 @@ function SessionSharePanel({ threadId, onClose }: { threadId: string; onClose():
       }}
     >
       <div className="min-h-0 space-y-4 overflow-y-auto p-4">
-
-      {cleanupWarning && (
-        <Warning role="alert" tone="error">
-          <p>
-            {cleanupWarning}
-            {/Funnel|Tailnet|Tailscale/i.test(cleanupWarning) && (
-              <>
-                {!cleanupWarning.includes("tailscale serve status") && <>{" "}Run <code>tailscale serve status</code> to see what is still on.</>}{" "}
-                <SetupLink onNavigate={onClose} />
-              </>
-            )}
-          </p>
-        </Warning>
-      )}
 
       <div className="space-y-2">
         <span className="text-xs font-medium text-muted-foreground">Access</span>
@@ -938,22 +871,6 @@ function SessionSharePanel({ threadId, onClose }: { threadId: string; onClose():
       </div>
 
       <div className="space-y-2">
-        <span className="text-xs font-medium text-muted-foreground">Way in</span>
-        <div className="grid grid-cols-3 gap-1 rounded-md border border-border bg-muted/20 p-1">
-          {WAY_IN_CHOICES.map(({ choice, label }) => (
-            <ChoiceButton
-              active={wayIn === choice}
-              disabled={busy}
-              key={choice}
-              label={label}
-              onClick={() => { setWayIn(choice); announce(""); }}
-            />
-          ))}
-        </div>
-        {chosen && <p className="text-xs text-muted-foreground">{chosen.detail}</p>}
-      </div>
-
-      <div className="space-y-2">
         <span className="text-xs font-medium text-muted-foreground">
           Duration
         </span>
@@ -963,15 +880,15 @@ function SessionSharePanel({ threadId, onClose }: { threadId: string; onClose():
         />
       </div>
 
-      {chosen && chosenAvailability && !chosenAvailability.available && (
+      {!availability.available && (
         <Warning>
           <p>
-            {chosen.label} is not available. {chosenAvailability.reason}{" "}
+            Cloudflare is not available. {availability.reason}{" "}
             <SetupLink onNavigate={onClose} />
           </p>
         </Warning>
       )}
-      {chosenAvailability?.available && wayIn !== "serve" && (
+      {availability.available && (
         <p className="text-xs text-muted-foreground">
           You approve the public link in the thread composer before it opens.
         </p>
@@ -1091,9 +1008,6 @@ function PublicShareConfirm({ interaction, submit }: PluginPendingInteractionPro
         Session Share wants to open a public link to this thread through {tunnelMode ? WAY_IN_NAMES[tunnelMode] : "a public way in"}.
         Anyone with a guest link can reach it.
       </p>
-      {(tunnelMode === "quick" || tunnelMode === "custom") && (
-        <p className="text-muted-foreground">Cloudflare can read this traffic. Use Funnel or Tailnet to avoid that.</p>
-      )}
       <p className="text-xs text-muted-foreground">No answer in 5 minutes means no.</p>
       <div className="flex justify-end gap-2">
         <Button disabled={sending} onClick={() => answer(false)} type="button" variant="outline">Deny</Button>
