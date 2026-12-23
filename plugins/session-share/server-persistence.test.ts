@@ -1897,6 +1897,58 @@ describe("persistent session shares", () => {
     await service.done;
   }
 
+  it("upgrade from 0.7.0: stops Tailscale shares and their guests, and still restores a quick share", async () => {
+    tunnel.start.mockClear();
+    const instance = quickHost(await availablePort());
+    try {
+      // A 0.7.0 store: one share per removed way in, a tailnet guest by login
+      // with a session, and a quick share.
+      const database = instance.bb.storage.database() as unknown as Database.Database;
+      instance.bb.storage.migrate(database as never, [...SHARE_MIGRATIONS]);
+      const store = createShareStore(database as never);
+      const startedAt = Date.now();
+      const accessCredentials = await hashAccessCode("unused-code");
+      for (const id of ["funnel_old", "serve_old", "quick_kept"]) {
+        store.save({
+          id: `share_${id}`, threadId: `thr_${id}`, title: `Session ${id}`, mode: "view", tunnelMode: "quick",
+          publicUrl: `https://share.example.test/s/share_${id}/`, accessCredentials, previewUrl: null,
+          startedAt, expiresAt: startedAt + 3_600_000, reviewRef: "",
+        });
+      }
+      database.exec(`
+        UPDATE persistent_shares SET tunnel_mode = 'funnel' WHERE id = 'share_funnel_old';
+        UPDATE persistent_shares SET tunnel_mode = 'serve' WHERE id = 'share_serve_old';
+        INSERT INTO share_guests (id, share_id, name, role, invite_hash, created_at, login)
+          VALUES ('guest_tailnet', 'share_serve_old', 'Tailnet guest', 'viewer', randomblob(32), ${startedAt}, 'guest@example.com');
+        INSERT INTO guest_sessions (token_hash, proxy_hash, share_id, guest_id, participant_ref, created_at, expires_at, listener)
+          VALUES (randomblob(32), randomblob(32), 'share_serve_old', 'guest_tailnet', 'participant_tailnet', ${startedAt}, ${startedAt + 3_600_000}, 'serve')`);
+
+      await plugin(instance.bb);
+      // Before the restore runs, no RPC shows a share of a removed way in.
+      const listed = (await instance.harness.behavior.callRpc("list", null)) as { shares: Array<{ id: string }> };
+      expect(listed.shares.map((share) => share.id)).toEqual(["share_quick_kept"]);
+      expect(await instance.harness.behavior.callRpc("share", { threadId: "thr_serve_old" })).toEqual({ share: null });
+
+      await runRestoreOnce(instance);
+      const restored = (await instance.harness.behavior.callRpc("list", null)) as { shares: Array<{ id: string; ready: boolean }> };
+      expect(restored.shares).toEqual([expect.objectContaining({ id: "share_quick_kept", ready: true })]);
+      for (const id of ["funnel_old", "serve_old"]) {
+        expect(await auditOf(instance, `thr_${id}`)).toContainEqual(
+          expect.objectContaining({ shareId: `share_${id}`, event: "share_stopped", reason: "Tailscale way in removed" }),
+        );
+      }
+      // The rows, the tailnet guest and its session are gone. Only Cloudflare quick ran.
+      await vi.waitFor(() => {
+        expect(database.prepare("SELECT id FROM persistent_shares").all()).toEqual([{ id: "share_quick_kept" }]);
+        expect(database.prepare("SELECT count(*) AS count FROM share_guests").get()).toEqual({ count: 0 });
+        expect(database.prepare("SELECT count(*) AS count FROM guest_sessions").get()).toEqual({ count: 0 });
+      });
+      expect(tunnel.start.mock.calls.map((call) => (call as unknown as [{ mode: string }])[0].mode)).toEqual(["quick"]);
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
   it("closes access and keeps a saved revoke when the row delete fails", async () => {
     let instance = quickHost(await availablePort());
     try {
@@ -2250,6 +2302,21 @@ describe("persistent session shares", () => {
       const after = (await instance.harness.behavior.callRpc("guests", { shareId: share.id })) as { guests: AddedGuest["guest"][] };
       expect(after.guests.find((guest) => guest.id === byRpc.guest.id)?.redeemedAt).toEqual(expect.any(Number));
       await expect(instance.harness.behavior.callRpc("addGuest", { shareId: "share_missing", name: "Eve", role: "viewer" })).rejects.toThrow(/not live/);
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
+  it("refuses the removed guest --login flag and creates no invite", async () => {
+    const instance = quickHost(await availablePort());
+    try {
+      await plugin(instance.bb);
+      const share = await start(instance, "thr_login");
+      const cli = await instance.harness.behavior.runCli(["guest", "thr_login", "--name", "Lin", "--login", "lin@example.test"], {} as never);
+      expect(cli).toMatchObject({ exitCode: 2, stderr: "--login was removed in 0.8.0. Use --name to make an invite link.\n" });
+      expect(cli.stdout ?? "").not.toContain("#invite=");
+      const { guests } = (await instance.harness.behavior.callRpc("guests", { shareId: share.id })) as { guests: unknown[] };
+      expect(guests).toEqual([]);
     } finally {
       await instance.harness.lifecycle.dispose();
     }

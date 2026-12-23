@@ -195,7 +195,7 @@ describe("persistent share store", () => {
       };
     }
     function addGuest(store: ReturnType<typeof setup>, id: string, secret: string, shareId = "share_one") {
-      store.addGuest({ id, shareId, name: `Name ${id}`, role: "viewer", login: null, createdAt: now, redeemedAt: null, inviteHash: hashSecret(secret) });
+      store.addGuest({ id, shareId, name: `Name ${id}`, role: "viewer", createdAt: now, redeemedAt: null, inviteHash: hashSecret(secret) });
     }
 
     it("stores an invite only as a hash and redeems it once", () => {
@@ -211,7 +211,7 @@ describe("persistent share store", () => {
       expect(store.redeemInvite({ ...session("b"), inviteHash: hashSecret("secret-a") }, now)).toBeNull();
       expect(store.redeemInvite({ ...session("c"), inviteHash: hashSecret("secret-a"), shareId: "share_other" }, now)).toBeNull();
       expect(store.listGuests("share_one")).toEqual([
-        { id: "guest-a", name: "Name guest-a", role: "viewer", login: null, createdAt: now, redeemedAt: now },
+        { id: "guest-a", name: "Name guest-a", role: "viewer", createdAt: now, redeemedAt: now },
       ]);
       expect(store.findSession("token", hashSecret("token:a"), now)).toMatchObject({
         guestId: "guest-a", participantRef: "guest-a", name: "Name guest-a", role: "viewer", listener: "quick",

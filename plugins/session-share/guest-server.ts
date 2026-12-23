@@ -1,8 +1,5 @@
 import { z } from "zod";
-import { createServer, type IncomingHttpHeaders, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { chmod, mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { createHash, randomBytes, scrypt, timingSafeEqual } from "node:crypto";
 import { promisify } from "node:util";
 import {
@@ -240,17 +237,6 @@ export interface GuestStore {
     listener: Listener;
   }, now: number): { id: string; name: string } | null;
   findSession(by: "token" | "proxy", hash: Buffer, now: number): StoredGuestSession | null;
-  /** The allowed tailnet guest with this lowercased login on this share, or null. */
-  tailnetGuest(shareId: string, login: string): { id: string; name: string; role: GuestRole } | null;
-  /** A new session for a known guest, such as a tailnet guest. */
-  createGuestSession(input: {
-    shareId: string;
-    guestId: string;
-    tokenHash: Buffer;
-    proxyHash: Buffer;
-    expiresAt: number;
-    listener: Listener;
-  }, now: number): void;
   /** Ends every session and counter of the share. */
   endShareSessions(shareId: string): void;
   getAttempts(shareId: string, client: string): AttemptState | null;
@@ -300,11 +286,9 @@ export interface WatchingGuest {
 interface GuestServerOptions {
   /**
    * The custom Cloudflare tunnel's port. cloudflared sends guest traffic
-   * here. Quick tunnels get their own random port, and Funnel and Serve get
-   * their own Unix sockets. Only the Cloudflare listeners read
-   * `cf-connecting-ip`, and only the Serve socket reads Tailscale identity
-   * headers. A separate loopback listener on a random port serves local
-   * requests and never reads either.
+   * here. Quick tunnels get their own random port. Only the Cloudflare
+   * listeners read `cf-connecting-ip`. A separate loopback listener on a
+   * random port serves local requests and never reads it.
    */
   port: number;
   log(message: string): void;
@@ -337,16 +321,15 @@ export interface GuestServerHandle {
   /** Loopback listener for local use. It never trusts tunnel headers. */
   localUrl: string;
   /**
-   * The open listener of each way in: `http://127.0.0.1:<port>` for
-   * Cloudflare, `unix:<path>` for Tailscale. Null while it is closed.
+   * The open listener of each way in, as `http://127.0.0.1:<port>`. Null
+   * while it is closed.
    */
   readonly wayInTargets: Record<TunnelMode, string | null>;
   /**
    * Open a way in's listener, if it is not open yet, and return its target.
-   * Null when this platform has no Unix sockets. Adding a share opens its
-   * way in too.
+   * Adding a share opens its way in too.
    */
-  openWayIn(mode: TunnelMode): Promise<string | null>;
+  openWayIn(mode: TunnelMode): Promise<string>;
   /** Close a way in's listener. Call it when no live share uses that way in. */
   closeWayIn(mode: TunnelMode): Promise<void>;
   /** Returns the hashed code, or null for an invite-only share. */
@@ -521,39 +504,12 @@ interface RequestAccess {
 }
 
 
-const TAILNET_LOGIN_PATTERN = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+$/;
-
-/**
- * Read the Tailscale identity of a request on the Serve socket. Call it for
- * that socket only: tailscaled strips client-sent Tailscale-* headers, and
- * only tailscaled can open the 0600 socket. Fails closed: a Funnel request,
- * a missing, empty, repeated, encoded or malformed login all give no login.
- */
-export function tailnetIdentity(headers: IncomingHttpHeaders): { login: string } | { refused: string } {
-  if (headers["tailscale-funnel-request"] !== undefined) return { refused: "Funnel request on the tailnet way in" };
-  const login = headers["tailscale-user-login"];
-  if (login === undefined) return { refused: "no Tailscale login" };
-  if (typeof login !== "string" || login === "") return { refused: "empty Tailscale login" };
-  // Node joins repeated headers with ", ", which the pattern refuses.
-  if (login.length > 254 || !TAILNET_LOGIN_PATTERN.test(login)) return { refused: "malformed Tailscale login" };
-  return { login: login.toLowerCase() };
-}
-
 /**
  * Decide who sent a request. `x-forwarded-*` is never read.
  *
  * The local listener accepts only its own loopback Host and uses the socket
  * address. A Cloudflare listener accepts only a live share's public Host and
  * reads `cf-connecting-ip`, which the Cloudflare edge sets.
- *
- * Tailscale sends `Host: localhost` to a Unix socket backend, so the Funnel
- * and Serve sockets ignore Host. Only tailscaled can open the 0600 socket,
- * so the socket is the boundary. Their host is the node's public host, taken
- * from a live share on that socket.
- *
- * shortcut: the Funnel socket has no per-guest address, so every Funnel
- * client shares one attempt counter. A flood can slow invite redemption for a
- * minute. Read the address tailscaled forwards if that becomes a problem.
  *
  * shortcut: the tunnel listener is a loopback TCP port, so a local process
  * can also reach it and set `cf-connecting-ip`. cloudflared quick tunnels
@@ -566,11 +522,7 @@ function requestAccess(
   listener: Listener,
   localPort: number,
   publicHosts: ReadonlySet<string>,
-  socketHost: string | null,
 ): RequestAccess | null {
-  if (listener === "funnel" || listener === "serve") {
-    return socketHost ? { host: socketHost, origin: `https://${socketHost}`, client: listener } : null;
-  }
   const host = request.headers.host?.toLowerCase();
   if (!host) return null;
   const socketAddress = request.socket.remoteAddress ?? "unknown";
@@ -623,16 +575,6 @@ export async function createGuestServer(
       if (host) hosts.add(host);
     }
     return hosts;
-  }
-
-  /** The public host of a live share on this socket. One node serves them all. */
-  function socketHost(listener: Listener): string | null {
-    if (listener !== "funnel" && listener !== "serve") return null;
-    for (const share of shares.values()) {
-      const host = share.wayIn === listener ? share.publicHost?.()?.toLowerCase() : null;
-      if (host) return host;
-    }
-    return null;
   }
 
   /** A session counts only on the listener it was made on. */
@@ -735,22 +677,7 @@ export async function createGuestServer(
       if (/^\/s\/[^/]+\/(?:sandbox|preview)\//.test(url.pathname)) {
         for (const [name, value] of Object.entries(PREVIEW_ERROR_HEADERS)) response.setHeader(name, value);
       }
-      // Fail closed on the Serve socket: no well-formed identity, no answer.
-      let tailnetLogin: string | null = null;
-      if (listener === "serve") {
-        const identity = tailnetIdentity(request.headers);
-        if ("refused" in identity) {
-          const refusedShare = url.pathname.match(SHARE_PATH_PATTERN)?.[1];
-          const refusedId = refusedShare ? safeDecode(refusedShare) : null;
-          if (refusedId && shares.get(refusedId)?.wayIn === "serve") {
-            audit(refusedId, { event: "refused", guestId: null, guestName: null, reason: identity.refused });
-          }
-          sendJson(response, 403, { error: "This share needs a Tailscale sign-in." });
-          return;
-        }
-        tailnetLogin = identity.login;
-      }
-      const access = requestAccess(request, listener, localPort, publicHosts(), socketHost(listener));
+      const access = requestAccess(request, listener, localPort, publicHosts());
       if (!access) {
         sendJson(response, 421, { error: "Unknown host." });
         return;
@@ -822,43 +749,15 @@ export async function createGuestServer(
           return;
         }
       }
-      // A tailnet guest must be on the share's list. Removal deletes the row,
-      // so the next request is refused.
-      const tailnetGuest = tailnetLogin === null ? null : store.tailnetGuest(shareId, tailnetLogin);
-      if (tailnetLogin !== null && !tailnetGuest) {
-        audit(shareId, { event: "refused", guestId: null, guestName: tailnetLogin, reason: "login not on the list" });
-        sendJson(response, 403, { error: "Your Tailscale login is not on this share's guest list." });
-        return;
-      }
-      // Tailnet guests never redeem or unlock. Refuse before any session or cookie.
-      if (listener === "serve" && request.method === "POST" && (route === "api/redeem" || route === "api/unlock")) {
-        sendJson(response, 403, { error: "Tailnet guests are let in by Tailscale login." });
-        return;
-      }
       if (isPublicRead(request) && route === "og.png") {
         // One generic image for every share. It names no project or thread.
         openGraphImage ??= renderOpenGraphImage();
         sendPng(response, await openGraphImage, request.method);
         return;
       }
-      let token = requestCookie(request);
-      let keys = token ? sessionKeys(token) : null;
-      let found = sessionHere(keys ? store.findSession("token", keys.tokenHash, now) : null, listener);
-      // On Serve a cookie counts only for the login that sent it.
-      if (tailnetGuest && found?.guestId !== tailnetGuest.id) found = null;
-      if (tailnetGuest && !found && route.startsWith("api/")) {
-        token = randomBytes(32).toString("base64url");
-        keys = sessionKeys(token);
-        const expiresAt = Math.min(share.expiresAt ?? Number.POSITIVE_INFINITY, now + INVITE_SESSION_TTL_MS);
-        store.createGuestSession({
-          shareId, guestId: tailnetGuest.id, tokenHash: keys.tokenHash, proxyHash: keys.proxyHash, expiresAt, listener,
-        }, now);
-        found = store.findSession("token", keys.tokenHash, now);
-        if (found) {
-          audit(shareId, { event: "joined", guestId: tailnetGuest.id, guestName: tailnetGuest.name, reason: "Tailscale login" });
-          setSessionCookie(response, shareId, token, expiresAt, now);
-        }
-      }
+      const token = requestCookie(request);
+      const keys = token ? sessionKeys(token) : null;
+      const found = sessionHere(keys ? store.findSession("token", keys.tokenHash, now) : null, listener);
       const session: GuestSession | undefined = found && found.shareId === shareId
         ? { ...found, csrfToken: keys!.csrfToken, proxyToken: keys!.proxyToken }
         : undefined;
@@ -1080,7 +979,7 @@ export async function createGuestServer(
           return shareLive(at) && proxySession !== null && proxySession.expiresAt > at &&
             liveSession("proxy", proxyHash, shareId);
         });
-        if (!proxySession || proxySession.shareId !== shareId || (tailnetGuest && proxySession.guestId !== tailnetGuest.id)) {
+        if (!proxySession || proxySession.shareId !== shareId) {
           sendJson(response, 401, { error: "Shared preview access expired." });
           return;
         }
@@ -1340,50 +1239,23 @@ export async function createGuestServer(
     server.close(() => closed());
     await promise;
   };
-  const listenSocket = async (server: Server, path: string) => {
-    const { promise: listening, resolve, reject } = Promise.withResolvers<void>();
-    server.once("listening", resolve);
-    server.once("error", reject);
-    server.listen(path);
-    await listening;
-    // The directory is 0700 already. 0600 keeps other local users from
-    // sending forged Tailscale headers.
-    await chmod(path, 0o600);
-  };
   // Each way in has its own listener, so a share answers only where it was
   // started. A way-in listener opens with its first share and closes with its
   // last. Loopback guests use their own random port, so a forged tunnel
   // header on the local port is never trusted.
   const localServer = createServer(handle("local"));
-  // shortcut: Windows has no 0600 Unix socket here, so Funnel and Serve are
-  // not offered there.
-  const socketDir = process.platform === "win32" ? null : await mkdtemp(join(tmpdir(), "bb-session-share-"));
   const open = new Map<TunnelMode, { server: Server; target: string }>();
-  const opening = new Map<TunnelMode, Promise<string | null>>();
-  try {
-    localPort = await listen(localServer, 0);
-  } catch (error) {
-    if (socketDir) await rm(socketDir, { recursive: true, force: true });
-    throw error;
-  }
+  const opening = new Map<TunnelMode, Promise<string>>();
+  localPort = await listen(localServer, 0);
 
-  async function openWayIn(mode: TunnelMode): Promise<string | null> {
+  async function openWayIn(mode: TunnelMode): Promise<string> {
     const current = open.get(mode);
     if (current) return current.target;
     const pending = opening.get(mode);
     if (pending) return pending;
     const started = (async () => {
       const server = createServer(handle(mode));
-      let target: string;
-      if (mode === "funnel" || mode === "serve") {
-        if (!socketDir) return null;
-        const path = join(socketDir, `${mode}.sock`);
-        await rm(path, { force: true });
-        await listenSocket(server, path);
-        target = `unix:${path}`;
-      } else {
-        target = `http://127.0.0.1:${await listen(server, mode === "custom" ? options.port : 0)}`;
-      }
+      const target = `http://127.0.0.1:${await listen(server, mode === "custom" ? options.port : 0)}`;
       open.set(mode, { server, target });
       return target;
     })().finally(() => opening.delete(mode));
@@ -1405,8 +1277,6 @@ export async function createGuestServer(
       return {
         custom: open.get("custom")?.target ?? null,
         quick: open.get("quick")?.target ?? null,
-        funnel: open.get("funnel")?.target ?? null,
-        serve: open.get("serve")?.target ?? null,
       };
     },
     openWayIn,
@@ -1474,7 +1344,6 @@ export async function createGuestServer(
       presence.clear();
       await Promise.all([...open.keys()].map(closeWayIn));
       await stop(localServer);
-      if (socketDir) await rm(socketDir, { recursive: true, force: true });
     },
   };
 }

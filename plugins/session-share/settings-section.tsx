@@ -208,7 +208,7 @@ function SetupGuide() {
     <div className="flex flex-wrap items-center justify-between gap-4 rounded-md border border-border bg-card px-3 py-3">
       <div className="min-w-0">
         <p className="text-sm text-foreground">Setup guide</p>
-        <p className="mt-0.5 text-xs leading-snug text-muted-foreground">Cloudflare, Tailscale Funnel and Tailnet sharing, and the Require sign-in check.</p>
+        <p className="mt-0.5 text-xs leading-snug text-muted-foreground">Cloudflare quick and custom tunnels, approvals, guests and roles.</p>
       </div>
       <Button onClick={() => navigate.toPluginPanel(SETUP_PANEL_PATH)} size="sm" type="button" variant="outline">Open setup guide</Button>
     </div>
