@@ -20,7 +20,7 @@ The thread defaults to the current thread. CLI defaults remain View, Quick and 6
 
 Ways in: `quick` and `custom` both use Cloudflare, which can read the traffic. Every `start` asks the owner to approve in the thread composer; `start` waits up to 5 minutes, and no answer means no. If you stop waiting, nothing opens. Never answer that confirm for the owner. `status` shows whether each way in is available and why not. When a quick share gets a new address after a restart, `status` says so; tell the owner to resend links.
 
-`guest remove` ends that one guest's access at once, including their preview and unused link; other guests stay in. In Review mode it also renews the Pinpoint guest pass, so the removed guest's later Pinpoint calls are not stored. `status` marks guests watching now. `audit` prints the share activity log: starts, stops, expiry, rotation, invites, joins, removals and refused guest actions. It never contains secrets or IP addresses.
+`guest remove` ends that one guest's access at once, including their live stream, preview and unused link; other guests stay in. In Review mode it also renews the Pinpoint guest pass, so the removed guest's later Pinpoint calls are not stored. `status` marks guests watching now. `audit` prints the share activity log: starts, stops, expiry, rotation, invites, joins, removals and refused guest actions. It never contains secrets or IP addresses.
 
 Shares made before 0.5.0 keep their access code until 1.0.0. For those shares only, `rotate` prints a new code once and signs out their guests. Invite shares refuse `rotate`.
 

@@ -6,7 +6,7 @@ import { renderGuestPage } from "./guest-page.js";
 type Call = { url: string; method: string };
 
 // `signedInAs` is a guest whose session this browser already holds.
-function openPage(url: string, signedInAs: { name: string; role: string } | null = null, failStatesAfterRedeem = 0) {
+function openPage(url: string, signedInAs: { name: string; role: string } | null = null, failStatesAfterRedeem = 0, eventSource?: unknown) {
   const calls: Call[] = [];
   let redeemed = false;
   const dom: { window: Window & typeof globalThis } = new JSDOM(renderGuestPage(false, "https://share.example.test/og.png"), {
@@ -16,6 +16,7 @@ function openPage(url: string, signedInAs: { name: string; role: string } | null
     beforeParse(window: Window & typeof globalThis) {
       window.matchMedia = (() => ({ matches: false })) as never;
       window.scrollTo = vi.fn() as never;
+      if (eventSource) window.EventSource = eventSource as never;
       window.fetch = (async (input: string, init?: { method?: string }) => {
         const method = init?.method ?? "GET";
         calls.push({ url: String(input), method });
@@ -35,8 +36,8 @@ function openPage(url: string, signedInAs: { name: string; role: string } | null
           thread: { status: "idle" },
           guest: redeemed ? { name: "Pat", role: "reviewer", permissions: {} } : { ...signedInAs, permissions: {} },
           csrfToken: "c",
-          messages: [],
-          maxSeq: 0,
+          messages: [{ id: "polled", role: "assistant", text: "From polling", html: "<p>From polling</p>", createdAt: 1 }],
+          maxSeq: 1,
           expiresIn: "1h",
         });
       }) as never;
@@ -212,4 +213,184 @@ describe("guest page", () => {
       dom.window.close();
     }
   });
+});
+
+/** A stand-in for the browser's EventSource. The test drives it by hand. */
+function fakeEventSource() {
+  const opened: FakeStream[] = [];
+  class FakeStream {
+    onopen: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    closed = false;
+    private listeners = new Map<string, ((event: { data: string; lastEventId: string }) => void)[]>();
+    constructor(readonly url: string) {
+      opened.push(this);
+    }
+    addEventListener(type: string, listener: (event: { data: string; lastEventId: string }) => void) {
+      this.listeners.set(type, [...(this.listeners.get(type) ?? []), listener]);
+    }
+    close() {
+      this.closed = true;
+    }
+    emit(type: string, id: string, data: unknown) {
+      for (const listener of this.listeners.get(type) ?? []) listener({ data: JSON.stringify(data), lastEventId: id });
+    }
+  }
+  return { FakeStream, opened };
+}
+
+describe("guest page live updates", () => {
+  const stateCalls = (calls: Call[]) => calls.filter((call) => call.url.endsWith("api/state")).length;
+
+  it("shows text while the agent writes it, then the final message", async () => {
+    const { FakeStream, opened } = fakeEventSource();
+    const { dom } = openPage("https://share.example.test/s/share_x/", { name: "Sam", role: "viewer" }, 0, FakeStream);
+    try {
+      await settle();
+      const document = dom.window.document;
+      expect(opened).toHaveLength(1);
+      expect(opened[0]!.url).toBe("./api/stream");
+      const live = opened[0]!;
+      live.onopen!();
+      live.emit("snapshot", "a.1", { messages: [], drafts: [], status: "active", maxSeq: 3 });
+      live.emit("draft", "a.2", { id: "m1", html: "<p>Hel</p>" });
+      expect(document.getElementById("draft-m1")!.textContent).toContain("Hel");
+      live.emit("draft", "a.3", { id: "m1", html: "<p>Hello there</p>" });
+      expect(document.querySelectorAll("[id^=draft-]")).toHaveLength(1);
+      expect(document.getElementById("draft-m1")!.textContent).toContain("Hello there");
+      live.emit("snapshot", "a.4", {
+        messages: [{ id: "row1", role: "assistant", text: "Hello there.", html: "<p>Hello there.</p>", createdAt: 2 }],
+        drafts: [],
+        status: "idle",
+        maxSeq: 5,
+      });
+      expect(document.getElementById("draft-m1")).toBeNull();
+      expect(document.getElementById("message-row1")!.textContent).toContain("Hello there.");
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  it("stops the 2 s poll while streaming, and polls again when the stream fails", async () => {
+    const { FakeStream, opened } = fakeEventSource();
+    const { dom, calls } = openPage("https://share.example.test/s/share_x/", { name: "Sam", role: "viewer" }, 0, FakeStream);
+    try {
+      await settle();
+      const document = dom.window.document;
+      const live = opened[0]!;
+      live.onopen!();
+      live.emit("snapshot", "a.7", { messages: [], drafts: [{ id: "m1", html: "<p>Half</p>" }], status: "idle", maxSeq: 7 });
+      expect(document.getElementById("draft-m1")).not.toBeNull();
+      const before = stateCalls(calls);
+      await new Promise((resolve) => setTimeout(resolve, 2_200));
+      expect(stateCalls(calls)).toBe(before);
+
+      // The tunnel drops the stream. The page goes back to api/state.
+      live.onerror!();
+      expect(live.closed).toBe(true);
+      await new Promise((resolve) => setTimeout(resolve, 2_200));
+      expect(stateCalls(calls)).toBeGreaterThan(before);
+      expect(document.getElementById("message-polled")!.textContent).toContain("From polling");
+      // Polling drew the timeline without the draft.
+      expect(document.getElementById("draft-m1")).toBeNull();
+      // So the stream starts over with no resume id, and the server sends
+      // the whole state, draft included.
+      expect(opened.length).toBeGreaterThan(1);
+      expect(opened.at(-1)!.url).toBe("./api/stream");
+    } finally {
+      dom.window.close();
+    }
+  }, 10_000);
+
+  it("asks api/state why when the server ends the stream", async () => {
+    const { FakeStream, opened } = fakeEventSource();
+    const { dom, calls } = openPage("https://share.example.test/s/share_x/", { name: "Sam", role: "viewer" }, 0, FakeStream);
+    try {
+      await settle();
+      const live = opened[0]!;
+      live.onopen!();
+      const before = stateCalls(calls);
+      live.emit("ended", "", {});
+      expect(live.closed).toBe(true);
+      await settle();
+      expect(stateCalls(calls)).toBe(before + 1);
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  it("opens a new stream with no resume id when a poll redraws during a reconnect", async () => {
+    const { FakeStream, opened } = fakeEventSource();
+    const { dom } = openPage("https://share.example.test/s/share_x/", { name: "Sam", role: "viewer" }, 0, FakeStream);
+    try {
+      await settle();
+      const live = opened[0]!;
+      live.onopen!();
+      live.emit("snapshot", "a.7", { messages: [], drafts: [{ id: "m1", html: "<p>Half</p>" }], status: "active", maxSeq: 7 });
+      // api/state is slow now. A poll answers after the stream reconnects.
+      const fetchNow = dom.window.fetch;
+      dom.window.fetch = (async (...args: Parameters<typeof fetch>) => {
+        await new Promise((resolve) => setTimeout(resolve, 2_100));
+        return fetchNow(...args);
+      }) as never;
+      live.onerror!();
+      await vi.waitFor(() => expect(opened).toHaveLength(2), { timeout: 3_000, interval: 10 });
+      // The reconnect sent its old id.
+      const resuming = opened[1]!;
+      expect(resuming.url).toBe("./api/stream?after=a.7");
+      // The poll redraws the timeline without the draft. A stream that resumes
+      // after the old id never resends the draft, so it goes.
+      await vi.waitFor(() => expect(dom.window.document.getElementById("message-polled")).not.toBeNull(), { timeout: 5_000, interval: 10 });
+      expect(dom.window.document.getElementById("draft-m1")).toBeNull();
+      expect(resuming.closed).toBe(true);
+      expect(opened.at(-1)!.url).toBe("./api/stream");
+      expect(opened.at(-1)!.closed).toBe(false);
+    } finally {
+      dom.window.close();
+    }
+  }, 20_000);
+
+  it("keeps backing off for a stream that opens but sends no event", async () => {
+    const { FakeStream, opened } = fakeEventSource();
+    const { dom } = openPage("https://share.example.test/s/share_x/", { name: "Sam", role: "viewer" }, 0, FakeStream);
+    const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+    try {
+      await settle();
+      opened[0]!.onopen!();
+      opened[0]!.onerror!();
+      // The first retry waits 2 s.
+      await wait(2_500);
+      let live = opened.at(-1)!;
+      expect(opened.length).toBeGreaterThan(1);
+      // It opens and fails again before any event. The wait doubles to 4 s.
+      live.onopen!();
+      live.onerror!();
+      const count = opened.length;
+      await wait(2_500);
+      expect(opened.length).toBe(count);
+      await wait(2_000);
+      expect(opened.length).toBe(count + 1);
+      // A good event starts the backoff over at 2 s.
+      live = opened.at(-1)!;
+      live.onopen!();
+      live.emit("snapshot", "a.1", { messages: [], drafts: [], status: "idle", maxSeq: 1 });
+      live.onerror!();
+      await wait(2_500);
+      expect(opened.length).toBe(count + 2);
+    } finally {
+      dom.window.close();
+    }
+  }, 20_000);
+
+  it("polls api/state when the browser has no EventSource", async () => {
+    const { dom, calls } = openPage("https://share.example.test/s/share_x/", { name: "Sam", role: "viewer" });
+    try {
+      await settle();
+      const before = stateCalls(calls);
+      await new Promise((resolve) => setTimeout(resolve, 2_200));
+      expect(stateCalls(calls)).toBeGreaterThan(before);
+    } finally {
+      dom.window.close();
+    }
+  }, 10_000);
 });

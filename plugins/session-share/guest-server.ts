@@ -17,6 +17,7 @@ import type { ShareStatus, TunnelMode } from "./contract.js";
 import { PREVIEW_ERROR_HEADERS, preparedPreviewSchema, PREVIEW_MAX_BYTES } from "./preview-contract.js";
 import type { GuestRow } from "./guest-review-contract.js";
 import { guestCan, pinpointPermissions, type GuestAction, type GuestRole } from "./guest-role.js";
+import type { FollowerListener } from "./follower.js";
 
 const COOKIE_NAME = "bb_session_share";
 const MAX_BODY_BYTES = 64 * 1024;
@@ -192,6 +193,12 @@ export interface GuestShareRegistration {
     kind: "element" | "viewport";
   }, participantRef: string, stillAllowed: StillAllowed): Promise<{ mime: string; data: string } | null>;
   proxyRequest?(request: GuestProxyRequest): Promise<GuestProxyResponse>;
+  /**
+   * Live updates for a View share. Adds one guest stream to the thread's
+   * follower and returns the function that removes it. `lastEventId` is the
+   * last event the guest saw, so a reconnect gets no repeats.
+   */
+  follow?(listener: FollowerListener, lastEventId: string | null): () => void;
 }
 
 /** A signed-in guest, as the store keeps it. Tokens are stored only as hashes. */
@@ -276,6 +283,19 @@ export const AUDIT_REPEAT_MS = 60_000;
 /** A guest counts as watching while its page polled within this time. */
 export const WATCHING_MS = 10_000;
 
+/** A live stream checks its guest's access this often, so a cut-off lands within 2 s. */
+export const STREAM_CHECK_MS = 1_000;
+/** A comment line this often keeps proxies and the tunnel from closing an idle stream. */
+const STREAM_HEARTBEAT_MS = 15_000;
+/** A bigger event closes the stream. The page then polls api/state. */
+export const STREAM_MAX_FRAME_BYTES = 4 * 1024 * 1024;
+/** More unsent bytes than this close the stream. A slow reader cannot grow memory. */
+export const STREAM_MAX_QUEUE_BYTES = 8 * 1024 * 1024;
+/** A stream whose reader stays blocked this long is closed. */
+export const STREAM_BLOCKED_MS = 15_000;
+/** Live streams one guest may hold at once, for example in several tabs. */
+export const MAX_STREAMS_PER_GUEST = 3;
+
 export interface WatchingGuest {
   /** Null for a password guest of an old share. */
   guestId: string | null;
@@ -299,6 +319,10 @@ interface GuestServerOptions {
   onAudit?(shareId: string, entry: GuestAuditEntry): void;
   /** How long an unlock body may take to arrive. Tests shorten it. */
   unlockBodyTimeoutMs?: number;
+  /** How often a live stream checks access. Tests shorten it. */
+  streamCheckMs?: number;
+  /** How long a stream may stay blocked. Tests shorten it. */
+  streamBlockedMs?: number;
 }
 
 interface RegisteredGuestShare extends GuestShareRegistration {
@@ -349,7 +373,7 @@ export interface GuestServerHandle {
   lockedUntil(shareId: string): number | null;
   /** Guests whose page polled in the last WATCHING_MS. Memory only. */
   watching(shareId: string): WatchingGuest[];
-  /** Forget one guest's receipts and presence, after the guest was removed. */
+  /** Forget one guest's receipts and presence, and end its live streams, after the guest was removed. */
   endGuest(shareId: string, participantRef: string): void;
   close(): Promise<void>;
 }
@@ -565,6 +589,13 @@ export async function createGuestServer(
   const receipts = new Map<string, { shareId: string; participantRef: string; byCapture: Map<string, ScreenshotReceipt> }>();
   // Who has the page open now, by share and participant. Never stored.
   const presence = new Map<string, Map<string, WatchingGuest>>();
+  // Open live streams. A cut-off ends the matching ones at once.
+  const streams = new Set<{ shareId: string; participantRef: string; end(notify: boolean): void }>();
+  const endStreams = (shareId: string | null, participantRef?: string) => {
+    for (const stream of [...streams]) {
+      if ((shareId === null || stream.shareId === shareId) && (participantRef === undefined || stream.participantRef === participantRef)) stream.end(true);
+    }
+  };
   let localPort = 0;
   let openGraphImage: Promise<Buffer> | null = null;
 
@@ -667,6 +698,90 @@ export async function createGuestServer(
     bucket.count += 1;
     store.saveAttempts(shareId, client, bucket, now);
     return bucket;
+  }
+
+  function openStream(
+    request: IncomingMessage,
+    response: ServerResponse,
+    share: RegisteredGuestShare,
+    session: GuestSession,
+    stillAllowed: StillAllowed,
+    lastEventId: string | null,
+  ): void {
+    setCommonHeaders(response);
+    response.statusCode = 200;
+    response.setHeader("content-type", "text/event-stream; charset=utf-8");
+    // No buffering anywhere on the way, so each event reaches the guest at once.
+    response.setHeader("cache-control", "no-store, no-cache, no-transform");
+    response.setHeader("x-accel-buffering", "no");
+    response.flushHeaders();
+    request.socket.setNoDelay(true);
+    response.write("retry: 3000\n\n");
+    let closed = false;
+    let leave = () => {};
+    let lastWrite = Date.now();
+    // When the reader stopped taking data. Zero while it keeps up.
+    let blockedAt = 0;
+    const write = (text: string) => {
+      if (closed) return;
+      if (response.writableLength + Buffer.byteLength(text) > STREAM_MAX_QUEUE_BYTES) {
+        stream.end(false);
+        return;
+      }
+      lastWrite = Date.now();
+      if (!response.write(text) && !blockedAt) blockedAt = Date.now();
+    };
+    const stream = {
+      shareId: share.id,
+      participantRef: session.participantRef,
+      end(notify: boolean) {
+        if (closed) return;
+        // The page reads `ended`, then asks api/state why. Only an empty
+        // queue takes it, so nothing older is sent after a cut-off.
+        const ended = notify && response.writableLength === 0;
+        if (ended) response.write("event: ended\ndata: {}\n\n");
+        closed = true;
+        clearInterval(timer);
+        streams.delete(stream);
+        leave();
+        // Destroy, not end: data still queued for this guest is dropped.
+        // Node sends a chunk on the next tick, so `ended` waits one turn.
+        if (ended) setImmediate(() => response.destroy());
+        else response.destroy();
+      },
+    };
+    const timer = setInterval(() => {
+      if (!stillAllowed()) {
+        stream.end(true);
+        return;
+      }
+      if (blockedAt && Date.now() - blockedAt >= (options.streamBlockedMs ?? STREAM_BLOCKED_MS)) {
+        stream.end(false);
+        return;
+      }
+      markSeen(session, Date.now());
+      if (Date.now() - lastWrite >= STREAM_HEARTBEAT_MS) write(": keepalive\n\n");
+    }, options.streamCheckMs ?? STREAM_CHECK_MS);
+    streams.add(stream);
+    response.on("drain", () => { blockedAt = 0; });
+    response.on("close", () => stream.end(false));
+    markSeen(session, Date.now());
+    const follow = share.follow!({
+      send(event) {
+        // Access may have ended since the last check. Send nothing then.
+        if (!stillAllowed()) {
+          stream.end(true);
+          return;
+        }
+        const frame = `id: ${event.id}\nevent: ${event.type}\ndata: ${JSON.stringify(event.data)}\n\n`;
+        // Too big for a stream. The page reconnects later and polls meanwhile.
+        if (Buffer.byteLength(frame) > STREAM_MAX_FRAME_BYTES) stream.end(false);
+        else write(frame);
+      },
+      fail: () => stream.end(false),
+    }, lastEventId);
+    if (closed) follow();
+    else leave = follow;
   }
 
   const handle = (listener: Listener) => async (request: IncomingMessage, response: ServerResponse) => {
@@ -1038,6 +1153,28 @@ export async function createGuestServer(
           : { error: "Open your personal invite link.", access: "invite" });
         return;
       }
+      if (request.method === "GET" && route === "api/stream") {
+        // A GET skips the origin check above. EventSource is same-origin, so
+        // a browser sends no Origin or this page's own, and "same-origin".
+        const origin = request.headers.origin;
+        const site = request.headers["sec-fetch-site"];
+        if ((origin !== undefined && origin !== access.origin) || (site !== undefined && site !== "same-origin")) {
+          refused("wrong origin");
+          sendJson(response, 403, { error: "Cross-origin guest action is not allowed." });
+          return;
+        }
+        let own = 0;
+        for (const stream of streams) if (stream.shareId === share.id && stream.participantRef === session.participantRef) own += 1;
+        if (!share.follow || streams.size >= MAX_SESSIONS || own >= MAX_STREAMS_PER_GUEST) {
+          // The page falls back to polling. A guest over the limit polls in that tab.
+          sendJson(response, 503, { error: "Live updates are not available." });
+          return;
+        }
+        if (!stillAllowed()) throw new GuestAccessEndedError();
+        const lastEventId = String(request.headers["last-event-id"] ?? url.searchParams.get("after") ?? "").slice(0, 64) || null;
+        openStream(request, response, share, session, stillAllowed, lastEventId);
+        return;
+      }
       if (
         request.method === "POST" &&
         route === "api/navigation" &&
@@ -1315,6 +1452,7 @@ export async function createGuestServer(
       dropReceipts(shareId);
       presence.delete(shareId);
       store.endShareSessions(shareId);
+      endStreams(shareId);
       return true;
     },
     removeShare(shareId) {
@@ -1323,6 +1461,7 @@ export async function createGuestServer(
       shares.delete(shareId);
       dropReceipts(shareId);
       presence.delete(shareId);
+      endStreams(shareId);
     },
     watching(shareId) {
       const now = Date.now();
@@ -1333,12 +1472,14 @@ export async function createGuestServer(
     endGuest(shareId, participantRef) {
       dropReceipts(shareId, participantRef);
       presence.get(shareId)?.delete(participantRef);
+      endStreams(shareId, participantRef);
     },
     lockedUntil(shareId) {
       const lockedUntil = shares.get(shareId)?.lockedUntil ?? 0;
       return lockedUntil > Date.now() ? lockedUntil : null;
     },
     async close() {
+      endStreams(null);
       shares.clear();
       receipts.clear();
       presence.clear();

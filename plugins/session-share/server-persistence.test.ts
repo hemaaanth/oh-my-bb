@@ -414,6 +414,151 @@ describe("persistent session shares", () => {
     return { ...share!, accessCode };
   }
 
+  // A host whose thread can be followed live. It counts subscriptions.
+  function followHost(port: number) {
+    const subscriptions = { open: 0, closed: 0 };
+    // The newest realtime connection callback, so a test can drop realtime.
+    let connection: ((event: { state: string; reconnected: boolean; reconnectDelayMs: number }) => void) | null = null;
+    const timeline = { rows: [] as Array<Record<string, unknown>>, maxSeq: 0, hold: null as Promise<void> | null };
+    const instance = quickHost(port, {
+      subscribe: (input: { event: string; callback: (event: never) => void }) => {
+        subscriptions.open += 1;
+        if (input.event === "realtime:connection") connection = input.callback as typeof connection;
+        return () => { subscriptions.closed += 1; };
+      },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, title: `Session ${threadId}`, environmentId: null }),
+        timeline: async () => {
+          const answer = { rows: [...timeline.rows], maxSeq: timeline.maxSeq };
+          if (timeline.hold) await timeline.hold;
+          return answer as never;
+        },
+        events: { list: async () => [] as never },
+      },
+    });
+    const reads = () => ["threads.get", "threads.timeline", "threads.events.list"]
+      .map((path) => instance.harness.inspection.sdk.callsTo(path).length);
+    const disconnect = () => connection?.({ state: "disconnected", reconnected: false, reconnectDelayMs: 1_000 });
+    return { instance, subscriptions, reads, timeline, disconnect };
+  }
+
+  function conversationRow(id: string, text: string, seq: number) {
+    return { kind: "conversation", id, role: "user", text, createdAt: 1, sourceSeqStart: seq, sourceSeqEnd: seq };
+  }
+
+  it("reads BB as often for 5 cold page loads as for 1", async () => {
+    const { instance, reads } = followHost(await availablePort());
+    const counts: number[][] = [];
+    try {
+      await plugin(instance.bb);
+      for (const count of [1, 5]) {
+        const share = await start(instance, `thr_cold_${count}`);
+        const cookies = [];
+        for (let index = 0; index < count; index += 1) cookies.push((await inviteCookie(instance, share, "viewer")).cookie);
+        const before = reads();
+        const states = await Promise.all(cookies.map((cookie) => fetch(`${share.localUrl}api/state`, { headers: { cookie } })));
+        for (const state of states) expect(state.status).toBe(200);
+        counts.push(reads().map((after, index) => after - before[index]!));
+      }
+      expect(counts[1]).toEqual(counts[0]);
+      // One thread read, one timeline read and one event read. Every page shares them.
+      expect(counts[0]).toEqual([1, 1, 1]);
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
+  it("stops every follower when the plugin is disposed", async () => {
+    const { instance, subscriptions } = followHost(await availablePort());
+    try {
+      await plugin(instance.bb);
+      for (const threadId of ["thr_follow_a", "thr_follow_b"]) {
+        const share = await start(instance, threadId);
+        const { cookie } = await inviteCookie(instance, share, "viewer");
+        expect((await fetch(`${share.localUrl}api/state`, { headers: { cookie } })).status).toBe(200);
+      }
+      expect(subscriptions.open).toBeGreaterThan(0);
+      expect(subscriptions.closed).toBe(0);
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+    expect(subscriptions.closed).toBe(subscriptions.open);
+  });
+
+  it("starts no follower again for a state request that waited across a dispose", async () => {
+    const { instance, subscriptions, timeline } = followHost(await availablePort());
+    let release = () => {};
+    try {
+      await plugin(instance.bb);
+      const share = await start(instance, "thr_follow_queued");
+      const { cookie } = await inviteCookie(instance, share, "viewer");
+      // The first request holds BB's timeline read. The second waits in the share's queue.
+      timeline.hold = new Promise((resolve) => { release = resolve; });
+      const first = fetch(`${share.localUrl}api/state`, { headers: { cookie } }).catch(() => null);
+      await vi.waitFor(() => expect(subscriptions.open).toBeGreaterThan(0));
+      const queued = fetch(`${share.localUrl}api/state`, { headers: { cookie } }).catch(() => null);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const disposed = instance.harness.lifecycle.dispose();
+      timeline.hold = null;
+      release();
+      await disposed;
+      await Promise.all([first, queued]);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    } finally {
+      release();
+      await instance.harness.lifecycle.dispose().catch(() => {});
+    }
+    expect(subscriptions.closed).toBe(subscriptions.open);
+  });
+
+  it("reads BB directly for api/state while realtime is away, not from a stale copy", async () => {
+    const { instance, reads, timeline, disconnect } = followHost(await availablePort());
+    try {
+      await plugin(instance.bb);
+      timeline.rows = [conversationRow("before", "Before", 1)];
+      timeline.maxSeq = 1;
+      const share = await start(instance, "thr_follow_stale");
+      const { cookie } = await inviteCookie(instance, share, "viewer");
+      const state = async () => (await (await fetch(`${share.localUrl}api/state`, { headers: { cookie } })).json()) as { messages: Array<{ id: string }> };
+      expect((await state()).messages.map((message) => message.id)).toEqual(["before"]);
+      // Realtime goes away. A wake-up for this message is lost.
+      disconnect();
+      timeline.rows = [conversationRow("before", "Before", 1), conversationRow("missed", "Missed", 2)];
+      timeline.maxSeq = 2;
+      const before = reads()[1]!;
+      expect((await state()).messages.map((message) => message.id)).toEqual(["before", "missed"]);
+      expect(reads()[1]).toBe(before + 1);
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
+  it("shares one BB read between overlapping polls while realtime is away", async () => {
+    const { instance, reads, timeline, disconnect } = followHost(await availablePort());
+    try {
+      await plugin(instance.bb);
+      timeline.rows = [conversationRow("before", "Before", 1)];
+      timeline.maxSeq = 1;
+      const share = await start(instance, "thr_follow_overlap");
+      const { cookie } = await inviteCookie(instance, share, "viewer");
+      expect((await fetch(`${share.localUrl}api/state`, { headers: { cookie } })).status).toBe(200);
+      disconnect();
+      // BB answers slowly. A second poll arrives while the first one waits.
+      let release = () => {};
+      timeline.hold = new Promise((resolve) => { release = resolve; });
+      const before = reads()[1]!;
+      const polls = [0, 1].map(() => fetch(`${share.localUrl}api/state`, { headers: { cookie } }));
+      await vi.waitFor(() => expect(reads()[1]).toBe(before + 1));
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      timeline.hold = null;
+      release();
+      for (const poll of await Promise.all(polls)) expect(poll.status).toBe(200);
+      expect(reads()[1]).toBe(before + 1);
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
   it("shows the access code once, never lists it, and rotates it", async () => {
     const instance = quickHost(await availablePort());
     try {
