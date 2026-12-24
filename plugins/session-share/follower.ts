@@ -558,13 +558,22 @@ export function createFollower(
 
   function directRead(): Promise<FollowedConversation> {
     if (direct) return direct;
-    const gen = generation;
-    const shared = read((signal) => source.loadConversation(signal)).then((result) => {
-      if (gen === generation) return result;
+    const shared = (async () => {
+      let gen = generation;
+      let result = await read((signal) => source.loadConversation(signal));
       // Realtime came back or the history changed while BB answered, so this
-      // text may be old. Use the new copy, or read once more.
-      return copy() ?? read((signal) => source.loadConversation(signal));
-    });
+      // text may be old. Use the new copy, or read once more. A read again
+      // gets the same check, a few times at most.
+      for (let tries = 1; gen !== generation; tries += 1) {
+        if (closed) throw new Error("Live updates for this share have stopped.");
+        const fresh = copy();
+        if (fresh) return fresh;
+        if (tries >= MAX_RETRIES) throw new Error("The thread history kept changing during the read.");
+        gen = generation;
+        result = await read((signal) => source.loadConversation(signal));
+      }
+      return result;
+    })();
     direct = shared;
     void shared.catch(() => {}).finally(() => {
       if (direct === shared) direct = null;
@@ -597,6 +606,8 @@ export function createFollower(
       return withDeadline((async () => {
         // A cold start: wait for the first load, so pages share it.
         if (connected && !snapshot && failures === 0) await ready.promise;
+        // A stop during the wait ends this request. It reads nothing.
+        if (closed) throw new Error("Live updates for this share have stopped.");
         const fresh = connected && failures === 0 ? copy() : null;
         return fresh ?? directRead();
       })(), readTimeoutMs);

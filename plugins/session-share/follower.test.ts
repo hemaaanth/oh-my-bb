@@ -792,4 +792,59 @@ describe("thread follower", () => {
     expect(thread.inFlight()).toBe(0);
     expect(thread.maxInFlight()).toBe(1);
   });
+
+  it("checks a direct read again after its retry, and never returns text from before a second rewrite", async () => {
+    // Each timeline read waits until the test answers it.
+    const pending: Array<(conversation: FollowedConversation) => void> = [];
+    let notify: (change: FollowerChange) => void = () => {};
+    const follower = createFollower({
+      subscribe(onChange) { notify = onChange; return () => {}; },
+      listEvents: async () => [],
+      recentEvents: async () => [],
+      loadConversation: () => new Promise((resolve) => { pending.push(resolve); }),
+      render: (_id, markdown) => markdown,
+    });
+    const answer = (index: number, id: string) => pending[index]!({ messages: [row(id, "assistant", id, 1)], maxSeq: 1, status: "idle" });
+    const first = follower.load();
+    await settle();
+    answer(0, "start");
+    await first;
+    notify({ changes: [], connected: false });
+    // Realtime is away. api/state reads BB directly.
+    const polled = follower.load();
+    await settle();
+    // The history is rewritten while BB answers. The full load waits.
+    notify({ changes: ["history-rewritten"] });
+    await settle();
+    const reads = pending.length;
+    answer(1, "old");
+    await settle();
+    // The retry started. A second rewrite lands while it waits.
+    expect(pending.length).toBe(reads + 1);
+    notify({ changes: ["history-rewritten"] });
+    await settle();
+    answer(reads, "stale");
+    await settle();
+    // Every read still waiting, and any read started now, gets the new text.
+    for (let round = 0; round < 3; round += 1) {
+      for (let index = 0; index < pending.length; index += 1) answer(index, "fresh");
+      await settle();
+    }
+    expect((await polled).messages.map((message) => message.id)).toEqual(["fresh"]);
+    follower.stop();
+  });
+
+  it("starts no BB read for a cold load that waited across a stop", async () => {
+    const thread = fakeThread();
+    const follower = createFollower(thread.source, { readTimeoutMs: 1_000 });
+    thread.holdLoads();
+    // A cold load waits for the follower's first load.
+    const cold = follower.load();
+    await settle();
+    const reads = thread.calls.loadConversation;
+    follower.stop();
+    await expect(cold).rejects.toThrow("stopped");
+    await settle();
+    expect(thread.calls.loadConversation).toBe(reads);
+  });
 });
