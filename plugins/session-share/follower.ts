@@ -47,14 +47,18 @@ export interface FollowerChange {
   reconnected?: boolean;
 }
 
-/** Every BB read the follower makes goes through this. Tests count the calls. */
+/**
+ * Every BB read the follower makes goes through this. Tests count the calls.
+ * Each read gets a signal. It aborts when the read passes its deadline or the
+ * follower stops, so a hung read does not stay in flight.
+ */
 export interface FollowerSource {
   subscribe(onChange: (change: FollowerChange) => void): () => void;
   /** Followed events after `afterSeq`, oldest first, one page of at most 100. */
-  listEvents(afterSeq: number): Promise<FollowedEvent[]>;
+  listEvents(afterSeq: number, signal: AbortSignal): Promise<FollowedEvent[]>;
   /** The newest followed events, oldest first, at most 100. */
-  recentEvents(): Promise<FollowedEvent[]>;
-  loadConversation(): Promise<FollowedConversation>;
+  recentEvents(signal: AbortSignal): Promise<FollowedEvent[]>;
+  loadConversation(signal: AbortSignal): Promise<FollowedConversation>;
   render(id: string, markdown: string): Promise<string> | string;
 }
 
@@ -126,11 +130,14 @@ export class ReadTimeoutError extends Error {
   }
 }
 
-/** Rejects when `promise` takes longer than `ms`. */
-export function withDeadline<T>(promise: Promise<T>, ms: number): Promise<T> {
+/** Rejects when `promise` takes longer than `ms`. Then `onTimeout` runs. */
+export function withDeadline<T>(promise: Promise<T>, ms: number, onTimeout?: () => void): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const late = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new ReadTimeoutError(ms)), ms);
+    timer = setTimeout(() => {
+      onTimeout?.();
+      reject(new ReadTimeoutError(ms));
+    }, ms);
   });
   return Promise.race([promise, late]).finally(() => clearTimeout(timer));
 }
@@ -213,8 +220,26 @@ export function createFollower(
   // Settles when a load ends, or when the follower drops its copy.
   let ready = deferred();
 
+  // The abort controllers of the BB reads in flight. Stop aborts them all.
+  const inFlight = new Set<AbortController>();
+  // Row ids the last broadcast snapshot showed. A draft that hides one needs a new snapshot.
+  let shownIds = new Set<string>();
+
   const currentId = () => `${instance}.${version}`;
-  const read = <T>(promise: Promise<T>) => withDeadline(promise, readTimeoutMs);
+
+  /** One BB read. Its signal aborts at the deadline, so the SDK call ends too. */
+  function read<T>(start: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    const controller = new AbortController();
+    inFlight.add(controller);
+    let pending: Promise<T>;
+    try {
+      pending = start(controller.signal);
+    } catch (error) {
+      pending = Promise.reject(error);
+    }
+    return withDeadline(pending, readTimeoutMs, () => controller.abort(new ReadTimeoutError(readTimeoutMs)))
+      .finally(() => inFlight.delete(controller));
+  }
 
   function visibleMessages(): GuestMessage[] {
     if (!snapshot) return [];
@@ -239,6 +264,7 @@ export function createFollower(
   }
 
   function broadcast(event: StreamEvent) {
+    if (event.type === "snapshot") shownIds = new Set(event.data.messages.map((message) => message.id));
     for (const listener of [...listeners]) {
       try {
         listener.send(event);
@@ -330,9 +356,9 @@ export function createFollower(
     // Events first, then the timeline. So the timeline has every completion
     // in these events, and the cursor never skips one. A message that started
     // before these events gets no draft; the timeline shows it.
-    const recent = await read(source.recentEvents());
+    const recent = await read((signal) => source.recentEvents(signal));
     if (gen !== generation) return;
-    const conversation = await read(source.loadConversation());
+    const conversation = await read((signal) => source.loadConversation(signal));
     if (gen !== generation) return;
     drafts.clear();
     cursor = 0;
@@ -347,7 +373,7 @@ export function createFollower(
     let late = false;
     let more = true;
     for (let page = 0; more && page < MAX_PAGES_PER_READ; page += 1) {
-      const events = await read(source.listEvents(cursor));
+      const events = await read((signal) => source.listEvents(cursor, signal));
       if (gen !== generation) break;
       const result = apply(events);
       for (const key of result.changed) changed.add(key);
@@ -378,7 +404,7 @@ export function createFollower(
       if (gen !== generation) return;
       if (reload || reloadAsked || (late && lateReloadDue())) {
         nextLateReload = Date.now() + lateReloadMs;
-        const conversation = await read(source.loadConversation());
+        const conversation = await read((signal) => source.loadConversation(signal));
         if (gen !== generation) return;
         snapshot = conversation;
         await renderDrafts(changed, gen);
@@ -390,6 +416,14 @@ export function createFollower(
       } else {
         await renderDrafts(changed, gen);
         if (gen !== generation) return;
+        // A draft now covers a row the guests already have. A draft event
+        // alone would show the reply twice, so a snapshot replaces the row.
+        const visible = new Set(visibleMessages().map((message) => message.id));
+        if ([...shownIds].some((id) => !visible.has(id))) {
+          version += 1;
+          broadcast(snapshotEvent());
+          continue;
+        }
         for (const key of changed) {
           const draft = drafts.get(key);
           if (!draft) continue;
@@ -441,6 +475,7 @@ export function createFollower(
     drafts.clear();
     failures = 0;
     direct = null;
+    shownIds = new Set();
     if (retryTimer) clearTimeout(retryTimer);
     if (lateTimer) clearTimeout(lateTimer);
     retryTimer = lateTimer = null;
@@ -523,7 +558,13 @@ export function createFollower(
 
   function directRead(): Promise<FollowedConversation> {
     if (direct) return direct;
-    const shared = read(source.loadConversation());
+    const gen = generation;
+    const shared = read((signal) => source.loadConversation(signal)).then((result) => {
+      if (gen === generation) return result;
+      // Realtime came back or the history changed while BB answered, so this
+      // text may be old. Use the new copy, or read once more.
+      return copy() ?? read((signal) => source.loadConversation(signal));
+    });
     direct = shared;
     void shared.catch(() => {}).finally(() => {
       if (direct === shared) direct = null;
@@ -550,7 +591,7 @@ export function createFollower(
     },
     load() {
       if (closed) return Promise.reject(new Error("Live updates for this share have stopped."));
-      if (!ensureStarted()) return directRead();
+      if (!ensureStarted()) return withDeadline(directRead(), readTimeoutMs);
       // A polling page keeps the follower alive. It stops when pages stop asking.
       if (listeners.size === 0) armIdle();
       return withDeadline((async () => {
@@ -567,6 +608,8 @@ export function createFollower(
       closed = true;
       listeners.clear();
       halt();
+      for (const controller of inFlight) controller.abort(new Error("Live updates for this share have stopped."));
+      inFlight.clear();
     },
   };
 }

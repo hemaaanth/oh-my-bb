@@ -533,6 +533,32 @@ describe("persistent session shares", () => {
     }
   });
 
+  it("shares one BB read between overlapping polls while realtime is away", async () => {
+    const { instance, reads, timeline, disconnect } = followHost(await availablePort());
+    try {
+      await plugin(instance.bb);
+      timeline.rows = [conversationRow("before", "Before", 1)];
+      timeline.maxSeq = 1;
+      const share = await start(instance, "thr_follow_overlap");
+      const { cookie } = await inviteCookie(instance, share, "viewer");
+      expect((await fetch(`${share.localUrl}api/state`, { headers: { cookie } })).status).toBe(200);
+      disconnect();
+      // BB answers slowly. A second poll arrives while the first one waits.
+      let release = () => {};
+      timeline.hold = new Promise((resolve) => { release = resolve; });
+      const before = reads()[1]!;
+      const polls = [0, 1].map(() => fetch(`${share.localUrl}api/state`, { headers: { cookie } }));
+      await vi.waitFor(() => expect(reads()[1]).toBe(before + 1));
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      timeline.hold = null;
+      release();
+      for (const poll of await Promise.all(polls)) expect(poll.status).toBe(200);
+      expect(reads()[1]).toBe(before + 1);
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
   it("shows the access code once, never lists it, and rotates it", async () => {
     const instance = quickHost(await availablePort());
     try {

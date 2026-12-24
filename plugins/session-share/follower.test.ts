@@ -25,6 +25,8 @@ function fakeThread() {
   let afterRecent: (() => void) | null = null;
   let inFlight = 0;
   let maxInFlight = 0;
+  // The signal of every timeline read, in order.
+  const signals: AbortSignal[] = [];
   const source = {
     subscribe(onChange: (change: FollowerChange) => void) {
       calls.subscribe += 1;
@@ -46,8 +48,9 @@ function fakeThread() {
       afterRecent = null;
       return recent;
     },
-    async loadConversation() {
+    async loadConversation(signal?: AbortSignal) {
       calls.loadConversation += 1;
+      if (signal) signals.push(signal);
       order.push("loadConversation");
       if (failLoads > 0) {
         failLoads -= 1;
@@ -57,7 +60,12 @@ function fakeThread() {
       inFlight += 1;
       maxInFlight = Math.max(maxInFlight, inFlight);
       try {
-        if (hold) await hold;
+        // Like a BB request, a held read ends when its signal aborts.
+        if (hold) {
+          await Promise.race([hold, new Promise<never>((_, reject) => {
+            signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+          })]);
+        }
       } finally {
         inFlight -= 1;
       }
@@ -80,6 +88,9 @@ function fakeThread() {
     disconnect: () => notify?.({ changes: [], connected: false, reconnected: false }),
     /** The most timeline reads that were waiting at the same time. */
     maxInFlight: () => maxInFlight,
+    /** Timeline reads that have not ended yet. */
+    inFlight: () => inFlight,
+    signals,
     setConversation(next: Partial<FollowedConversation>) {
       conversation = { ...conversation, ...next };
     },
@@ -712,5 +723,73 @@ describe("thread follower", () => {
     expect(follower.running()).toBe(false);
     expect(thread.calls.unsubscribe).toBe(1);
     follower.stop();
+  });
+
+  it("drops a direct read that started before a reconnect, and never returns its old text", async () => {
+    const thread = fakeThread();
+    thread.setConversation({ messages: [row("old", "assistant", "Old", 1)] });
+    const follower = createFollower(thread.source);
+    await follower.load();
+    thread.disconnect();
+    // Realtime is away, so api/state reads BB directly. BB answers late.
+    const release = thread.holdLoads();
+    const polled = follower.load();
+    await settle();
+    // While BB answers, the history is rewritten and realtime comes back.
+    thread.setConversation({ messages: [row("new", "assistant", "New", 1)] });
+    thread.reconnect();
+    release();
+    expect((await polled).messages.map((message) => message.id)).toEqual(["new"]);
+    follower.stop();
+  });
+
+  it("replaces a row the guests already have when a draft first covers it", async () => {
+    const thread = fakeThread();
+    const asked = thread.append("client/turn/requested", {});
+    thread.setConversation({ messages: [row("question", "user", "Question", asked)] });
+    const follower = createFollower(thread.source);
+    const viewer = guest();
+    follower.join(viewer.listener, null);
+    await settle();
+    const started = thread.append("item/started", { item: { type: "agentMessage", id: "m1", text: "" } });
+    // BB's partial row starts at the next delta. The draft has not reached it, so guests get the row.
+    thread.setConversation({ messages: [row("question", "user", "Question", asked), row("partial", "assistant", "Part", started + 1)], status: "active" });
+    thread.wake(["events-appended", "status-changed"]);
+    await settle();
+    expect((viewer.last()!.data as { messages: Array<{ id: string }> }).messages.map((message) => message.id)).toEqual(["question", "partial"]);
+    // The delta reaches the row. No reload is due, so only a draft would go out.
+    thread.append("item/agentMessage/delta", { itemId: "m1", delta: "Part" });
+    thread.wake();
+    await settle();
+    expect(viewer.last()).toMatchObject({
+      type: "snapshot",
+      data: { messages: [{ id: "question" }], drafts: [{ id: String(started), html: "<p>Part</p>" }] },
+    });
+    expect((viewer.last()!.data as { messages: unknown[] }).messages).toHaveLength(1);
+    follower.stop();
+  });
+
+  it("aborts a BB read at its deadline and on stop, so hung reads never pile up", async () => {
+    const thread = fakeThread();
+    const follower = createFollower(thread.source, { readTimeoutMs: 100 });
+    await follower.load();
+    thread.disconnect();
+    thread.holdLoads();
+    for (let poll = 0; poll < 3; poll += 1) {
+      await expect(follower.load()).rejects.toBeInstanceOf(ReadTimeoutError);
+      await settle();
+      // The timed-out read ended with its signal. None stays in flight.
+      expect(thread.signals.at(-1)!.aborted).toBe(true);
+      expect(thread.inFlight()).toBe(0);
+    }
+    const pending = follower.load();
+    void pending.catch(() => {});
+    await settle();
+    expect(thread.inFlight()).toBe(1);
+    follower.stop();
+    await settle();
+    expect(thread.signals.at(-1)!.aborted).toBe(true);
+    expect(thread.inFlight()).toBe(0);
+    expect(thread.maxInFlight()).toBe(1);
   });
 });

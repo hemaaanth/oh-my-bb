@@ -744,13 +744,15 @@ export default async function plugin(bb: BbPluginApi) {
   async function conversation(
     threadId: string,
     renderMessage: (messageId: string, markdown: string) => Promise<string>,
+    signal: AbortSignal,
   ): Promise<FollowedConversation> {
     const [thread, timeline] = await Promise.all([
-      bb.sdk.threads.get({ threadId }),
+      bb.sdk.threads.get({ threadId, signal }),
       bb.sdk.threads.timeline({
         threadId,
         includeNestedRows: "false",
         segmentLimit: "100",
+        signal,
       }),
     ]);
     const messages = await Promise.all(
@@ -803,13 +805,14 @@ export default async function plugin(bb: BbPluginApi) {
           offConnection();
         };
       },
-      listEvents: async (afterSeq) => toEvents(await bb.sdk.threads.events.list({
-        threadId, afterSeq, limit: 100, types: FOLLOWED_EVENT_TYPES,
+      // Each read passes the follower's signal. It aborts at the deadline and on stop.
+      listEvents: async (afterSeq, signal) => toEvents(await bb.sdk.threads.events.list({
+        threadId, afterSeq, limit: 100, types: FOLLOWED_EVENT_TYPES, signal,
       })),
-      recentEvents: async () => toEvents(await bb.sdk.threads.events.list({
-        threadId, order: "desc", limit: 100, types: FOLLOWED_EVENT_TYPES,
+      recentEvents: async (signal) => toEvents(await bb.sdk.threads.events.list({
+        threadId, order: "desc", limit: 100, types: FOLLOWED_EVENT_TYPES, signal,
       })).reverse(),
-      loadConversation: () => conversation(threadId, renderMessage),
+      loadConversation: (signal) => conversation(threadId, renderMessage, signal),
       render: renderMessage,
     }, { log: (message) => bb.log.warn(`${message} (thread ${threadId})`) });
   }
@@ -1634,17 +1637,23 @@ export default async function plugin(bb: BbPluginApi) {
         ...(follower ? { follow: (listener: FollowerListener, lastEventId: string | null) => follower.join(listener, lastEventId) } : {}),
         getState(participantRef, stillAllowed) {
           const allowed = guestAllowed(stillAllowed);
+          // The conversation read starts when the request arrives, outside the
+          // queue. Overlapping polls share one BB read, and the read deadline
+          // counts from now. It is the follower's copy while it is fresh, else
+          // one direct BB read.
+          const conversationRead = follower && allowed() ? follower.load() : null;
+          void conversationRead?.catch(() => {});
           return serializeGuest(async () => {
             // A request that waited here must not touch a share that ended.
             if (!allowed()) throw new GuestAccessEndedError();
             await syncOwnerNavigation();
-            // The follower's copy while it is fresh, else one direct BB read.
-            // It never waits longer than the read deadline.
             const [latestThread, pinpointRows, conversationState] = await Promise.all([
               previewUrl ? bb.sdk.threads.get({ threadId: input.threadId }) : null,
               loadGuestRows(participantRef, allowed),
-              follower ? follower.load() : { messages: [], maxSeq: 0, status: "" },
+              conversationRead ?? { messages: [], maxSeq: 0, status: "" },
             ]);
+            // Access may have ended while BB answered.
+            if (!allowed()) throw new GuestAccessEndedError();
             const {
               accessCode: _accessCode,
               localUrl: _localUrl,
