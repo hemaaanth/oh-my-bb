@@ -385,9 +385,6 @@ export function createShareStore(database: Database.Database) {
         };
         return session;
       },
-      endShareSessions(shareId) {
-        endShareSessions(shareId);
-      },
       getAttempts(shareId, client) {
         const row = selectAttempts.get(shareId, client) as {
           count: number; resets_at: number;

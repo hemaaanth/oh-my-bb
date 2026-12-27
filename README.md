@@ -52,8 +52,8 @@ as `fx-acp/v0.1.0`.
   Tasks are optional explicit integrations; the base sidebar runs alone.
 - [`plugins/task-workspaces`](plugins/task-workspaces) syncs and manages Akiflow,
   Linear, and GitHub tasks with stable identifiers, linked sources, and attached BB chats.
-- [`plugins/session-share`](plugins/session-share) shares temporary password-protected
-  session viewers through Cloudflare Tunnel. View runs alone; optional Pinpoint
+- [`plugins/session-share`](plugins/session-share) shares temporary session viewers
+  with named guests by one-time invite links through Cloudflare Tunnel. View runs alone; optional Pinpoint
   Review holds guest feedback for owner release.
 - [`plugins/pinpoint`](plugins/pinpoint) turns live-page selections into reviewable
   agent feedback, with screenshots, text edits, and explicit approvals.

@@ -209,8 +209,6 @@ export interface GuestStore {
     listener: Listener;
   }, now: number): { id: string; name: string } | null;
   findSession(by: "token" | "proxy", hash: Buffer, now: number): StoredGuestSession | null;
-  /** Ends every session and counter of the share. */
-  endShareSessions(shareId: string): void;
   getAttempts(shareId: string, client: string): AttemptState | null;
   saveAttempts(shareId: string, client: string, state: AttemptState, now: number): void;
   clearAttempts(shareId: string, client: string): void;

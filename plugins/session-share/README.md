@@ -66,7 +66,7 @@ Guest cookies are HttpOnly, Secure and SameSite=Strict, with `Path=/s/<share-id>
 
 Every guest POST, including redeem, needs an Origin header that matches the request's host. A missing Origin is refused. Guest write APIs also require JSON, a valid guest session, matching share scope and a CSRF header. `x-forwarded-*` headers are ignored. `cf-connecting-ip` is read only on the tunnel listener, where Cloudflare sets it. Each guest address has its own budget of 12 attempts per window. The window is ten minutes. A wrong or spent invite counts against it; an address over budget gets 429. The redeem body is capped at 1 KiB and must arrive within 10 seconds. There is no share-wide lock, because invite secrets cannot be guessed. Attempt counters are stored in the plugin database and survive a restart.
 
-The guest page uses a hash-based Content Security Policy with no `'unsafe-inline'`. The page title names no project or thread before the guest signs in. Guest sessions, attempt counters and screenshot receipts have size caps that evict the oldest entries. At most 100 shares can be live at once. The same limit applies when stored shares are restored; extra stored shares stay saved but do not start.
+The guest page uses a hash-based Content Security Policy with no `'unsafe-inline'`. The page title names no project or thread before the guest signs in. Attempt counters and screenshot receipts have size caps that evict the oldest entries. Guest sessions are not evicted. They end at share expiry, after 30 days, when the guest is removed, or when the share stops. At most 100 shares can be live at once. The same limit applies when stored shares are restored; extra stored shares stay saved but do not start.
 
 ## Ways in
 
