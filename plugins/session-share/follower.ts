@@ -27,7 +27,7 @@ export interface FollowedEvent {
 }
 
 /** A conversation row. The source seq range lets a streaming draft hide a partial row. */
-export interface FollowedMessage extends GuestMessage {
+interface FollowedMessage extends GuestMessage {
   sourceSeqStart: number;
   sourceSeqEnd: number;
 }
@@ -52,7 +52,7 @@ export interface FollowerChange {
  * Each read gets a signal. It aborts when the read passes its deadline or the
  * follower stops, so a hung read does not stay in flight.
  */
-export interface FollowerSource {
+interface FollowerSource {
   subscribe(onChange: (change: FollowerChange) => void): () => void;
   /** Followed events after `afterSeq`, oldest first, one page of at most 100. */
   listEvents(afterSeq: number, signal: AbortSignal): Promise<FollowedEvent[]>;
@@ -62,12 +62,12 @@ export interface FollowerSource {
   render(id: string, markdown: string): Promise<string> | string;
 }
 
-export interface StreamDraft {
+interface StreamDraft {
   id: string;
   html: string;
 }
 
-export interface StreamSnapshot {
+interface StreamSnapshot {
   messages: GuestMessage[];
   drafts: StreamDraft[];
   status: string;
@@ -122,7 +122,7 @@ export const MAX_DRAFT_CHARS = 100_000;
 /** Failed reads in a row before the streams close and the pages poll. */
 export const MAX_RETRIES = 3;
 /** The longest any BB read may take. Then the streams close and the pages poll. */
-export const READ_TIMEOUT_MS = 10_000;
+const READ_TIMEOUT_MS = 10_000;
 
 export class ReadTimeoutError extends Error {
   constructor(ms: number) {
@@ -131,7 +131,7 @@ export class ReadTimeoutError extends Error {
 }
 
 /** Rejects when `promise` takes longer than `ms`. Then `onTimeout` runs. */
-export function withDeadline<T>(promise: Promise<T>, ms: number, onTimeout?: () => void): Promise<T> {
+function withDeadline<T>(promise: Promise<T>, ms: number, onTimeout?: () => void): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const late = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {

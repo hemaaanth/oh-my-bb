@@ -3,7 +3,7 @@ import { z } from "zod";
 
 export const shareModeSchema = z.enum(["view", "review"]);
 export const guestRoleSchema = z.enum(["viewer", "reviewer"]);
-export const shareGuestSchema = z
+const shareGuestSchema = z
   .object({
     id: z.string(),
     name: z.string(),
@@ -11,23 +11,6 @@ export const shareGuestSchema = z
     createdAt: z.number(),
     /** Set once the guest opened the link. Each link works once. */
     redeemedAt: z.number().nullable(),
-    /** True while the guest's page is open now. Kept in memory only. */
-    watching: z.boolean().optional(),
-  })
-  .strict();
-export const auditEventSchema = z.enum([
-  "share_started", "share_stopped", "share_expired", "code_rotated",
-  "invite_created", "joined", "redeem_refused", "guest_removed", "refused", "stop_failed", "start_failed",
-]);
-/** One audit row. It never holds secrets, cookies, invite codes or addresses. */
-export const auditRowSchema = z
-  .object({
-    at: z.number(),
-    shareId: z.string(),
-    guestId: z.string().nullable(),
-    guestName: z.string().nullable(),
-    event: auditEventSchema,
-    reason: z.string(),
   })
   .strict();
 /**
@@ -38,7 +21,7 @@ export const tunnelModeSchema = z.enum(["custom"]);
 /** The guest listener answers this path, so a check through the public URL proves it reached us. */
 export const HEALTH_PATH = "/.session-share/health";
 
-export const shareStatusSchema = z
+const shareStatusSchema = z
   .object({
     id: z.string(),
     threadId: z.string(),
@@ -47,16 +30,10 @@ export const shareStatusSchema = z
     tunnelMode: tunnelModeSchema,
     publicUrl: z.string(),
     localUrl: z.string(),
-    /** New shares use one invite link per guest. Old shares keep their code until v1.0.0. */
-    access: z.enum(["invite", "password"]),
-    /** Present only in the rotate result of an old password share. It is never stored. */
-    accessCode: z.string().optional(),
     previewUrl: z.string().nullable(),
     ready: z.boolean(),
     startedAt: z.number(),
     expiresAt: z.number().nullable(),
-    /** Set while the link is locked after too many wrong codes. */
-    lockedUntil: z.number().nullable(),
   })
   .strict();
 
@@ -109,16 +86,7 @@ export const rpcContract = defineRpcContract({
   },
   list: {
     input: z.null(),
-    output: z.object({
-      shares: z.array(shareStatusSchema),
-      /** Present while old plaintext codes may still be on disk. */
-      scrubPending: z.boolean().optional(),
-    }),
-  },
-  rotate: {
-    input: z.object({ shareId: z.string() }).strict(),
-    /** Set when Pinpoint did not confirm the cut-off of the old guests. */
-    output: z.object({ share: shareStatusSchema, warning: z.string().optional() }),
+    output: z.object({ shares: z.array(shareStatusSchema) }),
   },
   addGuest: {
     input: z
@@ -133,21 +101,12 @@ export const rpcContract = defineRpcContract({
   },
   guests: {
     input: z.object({ shareId: z.string() }).strict(),
-    output: z.object({
-      guests: z.array(shareGuestSchema),
-      /** Old password shares only: code guests whose page is open now. */
-      watchingWithCode: z.number().int(),
-    }),
+    output: z.object({ guests: z.array(shareGuestSchema) }),
   },
   removeGuest: {
     input: z.object({ shareId: z.string(), guestId: z.string() }).strict(),
     /** Set when access is closed but Pinpoint did not confirm the cut-off. */
     output: z.object({ removed: z.boolean(), warning: z.string().optional() }),
-  },
-  audit: {
-    input: z.object({ threadId: z.string() }).strict(),
-    /** Newest first, across every share of the thread. */
-    output: z.object({ rows: z.array(auditRowSchema) }),
   },
   revoke: {
     input: z.object({ shareId: z.string() }).strict(),
@@ -166,4 +125,3 @@ export type TunnelMode = z.infer<typeof tunnelModeSchema>;
 export type ShareStatus = z.infer<typeof shareStatusSchema>;
 export type ShareGuestStatus = z.infer<typeof shareGuestSchema>;
 export type PendingStart = z.infer<typeof pendingStartSchema>;
-export type AuditRowStatus = z.infer<typeof auditRowSchema>;

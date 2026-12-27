@@ -10,7 +10,6 @@ import {
   type ShareMode,
   type ShareStatus,
 } from "./contract.js";
-import { AUDIT_EVENT_LABELS } from "./audit-labels.js";
 import type { GuestRole } from "./guest-role.js";
 import {
   bbLocalPorts,
@@ -25,7 +24,6 @@ import {
   createGuestServer,
   GuestAccessEndedError,
   type StillAllowed,
-  hashAccessCode,
   hashSecret,
   type GuestMessage,
   type GuestNavigation,
@@ -33,7 +31,6 @@ import {
   type GuestProxyRequest,
   type GuestProxyResponse,
 } from "./guest-server.js";
-import { generateAccessCode } from "./access-code.js";
 import { executableAvailable } from "./executable.js";
 import { hostContract } from "./host-contract.js";
 import {
@@ -44,10 +41,6 @@ import { createFollower, FOLLOWED_EVENT_TYPES, type FollowedConversation, type F
 import {
   SHARE_MIGRATIONS,
   createShareStore,
-  discardFreedPlaintext,
-  scrubPending,
-  type AuditEvent,
-  type AuditRow,
   type PersistentShare,
   type ShareGuest,
 } from "./share-store.js";
@@ -177,11 +170,6 @@ function parsePort(value: string): number {
   return port;
 }
 
-export function formatAuditRow(row: AuditRow): string {
-  const guest = row.guestName ? ` · ${row.guestName}${row.guestId ? ` (${row.guestId})` : ""}` : "";
-  return `${new Date(row.at).toISOString()}  ${AUDIT_EVENT_LABELS[row.event]}${guest}${row.reason ? ` · ${row.reason}` : ""}  [${row.shareId}]`;
-}
-
 function threadTitle(thread: {
   title?: string | null;
   titleFallback?: string | null;
@@ -214,7 +202,7 @@ function normalizeTunnelConfiguration(configuration: {
   };
 }
 
-export const SETUP_PAGE = "/plugins/session-share/setup";
+const SETUP_PAGE = "/plugins/session-share/setup";
 
 /** True when the custom hostname or tunnel token is missing. There is no other way in. */
 function setupMissing(configuration: TunnelConfiguration): boolean {
@@ -325,8 +313,6 @@ export async function retryPreviewHostBusy<T>(
 
 // shortcut: a fixed cap on live shares; make it a setting if owners need more.
 const MAX_LIVE_SHARES = 100;
-const SCRUB_RETRY_FIRST_MS = 1_000;
-const SCRUB_RETRY_MAX_MS = 5 * 60_000;
 const DELETE_RETRY_FIRST_MS = 1_000;
 const DELETE_RETRY_MAX_MS = 5 * 60_000;
 const REVOKE_MARKER_PREFIX = "revoked-share:";
@@ -376,28 +362,6 @@ export default async function plugin(bb: BbPluginApi) {
   const database = bb.storage.database();
   bb.storage.migrate(database, [...SHARE_MIGRATIONS]);
   const shareStore = createShareStore(database);
-  // Remove old plaintext codes from disk. A busy database is retried with
-  // backoff while the runtime runs; settings show the pending state.
-  let scrubTimer: NodeJS.Timeout | null = null;
-  const scrubOldCodes = (attempt: number): void => {
-    scrubTimer = null;
-    let done = false;
-    try {
-      done = discardFreedPlaintext(database);
-    } catch (error) {
-      bb.log.warn(`could not remove old access codes from disk: ${String(error)}`);
-    }
-    if (done) {
-      if (attempt > 0) bb.log.info("removed old access codes from disk");
-      return;
-    }
-    if (attempt === 0) bb.log.warn("old access codes are still on disk; retrying while the database is busy");
-    const wait = Math.min(SCRUB_RETRY_MAX_MS, SCRUB_RETRY_FIRST_MS * 2 ** attempt);
-    scrubTimer = setTimeout(() => scrubOldCodes(attempt + 1), wait);
-    scrubTimer.unref?.();
-  };
-  scrubOldCodes(0);
-
   // ---- Revokes ---------------------------------------------------------------
   // One queue for what a stop leaves behind: the stored row and the Pinpoint
   // pass. Access is already closed when an entry is added. Each entry is also
@@ -754,7 +718,7 @@ export default async function plugin(bb: BbPluginApi) {
   const tunnelState: TunnelState = { handle: null, host: null, ready: false, retryCount: 0 };
   /** Aborts a recovery start that is still connecting when the last share stops. */
   let recovery: AbortController | null = null;
-  // Owner actions (start, revoke, rotate, restore) share one queue. Guest
+  // Owner actions (start, revoke, restore) share one queue. Guest
   // requests use a queue per share, so a busy guest never delays a revoke.
   const serialize = createQueue();
 
@@ -945,25 +909,9 @@ export default async function plugin(bb: BbPluginApi) {
       healthHost: () => tunnelState.host,
       log: (message) => bb.log.warn(message),
       store: shareStore,
-      onLockout: (shareId, lockedUntil) => {
-        const share = shares.get(shareId);
-        if (!share) return;
-        share.status.lockedUntil = lockedUntil;
-        // Lockout stops guessing only. Guests already signed in keep access.
-        bb.log.warn(`shared session ${shareId} locked after repeated wrong access codes`);
-        bb.realtime.publish("session-share", {
-          shareId,
-          threadId: share.status.threadId,
-          state: "locked",
-        });
-      },
-      onAudit: (shareId, entry) => {
+      onJoined: (shareId) => {
         const threadId = shares.get(shareId)?.status.threadId;
-        if (!threadId) return;
-        writeAudit(shareId, threadId, entry.event, entry);
-        if (entry.event === "joined") {
-          bb.realtime.publish("session-share", { shareId, threadId, state: "guest-joined" });
-        }
+        if (threadId) bb.realtime.publish("session-share", { shareId, threadId, state: "guest-joined" });
       },
     });
     return guestServer;
@@ -1126,8 +1074,6 @@ export default async function plugin(bb: BbPluginApi) {
       : "";
     const entry = queueRevoke(shareId, reviewRef, rowGone);
     bb.log.info(`stopped shared session ${shareId}: ${reason}`);
-    writeAudit(shareId, threadId, reason.startsWith("expired") ? "share_expired" : "share_stopped", { reason });
-    pruneAudit();
     bb.realtime.publish("session-share", {
       shareId,
       threadId,
@@ -1182,31 +1128,6 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
 
-  /** Append an audit row. A failed write is logged; it never blocks the action. */
-  function writeAudit(
-    shareId: string,
-    threadId: string,
-    event: AuditEvent,
-    detail: { guestId?: string | null; guestName?: string | null; reason?: string } = {},
-  ): void {
-    try {
-      shareStore.appendAudit({
-        at: Date.now(), shareId, threadId, event,
-        guestId: detail.guestId ?? null, guestName: detail.guestName ?? null, reason: detail.reason ?? "",
-      });
-    } catch (error) {
-      bb.log.warn(`could not write a Session Share audit row: ${String(error)}`);
-    }
-  }
-
-  function pruneAudit(): void {
-    try {
-      shareStore.pruneAudit();
-    } catch (error) {
-      bb.log.warn(`could not prune the Session Share audit log: ${String(error)}`);
-    }
-  }
-
   function armExpiry(shareId: string, expiresAt: number): NodeJS.Timeout {
     const timer = setTimeout(() => {
       // A timer callback must never throw.
@@ -1242,12 +1163,10 @@ export default async function plugin(bb: BbPluginApi) {
       tunnelMode: share.tunnelMode,
       publicUrl: "",
       localUrl: "",
-      access: share.accessCredentials ? "password" : "invite",
       previewUrl: share.previewUrl,
       ready: false,
       startedAt: share.startedAt,
       expiresAt: share.expiresAt,
-      lockedUntil: null,
     };
   }
 
@@ -1260,8 +1179,12 @@ export default async function plugin(bb: BbPluginApi) {
     return !tunnelModeSchema.safeParse(share.tunnelMode).success;
   }
 
+  /**
+   * Access codes were removed in 0.11.0. An old password share is never
+   * shown, restored or given guests. Reconcile revokes it on load.
+   */
   function persistentShareIsCurrent(share: PersistentShare): boolean {
-    return !removedWayIn(share) && (share.expiresAt === null || share.expiresAt > Date.now());
+    return !removedWayIn(share) && !share.passwordShare && (share.expiresAt === null || share.expiresAt > Date.now());
   }
 
   function currentThreadShare(threadId: string): ShareStatus | null {
@@ -1374,9 +1297,6 @@ export default async function plugin(bb: BbPluginApi) {
         : input.durationMinutes === 0
           ? null
           : startedAt + input.durationMinutes * 60_000;
-      // New shares use invite links only. An old restored share keeps its
-      // stored code hash until v1.0.0. Its code is never shown again.
-      const accessCredentials = restored?.accessCredentials ?? null;
       const path = sharePath(shareId);
       const status: ShareStatus = {
         id: shareId,
@@ -1386,13 +1306,11 @@ export default async function plugin(bb: BbPluginApi) {
         tunnelMode: "custom",
         publicUrl: `${tunnel.publicUrl}${path}`,
         localUrl: `${server.localUrl}${path}`,
-        access: accessCredentials ? "password" : "invite",
         previewUrl,
         // Set from the tunnel when the share is registered, after every wait.
         ready: false,
         startedAt,
         expiresAt,
-        lockedUntil: null,
       };
       const serializeGuest = createQueue();
       // The owner's Pinpoint panel position. Every guest follows it until the
@@ -1402,9 +1320,8 @@ export default async function plugin(bb: BbPluginApi) {
         : null;
       // One counter for owner and guest moves, so the newest move wins.
       let navigationRevision = 0;
-      // Each guest session's own position. Rotate, revoke and expiry start a
-      // new epoch and clear every position. A lockout does not: it stops
-      // guessing only.
+      // Each guest session's own position. Revoke and expiry start a new
+      // epoch and clear every position.
       const guestNavigation = new Map<string, GuestNavigation>();
       let guestEpoch = 0;
       const navigationFor = (participantRef: string): GuestNavigation | null => {
@@ -1464,8 +1381,8 @@ export default async function plugin(bb: BbPluginApi) {
           return false;
         }
       };
-      // A guest call is allowed while its session holds and no rotate, lock
-      // or revoke started a new guest epoch since the call arrived.
+      // A guest call is allowed while its session holds and no revoke
+      // started a new guest epoch since the call arrived.
       const guestAllowed = (stillAllowed: StillAllowed): StillAllowed => {
         const epoch = guestEpoch;
         return () => epoch === guestEpoch && stillAllowed();
@@ -1495,7 +1412,7 @@ export default async function plugin(bb: BbPluginApi) {
           assertGuestAllowed(allowed);
           const fresh = await passAfterRefusal(pass);
           if (fresh === pass) throw error;
-          // A rotate or revoke may land while the pass renews.
+          // A revoke may land while the pass renews.
           assertGuestAllowed(allowed);
           return call(fresh);
         }
@@ -1545,7 +1462,7 @@ export default async function plugin(bb: BbPluginApi) {
         if (!previewUrl || !navigation) throw new Error("This share has no live Pinpoint capture.");
         assertGuestAllowed(allowed);
         const pass = await currentPass();
-        // A revoke or rotate may land while the pass renews.
+        // A revoke may land while the pass renews.
         assertGuestAllowed(allowed);
         const url = new URL(navigation.url);
         url.hash = "";
@@ -1580,7 +1497,6 @@ export default async function plugin(bb: BbPluginApi) {
         id: shareId,
         wayIn: "custom",
         publicHost: () => new URL(status.publicUrl).host,
-        accessCredentials,
         expiresAt,
         reviewEnabled: input.mode === "review",
         previewUrl,
@@ -1605,12 +1521,7 @@ export default async function plugin(bb: BbPluginApi) {
             ]);
             // Access may have ended while BB answered.
             if (!allowed()) throw new GuestAccessEndedError();
-            const {
-              accessCode: _accessCode,
-              localUrl: _localUrl,
-              lockedUntil: _lockedUntil,
-              ...publicShare
-            } = status;
+            const { localUrl: _localUrl, ...publicShare } = status;
             const ownError = proxyErrors.get(participantRef);
             if (ownError && ownError.expiresAt > 0 && Date.now() >= ownError.expiresAt) {
               proxyErrors.delete(participantRef);
@@ -1759,7 +1670,7 @@ export default async function plugin(bb: BbPluginApi) {
                   throw new Error("The Pinpoint target host is unavailable.");
                 }
                 // The result belongs to the guest and epoch that asked.
-                // A request that outlives a rotate writes nothing.
+                // A request that outlives a revoke writes nothing.
                 const epoch = guestEpoch;
                 const participantRef = request.participantRef;
                 const owns = () => epoch === guestEpoch && request.stillAllowed();
@@ -1790,8 +1701,6 @@ export default async function plugin(bb: BbPluginApi) {
           : {}),
       });
       shareAdded = true;
-      // A lock from before a restart still holds. Show it.
-      status.lockedUntil = server.lockedUntil(shareId);
       assertStillStored();
       shareStore.save({
         id: shareId,
@@ -1800,7 +1709,7 @@ export default async function plugin(bb: BbPluginApi) {
         mode: input.mode,
         tunnelMode: "custom",
         publicUrl: status.publicUrl,
-        accessCredentials,
+        passwordShare: false,
         previewUrl,
         startedAt,
         expiresAt,
@@ -1826,12 +1735,6 @@ export default async function plugin(bb: BbPluginApi) {
         follower,
       });
       shareIdByThread.set(input.threadId, shareId);
-      if (!restored) {
-        writeAudit(shareId, input.threadId, "share_started", {
-          reason: `${input.mode} · ${expiresAt === null ? "until revoked" : `${input.durationMinutes} min`}`,
-        });
-      }
-      pruneAudit();
       bb.log.info(`sharing thread ${status.threadId}`);
       bb.realtime.publish("session-share", {
         shareId,
@@ -1855,7 +1758,6 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
 
-  /** Fail fast, before the owner is asked, when setup is missing. No silent fallback. */
   /** Fail fast before the owner is asked. A missing cloudflared fails at spawn. */
   async function assertSetup(): Promise<void> {
     if (setupMissing(normalizeTunnelConfiguration(await settings.get()))) throw new Error(SETUP_MISSING_ERROR);
@@ -1886,41 +1788,6 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
 
-  async function rotateShareCode(shareId: string): Promise<{ share: ShareStatus; warning?: string }> {
-    const active = shares.get(shareId);
-    if (!active || !guestServer) {
-      throw new Error("This share is not live. Start a new share to get a code.");
-    }
-    if (active.status.access !== "password") {
-      throw new Error("This share uses personal invite links. Add a guest instead.");
-    }
-    const server = guestServer;
-    const accessCode = generateAccessCode();
-    const credentials = await hashAccessCode(accessCode);
-    if (shares.get(shareId) !== active || guestServer !== server) {
-      throw new Error("This share is not live. Start a new share to get a code.");
-    }
-    // Save first. If the save fails, the old code keeps working everywhere.
-    shareStore.updateCredentials(shareId, credentials);
-    if (!server.replaceAccessCredentials(shareId, credentials)) {
-      throw new Error("This share is not live. Start a new share to get a code.");
-    }
-    active.status.lockedUntil = null;
-    active.endGuestActions();
-    bb.log.info(`rotated the access code for shared session ${shareId}`);
-    writeAudit(shareId, active.status.threadId, "code_rotated");
-    bb.realtime.publish("session-share", {
-      shareId,
-      threadId: active.status.threadId,
-      state: "rotated",
-    });
-    // Calls the old guests already sent to Pinpoint carry the old pass.
-    const cutOff = await active.cutOffGuests();
-    // Built after the wait, so a tunnel exit during it hides the link.
-    const share = { ...ownerShare(active.status), accessCode };
-    return cutOff ? { share } : { share, warning: CUT_OFF_NOT_CONFIRMED_WARNING };
-  }
-
   /**
    * Add a named guest and return its one-time link. The secret is in the
    * URL fragment, so it never reaches a server log. Only its hash is stored.
@@ -1932,11 +1799,6 @@ export default async function plugin(bb: BbPluginApi) {
     const stored = storedShare(input.shareId);
     if (!stored || !persistentShareIsCurrent(stored)) {
       throw new Error("This share is not live. Start a new share first.");
-    }
-    // Old access-code shares keep their code only. A rotate there would end
-    // a named guest's session for good, because its link is already spent.
-    if (stored.accessCredentials) {
-      throw new Error("This share uses an access code. Start a new share to add named guests.");
     }
     // No invite link while preparing. It would name a link that does not answer yet.
     if (!persistentShareStatus(stored).ready) {
@@ -1954,11 +1816,6 @@ export default async function plugin(bb: BbPluginApi) {
     shareStore.addGuest({ ...guest, shareId: input.shareId, inviteHash: hashSecret(secret) });
     const { publicUrl } = persistentShareStatus(stored);
     bb.log.info(`added guest ${guest.id} to shared session ${input.shareId}`);
-    writeAudit(input.shareId, stored.threadId, "invite_created", {
-      guestId: guest.id,
-      guestName: guest.name,
-      reason: guest.role,
-    });
     return { guest, link: `${publicUrl}#invite=${secret}` };
   }
 
@@ -1977,7 +1834,6 @@ export default async function plugin(bb: BbPluginApi) {
     const active = shares.get(input.shareId);
     active?.forgetGuest(guest.id);
     bb.log.info(`removed guest ${guest.id} from shared session ${input.shareId}`);
-    writeAudit(input.shareId, stored.threadId, "guest_removed", { guestId: guest.id, guestName: guest.name, reason: "removed by owner" });
     bb.realtime.publish("session-share", { shareId: input.shareId, threadId: stored.threadId, state: "guest-removed" });
     // A review that is not restored yet cannot renew its pass, so this
     // cannot confirm that Pinpoint ended a call the guest already sent.
@@ -1985,15 +1841,8 @@ export default async function plugin(bb: BbPluginApi) {
     return confirmed ? { removed: true } : { removed: true, warning: CUT_OFF_NOT_CONFIRMED_WARNING };
   }
 
-  function listGuests(shareId: string): Array<ShareGuest & { watching: boolean }> {
-    if (!storedShare(shareId)) return [];
-    const watching = new Set(guestServer?.watching(shareId).map((guest) => guest.guestId) ?? []);
-    return shareStore.listGuests(shareId).map((guest) => ({ ...guest, watching: watching.has(guest.id) }));
-  }
-
-  /** Old password guests whose page is open now. */
-  function watchingWithCode(shareId: string): number {
-    return guestServer?.watching(shareId).filter((guest) => guest.guestId === null).length ?? 0;
+  function listGuests(shareId: string): ShareGuest[] {
+    return storedShare(shareId) ? shareStore.listGuests(shareId) : [];
   }
 
   /** Find a guest of the share by id, or by name when the name is unique. */
@@ -2090,25 +1939,16 @@ export default async function plugin(bb: BbPluginApi) {
       return { cancelled: supersedePending(threadId) };
     },
     list() {
-      return {
-        shares: listKnownShares(),
-        ...(scrubPending(database) ? { scrubPending: true } : {}),
-      };
-    },
-    rotate({ shareId }) {
-      return serialize(() => rotateShareCode(shareId));
+      return { shares: listKnownShares() };
     },
     addGuest(input) {
       return addGuest(input);
     },
     guests({ shareId }) {
-      return { guests: listGuests(shareId), watchingWithCode: watchingWithCode(shareId) };
+      return { guests: listGuests(shareId) };
     },
     removeGuest(input) {
       return removeGuest(input);
-    },
-    audit({ threadId }) {
-      return { rows: shareStore.listAudit(threadId) };
     },
     // Revokes skip the owner queue. See stopShare.
     revoke({ shareId }) {
@@ -2144,28 +1984,20 @@ export default async function plugin(bb: BbPluginApi) {
     return shares.get(shareId)?.status.ready === true;
   }
 
-  function describeShare(share: ShareStatus, guests: Array<ShareGuest & { watching?: boolean }> = []): string {
+  function describeShare(share: ShareStatus, guests: ShareGuest[] = []): string {
     const expiry =
       share.expiresAt === null
         ? "until revoked"
         : `expires in ~${Math.max(0, Math.round((share.expiresAt - Date.now()) / 60_000))} min`;
-    const locked =
-      share.lockedUntil && share.lockedUntil > Date.now()
-        ? ["  Locked after too many wrong codes. Rotate the code to unlock."]
-        : [];
     return [
       `"${share.title}" (${share.mode})`,
       // No link while preparing: a browser that opens it too early can cache a miss.
-      share.ready ? `  URL:  ${share.publicUrl}` : "  URL:  shown once the share is Ready.",
-      ...(share.access === "invite"
-        ? ["  Access: one personal invite link per guest. Run `bb session-share guest --name <name>` to add one."]
-        : [share.accessCode
-          ? `  Code: ${share.accessCode}  (shown once; it is not stored)`
-          : "  Code: hidden. Run `bb session-share rotate` for a new one."]),
-      ...locked,
+      share.ready
+        ? "  Access: one personal invite link per guest. Run `bb session-share guest --name <name>` to add one."
+        : "  Access: add guests once the share is Ready.",
       `  ${share.ready ? "Ready" : "Preparing…"} · ${expiry}`,
       ...guests.map((guest) =>
-        `  Guest: ${guest.name} (${guest.role}) · ${guest.redeemedAt ? "joined" : "link not opened yet"}${guest.watching ? " · watching now" : ""} · ${guest.id}`),
+        `  Guest: ${guest.name} (${guest.role}) · ${guest.redeemedAt ? "joined" : "link not opened yet"} · ${guest.id}`),
     ].join("\n");
   }
 
@@ -2175,21 +2007,15 @@ export default async function plugin(bb: BbPluginApi) {
     commands: [
       {
         name: "start",
-        summary: "Start a share for a thread; waits for Ready, then prints its public URL. Add guests to get links.",
+        summary: "Start a share for a thread and wait for Ready. Then add guests to get links.",
         usage: "bb session-share start [<thread-id>] [--minutes N|0] [--mode view|review]",
       },
-      { name: "list", summary: "List stored shares with their URLs.", usage: "bb session-share list" },
+      { name: "list", summary: "List stored shares.", usage: "bb session-share list" },
       { name: "status", summary: "Show the stored share for a thread and its guests.", usage: "bb session-share status [<thread-id>]" },
       {
         name: "guest",
         summary: "Add a named guest and print its one-time link, or `guest remove` one guest; its sessions, preview and unused link end at once.",
         usage: "bb session-share guest [<thread-id>] --name <name> [--role viewer|reviewer] | bb session-share guest remove [<thread-id>] <guest-id-or-name>",
-      },
-      { name: "audit", summary: "Show the audit log of a thread's shares, newest first.", usage: "bb session-share audit [<thread-id>]" },
-      {
-        name: "rotate",
-        summary: "Old password shares only: replace the access code; prints it once and signs out its guests.",
-        usage: "bb session-share rotate [<thread-id>]",
       },
       { name: "stop", summary: "Revoke the stored share for a thread.", usage: "bb session-share stop [<thread-id>]" },
     ],
@@ -2216,13 +2042,10 @@ export default async function plugin(bb: BbPluginApi) {
         "  bb session-share status [<thread-id>]",
         "  bb session-share guest [<thread-id>] --name <name> [--role viewer|reviewer]",
         "  bb session-share guest remove [<thread-id>] <guest-id-or-name>",
-        "  bb session-share audit [<thread-id>]",
-        "  bb session-share rotate [<thread-id>]",
         "  bb session-share stop [<thread-id>]",
         "",
         "Thread id defaults to the current thread. Duration is 15–525600 minutes, or 0 for until revoked (default 60).",
         "Each guest link works once and is shown once. Only its hash is stored. Role defaults to viewer.",
-        "Old password shares keep their code until v1.0.0; rotate shows a new code once.",
         "Every start is public and waits for the owner to approve in the thread.",
         `Sharing needs your Cloudflare custom hostname and tunnel token. Setup guide: ${SETUP_PAGE}`,
       ].join("\n");
@@ -2259,7 +2082,7 @@ export default async function plugin(bb: BbPluginApi) {
               return {
                 exitCode: 1,
                 stdout: `Share started.\n${describeShare(shares.get(share.id)?.status ?? share)}`,
-                stderr: `The link did not answer within ${CLI_READY_WAIT_MS / 1_000} seconds. It keeps checking. Run \`bb session-share status\` to get the link once it is Ready.`,
+                stderr: `The link did not answer within ${CLI_READY_WAIT_MS / 1_000} seconds. It keeps checking. Run \`bb session-share status\` to see when it is Ready, then add guests.`,
               };
             }
             return { exitCode: 0, stdout: `Share started.\n${describeShare(shares.get(share.id)!.status)}` };
@@ -2299,12 +2122,6 @@ export default async function plugin(bb: BbPluginApi) {
           const stdout = `Guest removed: ${guest.name}. Their sessions, preview and link no longer work.`;
           return result.warning ? { exitCode: 1, stdout, stderr: result.warning } : { exitCode: 0, stdout };
         }
-        if (command === "audit") {
-          const threadId = positionals[0] ?? ctx.threadId;
-          if (!threadId) return { exitCode: 1, stderr: "No thread id." };
-          const rows = shareStore.listAudit(threadId);
-          return { exitCode: 0, stdout: rows.length ? rows.map(formatAuditRow).join("\n") : "No audit rows for that thread." };
-        }
         if (command === "guest") {
           if ("login" in flags) return { exitCode: 2, stderr: "--login was removed in 0.8.0. Use --name to make an invite link.\n" };
           const threadId = positionals[0] ?? ctx.threadId;
@@ -2319,18 +2136,6 @@ export default async function plugin(bb: BbPluginApi) {
           return {
             exitCode: 0,
             stdout: `Guest added: ${guest.name} (${guest.role})\n  Link: ${link}\n  The link works once and is shown once. Send it only to ${guest.name}.`,
-          };
-        }
-        if (command === "rotate") {
-          const threadId = positionals[0] ?? ctx.threadId;
-          if (!threadId) return { exitCode: 1, stderr: "No thread id." };
-          const shareId = shareIdForThread(threadId);
-          if (!shareId) return { exitCode: 1, stderr: "No stored share for that thread." };
-          const { share, warning } = await serialize(() => rotateShareCode(shareId));
-          return {
-            exitCode: warning ? 1 : 0,
-            stdout: `Access code rotated. Guests must use the new code.\n${describeShare(share)}`,
-            ...(warning ? { stderr: warning } : {}),
           };
         }
         if (command === "stop") {
@@ -2356,6 +2161,11 @@ export default async function plugin(bb: BbPluginApi) {
         const removed = String(persisted.tunnelMode) === "quick" ? "Cloudflare quick tunnel" : "Tailscale way in";
         bb.log.warn(`revoking shared session ${persisted.id}: its ${removed} was removed`);
         stopShare(persisted.id, `${removed} removed`);
+        continue;
+      }
+      if (persisted.passwordShare) {
+        bb.log.warn(`revoking shared session ${persisted.id}: access codes were removed`);
+        stopShare(persisted.id, "access codes removed");
         continue;
       }
       if (persisted.expiresAt !== null && persisted.expiresAt <= now) {
@@ -2397,7 +2207,6 @@ export default async function plugin(bb: BbPluginApi) {
   });
 
   bb.onDispose(async () => {
-    if (scrubTimer) clearTimeout(scrubTimer);
     disposed = true;
     for (const pending of pendingStarts.values()) pending.controller.abort();
     pendingStarts.clear();

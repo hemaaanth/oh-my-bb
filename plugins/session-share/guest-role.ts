@@ -1,4 +1,4 @@
-/** A named guest's role. A password guest (old shares) counts as a reviewer. */
+/** A named guest's role. */
 export const GUEST_ROLES = ["viewer", "reviewer"] as const;
 export type GuestRole = (typeof GUEST_ROLES)[number];
 
