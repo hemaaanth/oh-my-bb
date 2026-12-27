@@ -18,33 +18,26 @@ interface StartTunnelOptions {
   cloudflaredPath: string;
   customHostname: string;
   tunnelToken: string;
-  /** The guest listener's own ID. Ready only when the health path returns it. */
-  listenerId: string;
+  /** Consumes a nonce the guest listener received. Ready needs this to be true. */
+  heardNonce(nonce: string): boolean;
   log(message: string): void;
   /** Stops a start that is still connecting, for example when the last share stops. */
   signal?: AbortSignal;
   /** One readiness try. True when this listener answered. Tests pass a fake. */
-  checkReachability?(url: string, listenerId: string): Promise<boolean>;
+  checkReachability?(url: string, heardNonce: (nonce: string) => boolean): Promise<boolean>;
 }
 
 /**
  * One HTTPS request through the real hostname to the guest listener's health
- * path. Another connector on the same tunnel answers with another ID.
+ * path, with a fresh nonce. Ready only when this listener itself received that
+ * nonce, so another connector, another origin or a cached reply cannot pass.
  */
-export async function checkPublicUrl(url: string, listenerId: string): Promise<boolean> {
-  // The ID stops another connector. The fresh nonce stops a cached answer.
+export async function checkPublicUrl(url: string, heardNonce: (nonce: string) => boolean): Promise<boolean> {
   const nonce = randomBytes(16).toString("hex");
-  try {
-    const response = await fetch(`${url}${HEALTH_PATH}?nonce=${nonce}`, {
-      cache: "no-store",
-      redirect: "manual",
-      signal: AbortSignal.timeout(5_000),
-    });
-    const body = await response.json() as { id?: unknown; nonce?: unknown } | null;
-    return response.status === 200 && body?.id === listenerId && body?.nonce === nonce;
-  } catch {
-    return false;
-  }
+  const answered = await fetch(`${url}${HEALTH_PATH}?nonce=${nonce}`, { cache: "no-store", redirect: "manual", signal: AbortSignal.timeout(5_000) })
+    .then(async (response) => { await response.body?.cancel(); return response.ok; }).catch(() => false);
+  // Consumed even when the request failed, so each nonce counts once.
+  return heardNonce(nonce) && answered;
 }
 
 /**
@@ -148,7 +141,7 @@ export async function startCloudflareTunnel(
   const reachable = (async () => {
     for (let wait = 1_000; !exited(child); wait = Math.min(wait * 2, 10_000)) {
       // A result that arrives after cloudflared exited does not count.
-      if (await check(publicUrl, options.listenerId) && !exited(child)) return;
+      if (await check(publicUrl, options.heardNonce) && !exited(child)) return;
       await Promise.race([delay(wait, undefined, { ref: false }), closed]);
     }
     throw new Error("cloudflared exited before the public URL answered");

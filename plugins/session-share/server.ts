@@ -1015,7 +1015,7 @@ export default async function plugin(bb: BbPluginApi) {
       cloudflaredPath: configuration.cloudflaredPath,
       customHostname: tunnelState.host,
       tunnelToken: configuration.tunnelToken,
-      listenerId: server.listenerId,
+      heardNonce: (nonce) => server.takeHealthNonce(nonce),
       log: (message) => bb.log.info(`[cloudflared] ${message}`),
       signal,
     });

@@ -1298,7 +1298,7 @@ describe("ways in", () => {
     await expect(send(server, "local", "/")).resolves.toMatchObject({ status: expect.any(Number) });
   });
 
-  it("answers the health path with its listener ID for the tunnel hostname only, with or without shares", async () => {
+  it("answers the health path with a constant body for the tunnel hostname only, with or without shares", async () => {
     const { server } = await setup();
     const tunnelHost = await createGuestServer({ port: 0, store: testStore(), log: vi.fn(), healthHost: () => publicHost });
     handles.push(tunnelHost);
@@ -1306,58 +1306,60 @@ describe("ways in", () => {
     // No share is registered here, and the hostname still answers.
     const health = await send(tunnelHost, "custom", HEALTH_PATH);
     expect(health.status).toBe(200);
-    expect(JSON.parse(health.text)).toEqual({ id: tunnelHost.listenerId, nonce: null });
-    expect(tunnelHost.listenerId).toMatch(/^[0-9a-f]{32}$/);
+    expect(JSON.parse(health.text)).toEqual({ ok: true });
     for (const host of ["evil.example", "127.0.0.1:1", `${publicHost}.evil.example`]) {
       expect((await send(tunnelHost, "custom", HEALTH_PATH, { host })).status, host).toBe(421);
     }
     // The local listener never answers it.
-    expect((await send(tunnelHost, "local", HEALTH_PATH)).text).not.toContain(tunnelHost.listenerId);
+    expect((await send(tunnelHost, "local", HEALTH_PATH)).text).not.toContain('"ok"');
     // A live share does not make an unconfigured listener answer.
     expect((await send(server, "custom", HEALTH_PATH)).status).toBe(421);
-    expect(server.listenerId).not.toBe(tunnelHost.listenerId);
   });
 
-  it("the production probe counts Ready only for this listener's ID", async () => {
-    let host: string | null = null;
-    const server = await createGuestServer({ port: 0, store: testStore(), log: vi.fn(), healthHost: () => host });
-    const other = await createGuestServer({ port: 0, store: testStore(), log: vi.fn() });
-    handles.push(server, other);
-    const target = await server.openWayIn("custom");
-    host = new URL(target).host;
-    expect(await checkPublicUrl(target, server.listenerId)).toBe(true);
-    // Another connector's listener has another ID. It is not Ready.
-    expect(await checkPublicUrl(target, other.listenerId)).toBe(false);
-    // Without the configured hostname the listener does not answer.
-    host = null;
-    expect(await checkPublicUrl(target, server.listenerId)).toBe(false);
-  });
-
-  it("the production probe needs its fresh nonce back, so a cached answer is not Ready", async () => {
+  it("the production probe is Ready only when this listener recorded its fresh nonce", async () => {
     let host: string | null = null;
     const server = await createGuestServer({ port: 0, store: testStore(), log: vi.fn(), healthHost: () => host });
     handles.push(server);
     const target = await server.openWayIn("custom");
     host = new URL(target).host;
+    const heard = (nonce: string) => server.takeHealthNonce(nonce);
+    // The real listener is Ready.
+    expect(await checkPublicUrl(target, heard)).toBe(true);
+    // A recorded nonce counts once. Only a 32-hex nonce is recorded.
     const nonce = "a".repeat(32);
     const fresh = await fetch(`${target}${HEALTH_PATH}?nonce=${nonce}`);
     expect(fresh.headers.get("cache-control")).toBe("no-store");
-    const cached = await fresh.text();
-    expect(JSON.parse(cached)).toEqual({ id: server.listenerId, nonce });
-    // Only a 32-hex nonce comes back.
-    expect(await (await fetch(`${target}${HEALTH_PATH}?nonce=%3Cscript%3E`)).json()).toEqual({ id: server.listenerId, nonce: null });
-    // A cache that replays the old answer has the right ID but an old nonce.
-    const replay = createHttpServer((_request, response) => {
+    expect(server.takeHealthNonce(nonce)).toBe(true);
+    expect(server.takeHealthNonce(nonce)).toBe(false);
+    await fetch(`${target}${HEALTH_PATH}?nonce=%3Cscript%3E`);
+    expect(server.takeHealthNonce("<script>")).toBe(false);
+    // Without the configured hostname the listener does not answer.
+    host = null;
+    expect(await checkPublicUrl(target, heard)).toBe(false);
+  });
+
+  it("the production probe is not Ready for another origin that echoes the nonce, or for a cached reply", async () => {
+    const server = await createGuestServer({ port: 0, store: testStore(), log: vi.fn(), healthHost: () => publicHost });
+    handles.push(server);
+    const heard = (nonce: string) => server.takeHealthNonce(nonce);
+    const echo = createHttpServer((request, response) => {
+      const nonce = new URL(request.url ?? "/", "http://x").searchParams.get("nonce");
       response.setHeader("content-type", "application/json");
-      response.end(cached);
+      response.end(JSON.stringify({ nonce }));
     });
-    await new Promise<void>((done) => replay.listen(0, "127.0.0.1", done));
+    // A cache replays an old reply from the real listener without reaching it.
+    const cached = createHttpServer((_request, response) => {
+      response.setHeader("content-type", "application/json");
+      response.end(JSON.stringify({ ok: true }));
+    });
+    await Promise.all([echo, cached].map((origin) => new Promise<void>((done) => origin.listen(0, "127.0.0.1", done))));
     try {
-      const { port } = replay.address() as { port: number };
-      expect(await checkPublicUrl(`http://127.0.0.1:${port}`, server.listenerId)).toBe(false);
-      expect(await checkPublicUrl(target, server.listenerId)).toBe(true);
+      for (const origin of [echo, cached]) {
+        const { port } = origin.address() as { port: number };
+        expect(await checkPublicUrl(`http://127.0.0.1:${port}`, heard)).toBe(false);
+      }
     } finally {
-      await new Promise((done) => replay.close(done));
+      await Promise.all([echo, cached].map((origin) => new Promise((done) => origin.close(done))));
     }
   });
 });

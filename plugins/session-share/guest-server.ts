@@ -345,8 +345,8 @@ interface GuestSession extends StoredGuestSession {
 export interface GuestServerHandle {
   /** Loopback listener for local use. It never trusts tunnel headers. */
   localUrl: string;
-  /** Random per listener start. The health path returns it, so a probe knows it reached this one. */
-  listenerId: string;
+  /** True once for a health nonce this listener received in the last 30 seconds. */
+  takeHealthNonce(nonce: string): boolean;
   /**
    * The open listener of each way in, as `http://127.0.0.1:<port>`. Null
    * while it is closed.
@@ -599,7 +599,7 @@ export async function createGuestServer(
     }
   };
   let localPort = 0;
-  const listenerId = randomBytes(16).toString("hex");
+  const healthNonces = new Map<string, number>();
   let openGraphImage: Promise<Buffer> | null = null;
 
   function publicHosts(): Set<string> {
@@ -799,10 +799,13 @@ export async function createGuestServer(
       // hostname reached this listener, with or without live shares.
       if (listener !== "local" && isPublicRead(request) && url.pathname === HEALTH_PATH) {
         const host = options.healthHost?.()?.toLowerCase();
-        // The probe's fresh nonce comes back, so a cached answer cannot pass.
-        const nonce = /^[0-9a-f]{32}$/.exec(url.searchParams.get("nonce") ?? "")?.[0] ?? null;
-        if (host && request.headers.host?.toLowerCase() === host) sendJson(response, 200, { id: listenerId, nonce });
-        else sendJson(response, 421, { error: "Unknown host." });
+        if (host && request.headers.host?.toLowerCase() === host) {
+          // Record the probe's fresh nonce. Only this listener can confirm it.
+          const nonce = url.searchParams.get("nonce") ?? "";
+          if (/^[0-9a-f]{32}$/.test(nonce)) healthNonces.set(nonce, Date.now());
+          if (healthNonces.size > 64) healthNonces.delete(healthNonces.keys().next().value!);
+          sendJson(response, 200, { ok: true });
+        } else sendJson(response, 421, { error: "Unknown host." });
         return;
       }
       const access = requestAccess(request, listener, localPort, publicHosts());
@@ -1423,7 +1426,10 @@ export async function createGuestServer(
 
   return {
     localUrl: `http://127.0.0.1:${localPort}`,
-    listenerId,
+    takeHealthNonce(nonce) {
+      const receivedAt = healthNonces.get(nonce) ?? 0;
+      return healthNonces.delete(nonce) && Date.now() - receivedAt < 30_000;
+    },
     get wayInTargets() {
       return { custom: open.get("custom")?.target ?? null };
     },

@@ -41,7 +41,7 @@ describe("startCloudflareTunnel", () => {
         cloudflaredPath: executable,
         customHostname: "review.example.com",
         tunnelToken: "secret-tunnel-token",
-        listenerId: "listener-1",
+        heardNonce: () => true,
         log: (message) => logs.push(message),
         checkReachability: async () => true,
       });
@@ -78,7 +78,7 @@ describe("startCloudflareTunnel", () => {
       cloudflaredPath: executable,
       customHostname: "review.example.com",
       tunnelToken: "token",
-      listenerId: "listener-1",
+      heardNonce: () => true,
       log: () => undefined,
       checkReachability: async (url) => {
         checked.push(url);
@@ -106,7 +106,7 @@ describe("startCloudflareTunnel", () => {
       cloudflaredPath: executable,
       customHostname: "review.example.com",
       tunnelToken: "token",
-      listenerId: "listener-1",
+      heardNonce: () => true,
       log: () => undefined,
       checkReachability: async () => { checks += 1; return false; },
     });
@@ -117,20 +117,21 @@ describe("startCloudflareTunnel", () => {
     expect(checks).toBe(1);
   });
 
-  it("passes the listener ID to each check", async () => {
+  it("passes the listener's nonce check to each check", async () => {
     const executable = await fakeCloudflared(connectsAndWaits);
-    const seen: string[] = [];
+    const heardNonce = () => true;
+    const seen: unknown[] = [];
     const tunnel = await startCloudflareTunnel({
       cloudflaredPath: executable,
       customHostname: "review.example.com",
       tunnelToken: "token",
-      listenerId: "listener-1",
+      heardNonce,
       log: () => undefined,
-      checkReachability: async (_url, listenerId) => { seen.push(listenerId); return true; },
+      checkReachability: async (_url, heard) => { seen.push(heard); return true; },
     });
     await tunnel.reachable;
     await tunnel.stop();
-    expect(seen).toEqual(["listener-1"]);
+    expect(seen).toEqual([heardNonce]);
   });
 
   it("is not reachable when cloudflared exits while a check is running", async () => {
@@ -140,7 +141,7 @@ describe("startCloudflareTunnel", () => {
       cloudflaredPath: executable,
       customHostname: "review.example.com",
       tunnelToken: "token",
-      listenerId: "listener-1",
+      heardNonce: () => true,
       log: () => undefined,
       checkReachability: () => answer.promise,
     });
@@ -163,7 +164,7 @@ describe("startCloudflareTunnel", () => {
       cloudflaredPath: executable,
       customHostname: "review.example.com",
       tunnelToken: "token",
-      listenerId: "listener-1",
+      heardNonce: () => true,
       log: (message) => logs.push(message),
       signal: abort.signal,
     });
@@ -180,7 +181,7 @@ describe("startCloudflareTunnel", () => {
       cloudflaredPath: join(tmpdir(), "session-share-executable-does-not-exist"),
       customHostname: "review.example.com",
       tunnelToken: "token",
-      listenerId: "listener-1",
+      heardNonce: () => true,
       log: () => undefined,
       checkReachability: async () => true,
     })).rejects.toThrow("cloudflared was not found");
