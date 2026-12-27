@@ -24,9 +24,9 @@ export function SetupPage() {
         </header>
         <div className="space-y-3">
           <Step label="1. Cloudflare">
-            <p>Install <code>cloudflared</code> on the BB machine. Set its path in Configuration if it is not on PATH. Without it, the dialog shows Cloudflare as not available.</p>
-            <p>Without a custom hostname, Session Share makes a temporary quick-tunnel address. It can change after a restart; the dialog then says so and you must resend links you have not sent yet. For a stable address, add a custom hostname and named tunnel token in Configuration, and route only the viewer port, not BB.</p>
-            <p>Quick and custom tunnels each have their own listener. A share is reachable only through the way in it started with. Cloudflare can read the traffic.</p>
+            <p>Install <code>cloudflared</code> on the BB machine. Set its path in Configuration if it is not on PATH.</p>
+            <p>Create a named Cloudflare tunnel with a public hostname. Route that hostname to the viewer port only, not BB. Add the hostname and the tunnel token in Configuration. Without both, sharing is not available.</p>
+            <p>A link appears once a request through the hostname reaches the viewer. Cloudflare can read the traffic.</p>
           </Step>
 
           <Step label="2. Approve each start">

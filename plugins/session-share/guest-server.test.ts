@@ -1,4 +1,4 @@
-import { request as httpRequest } from "node:http";
+import { createServer as createHttpServer, request as httpRequest } from "node:http";
 import { connect } from "node:net";
 import { z } from "zod";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -13,13 +13,14 @@ import {
   type GuestServerHandle,
   type GuestShareRegistration,
 } from "./guest-server.js";
-import type { ShareStatus } from "./contract.js";
+import { HEALTH_PATH, type ShareStatus } from "./contract.js";
+import { checkPublicUrl } from "./tunnel.js";
 import Database from "better-sqlite3";
 import { SHARE_MIGRATIONS, createShareStore } from "./share-store.js";
 import { PREVIEW_ERROR_HEADERS, PREVIEW_SANDBOX, preparedPreviewSchema } from "./preview-contract.js";
 import { createFollower, type FollowedEvent, type FollowerChange } from "./follower.js";
 
-const tunnelHost = "guest-test.trycloudflare.com";
+const tunnelHost = "guest-test.example.com";
 
 const handles: GuestServerHandle[] = [];
 const guestStateSchema = z.object({
@@ -42,8 +43,8 @@ function shareStatus(
     threadId: `thr_${id}`,
     title: `Shared ${id}`,
     mode,
-    tunnelMode: "quick",
-    publicUrl: `https://example.trycloudflare.com/s/${id}/`,
+    tunnelMode: "custom",
+    publicUrl: `https://${tunnelHost}/s/${id}/`,
     localUrl: `http://127.0.0.1/s/${id}/`,
     previewUrl: mode === "review" ? "http://127.0.0.1:3000/" : null,
     ready: true,
@@ -884,7 +885,7 @@ describe("guest server", () => {
       path: string,
       options: { method?: string; headers?: Record<string, string>; body?: string; listener?: "tunnel" | "local" } = {},
     ): Promise<{ status: number; headers: Record<string, string | string[] | undefined>; text: string }> {
-      const port = Number(new URL(options.listener === "local" ? server.localUrl : server.wayInTargets.quick!).port);
+      const port = Number(new URL(options.listener === "local" ? server.localUrl : server.wayInTargets.custom!).port);
       return new Promise((resolve, reject) => {
         const outgoing = httpRequest(
           { host: "127.0.0.1", port, path, method: options.method ?? "GET", headers: options.headers },
@@ -936,7 +937,7 @@ describe("guest server", () => {
       });
       expect(tunnelPage.text).toContain(`content="https://${tunnelHost}/s/${status.id}/og.png"`);
 
-      const tunnelLoopbackHost = new URL(server.wayInTargets.quick!).host;
+      const tunnelLoopbackHost = new URL(server.wayInTargets.custom!).host;
       for (const host of ["evil.example", "127.0.0.1:1", `${tunnelHost}.evil.example`, tunnelLoopbackHost, localHost]) {
         const wrongHost = await raw(server, `/s/${status.id}/`, { headers: { host } });
         expect(wrongHost.status).toBe(421);
@@ -1096,7 +1097,7 @@ describe("guest server", () => {
     function stalledUnlock(server: GuestServerHandle, shareId: string, clientIp: string) {
       const outgoing = httpRequest({
         host: "127.0.0.1",
-        port: Number(new URL(server.wayInTargets.quick!).port),
+        port: Number(new URL(server.wayInTargets.custom!).port),
         method: "POST",
         path: `/s/${shareId}/api/unlock`,
         headers: {
@@ -1159,7 +1160,7 @@ describe("guest server", () => {
       handles.push(server);
       const first = shareStatus("share_host_first", "view");
       const second = shareStatus("share_host_second", "view");
-      const otherHost = "other-guest.trycloudflare.com";
+      const otherHost = "other-guest.example.com";
       await server.addShare(registration(first));
       await server.addShare({ ...registration(second), publicHost: () => otherHost });
 
@@ -1216,21 +1217,19 @@ describe("guest server", () => {
 
 describe("ways in", () => {
   const publicHost = "share.example.com";
-  type WayIn = "quick" | "custom";
-  const waysIn: WayIn[] = ["quick", "custom"];
 
   /** Send a raw request to one listener with the Host each front sends. */
   function send(
     server: GuestServerHandle,
-    wayIn: WayIn | "local",
+    listener: "custom" | "local",
     path: string,
-    options: { method?: string; headers?: Record<string, string | string[]>; body?: string } = {},
+    options: { headers?: Record<string, string>; host?: string } = {},
   ): Promise<{ status: number; headers: Record<string, string | string[] | undefined>; text: string }> {
-    const target = wayIn === "local" ? server.localUrl : server.wayInTargets[wayIn]!;
-    const host = wayIn === "local" ? new URL(target).host : publicHost;
+    const target = listener === "local" ? server.localUrl : server.wayInTargets.custom!;
+    const host = options.host ?? (listener === "local" ? new URL(target).host : publicHost);
     return new Promise((resolve, reject) => {
       const outgoing = httpRequest(
-        { host: "127.0.0.1", port: Number(new URL(target).port), path, method: options.method ?? "GET", headers: { host, ...options.headers } },
+        { host: "127.0.0.1", port: Number(new URL(target).port), path, headers: { host, ...options.headers } },
         (incoming) => {
           const chunks: Buffer[] = [];
           incoming.on("data", (chunk: Buffer) => chunks.push(chunk));
@@ -1242,7 +1241,7 @@ describe("ways in", () => {
         },
       );
       outgoing.on("error", reject);
-      outgoing.end(options.body);
+      outgoing.end();
     });
   }
 
@@ -1250,77 +1249,118 @@ describe("ways in", () => {
     const store = testStore();
     const server = await createGuestServer({ port: 0, store, log: vi.fn() });
     handles.push(server);
-    const ids = {} as Record<WayIn, string>;
-    for (const wayIn of waysIn) {
-      const status = shareStatus(`share_${wayIn}`, "review");
-      status.access = "invite";
-      status.tunnelMode = wayIn;
-      const { accessCode: _accessCode, ...rest } = registration(status);
-      // Every share uses the same host, so only the way in tells them apart.
-      await server.addShare({ ...rest, publicHost: () => publicHost });
-      ids[wayIn] = status.id;
-    }
-    return { server, store, ids };
-  }
-
-  it("answers a share only on the listener of its own way in", async () => {
-    const { server, ids } = await setup();
-    for (const listener of waysIn) {
-      for (const wayIn of waysIn) {
-        const page = await send(server, listener, `/s/${ids[wayIn]}/`);
-        expect(page.status, `${wayIn} share on the ${listener} listener`).toBe(listener === wayIn ? 200 : 404);
-        const state = await send(server, listener, `/s/${ids[wayIn]}/api/state`);
-        if (listener !== wayIn) expect(state.status).toBe(404);
-      }
-    }
-  });
-
-  it("binds a session to the listener it was made on, loopback included", async () => {
-    const { server, store, ids } = await setup();
-    const listeners = ["local", ...waysIn] as const;
-    for (const wayIn of waysIn) {
-      for (const madeOn of listeners) {
-        const invite = `invite-${wayIn}-${madeOn}-0123456789abcdef0123456789`;
-        store.addGuest({
-          id: `guest-${wayIn}-${madeOn}`, shareId: ids[wayIn], name: "Pat", role: "reviewer",
-          createdAt: 1, redeemedAt: null, inviteHash: hashSecret(invite),
-        });
-        // The cookie token and its hashes, as the server makes them.
-        const token = `token-${wayIn}-${madeOn}-0123456789abcdef`;
-        const proxyHash = hashSecret(hashSecret(`proxy:${token}`).toString("base64url"));
-        expect(store.redeemInvite({
-          shareId: ids[wayIn], inviteHash: hashSecret(invite), tokenHash: hashSecret(token), proxyHash,
-          expiresAt: Date.now() + 60_000, listener: madeOn,
-        }, Date.now())).not.toBeNull();
-        const cookie = `bb_session_share=${token}`;
-        for (const sentOn of listeners) {
-          const label = `${wayIn} share, session made on ${madeOn}, sent on ${sentOn}`;
-          const state = await send(server, sentOn, `/s/${ids[wayIn]}/api/state`, { headers: { cookie } });
-          if (sentOn !== "local" && sentOn !== wayIn) expect(state.status, label).toBe(404);
-          else if (sentOn === madeOn) {
-            expect(state.status, label).toBe(200);
-            expect(state.headers["set-cookie"], label).toBeUndefined();
-          } else expect(state.status, label).toBe(401);
-        }
-      }
-    }
-  });
-
-  it("opens a listener only for a way in in use, and closes it on request", async () => {
-    const server = await createGuestServer({ port: 0, store: testStore(), log: vi.fn() });
-    handles.push(server);
-    expect(server.wayInTargets).toEqual({ quick: null, custom: null });
-    const status = shareStatus("share_lazy", "review");
+    const status = shareStatus("share_custom", "review");
     status.access = "invite";
-    status.tunnelMode = "quick";
     const { accessCode: _accessCode, ...rest } = registration(status);
     await server.addShare({ ...rest, publicHost: () => publicHost });
-    const targets = server.wayInTargets;
-    expect(targets.custom).toBeNull();
-    expect(targets.quick).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
-    await server.closeWayIn("quick");
-    expect(server.wayInTargets.quick).toBeNull();
+    return { server, store, id: status.id };
+  }
+
+  it("binds a session to the listener it was made on, loopback included", async () => {
+    const { server, store, id } = await setup();
+    const listeners = ["local", "custom"] as const;
+    for (const madeOn of listeners) {
+      const invite = `invite-${madeOn}-0123456789abcdef0123456789`;
+      store.addGuest({
+        id: `guest-${madeOn}`, shareId: id, name: "Pat", role: "reviewer",
+        createdAt: 1, redeemedAt: null, inviteHash: hashSecret(invite),
+      });
+      // The cookie token and its hashes, as the server makes them.
+      const token = `token-${madeOn}-0123456789abcdef`;
+      const proxyHash = hashSecret(hashSecret(`proxy:${token}`).toString("base64url"));
+      expect(store.redeemInvite({
+        shareId: id, inviteHash: hashSecret(invite), tokenHash: hashSecret(token), proxyHash,
+        expiresAt: Date.now() + 60_000, listener: madeOn,
+      }, Date.now())).not.toBeNull();
+      const cookie = `bb_session_share=${token}`;
+      for (const sentOn of listeners) {
+        const label = `session made on ${madeOn}, sent on ${sentOn}`;
+        const state = await send(server, sentOn, `/s/${id}/api/state`, { headers: { cookie } });
+        if (sentOn === madeOn) {
+          expect(state.status, label).toBe(200);
+          expect(state.headers["set-cookie"], label).toBeUndefined();
+        } else expect(state.status, label).toBe(401);
+      }
+    }
+  });
+
+  it("opens the tunnel listener only while in use, and closes it on request", async () => {
+    const server = await createGuestServer({ port: 0, store: testStore(), log: vi.fn() });
+    handles.push(server);
+    expect(server.wayInTargets).toEqual({ custom: null });
+    const status = shareStatus("share_lazy", "review");
+    status.access = "invite";
+    const { accessCode: _accessCode, ...rest } = registration(status);
+    await server.addShare({ ...rest, publicHost: () => publicHost });
+    expect(server.wayInTargets.custom).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+    await server.closeWayIn("custom");
+    expect(server.wayInTargets.custom).toBeNull();
     await expect(send(server, "local", "/")).resolves.toMatchObject({ status: expect.any(Number) });
+  });
+
+  it("answers the health path with a constant body for the tunnel hostname only, with or without shares", async () => {
+    const { server } = await setup();
+    const tunnelHost = await createGuestServer({ port: 0, store: testStore(), log: vi.fn(), healthHost: () => publicHost });
+    handles.push(tunnelHost);
+    await tunnelHost.openWayIn("custom");
+    // No share is registered here, and the hostname still answers.
+    const health = await send(tunnelHost, "custom", HEALTH_PATH);
+    expect(health.status).toBe(200);
+    expect(JSON.parse(health.text)).toEqual({ ok: true });
+    for (const host of ["evil.example", "127.0.0.1:1", `${publicHost}.evil.example`]) {
+      expect((await send(tunnelHost, "custom", HEALTH_PATH, { host })).status, host).toBe(421);
+    }
+    // The local listener never answers it.
+    expect((await send(tunnelHost, "local", HEALTH_PATH)).text).not.toContain('"ok"');
+    // A live share does not make an unconfigured listener answer.
+    expect((await send(server, "custom", HEALTH_PATH)).status).toBe(421);
+  });
+
+  it("the production probe is Ready only when this listener recorded its fresh nonce", async () => {
+    let host: string | null = null;
+    const server = await createGuestServer({ port: 0, store: testStore(), log: vi.fn(), healthHost: () => host });
+    handles.push(server);
+    const target = await server.openWayIn("custom");
+    host = new URL(target).host;
+    const heard = (nonce: string) => server.takeHealthNonce(nonce);
+    // The real listener is Ready.
+    expect(await checkPublicUrl(target, heard)).toBe(true);
+    // A recorded nonce counts once. Only a 32-hex nonce is recorded.
+    const nonce = "a".repeat(32);
+    const fresh = await fetch(`${target}${HEALTH_PATH}?nonce=${nonce}`);
+    expect(fresh.headers.get("cache-control")).toBe("no-store");
+    expect(server.takeHealthNonce(nonce)).toBe(true);
+    expect(server.takeHealthNonce(nonce)).toBe(false);
+    await fetch(`${target}${HEALTH_PATH}?nonce=%3Cscript%3E`);
+    expect(server.takeHealthNonce("<script>")).toBe(false);
+    // Without the configured hostname the listener does not answer.
+    host = null;
+    expect(await checkPublicUrl(target, heard)).toBe(false);
+  });
+
+  it("the production probe is not Ready for another origin that echoes the nonce, or for a cached reply", async () => {
+    const server = await createGuestServer({ port: 0, store: testStore(), log: vi.fn(), healthHost: () => publicHost });
+    handles.push(server);
+    const heard = (nonce: string) => server.takeHealthNonce(nonce);
+    const echo = createHttpServer((request, response) => {
+      const nonce = new URL(request.url ?? "/", "http://x").searchParams.get("nonce");
+      response.setHeader("content-type", "application/json");
+      response.end(JSON.stringify({ nonce }));
+    });
+    // A cache replays an old reply from the real listener without reaching it.
+    const cached = createHttpServer((_request, response) => {
+      response.setHeader("content-type", "application/json");
+      response.end(JSON.stringify({ ok: true }));
+    });
+    await Promise.all([echo, cached].map((origin) => new Promise<void>((done) => origin.listen(0, "127.0.0.1", done))));
+    try {
+      for (const origin of [echo, cached]) {
+        const { port } = origin.address() as { port: number };
+        expect(await checkPublicUrl(`http://127.0.0.1:${port}`, heard)).toBe(false);
+      }
+    } finally {
+      await Promise.all([echo, cached].map((origin) => new Promise((done) => origin.close(done))));
+    }
   });
 });
 
@@ -1752,7 +1792,7 @@ describe("live stream", () => {
     const { accessCode: _accessCode, ...rest } = registration(status);
     await server.addShare({ ...rest, follow: (listener, lastEventId) => thread.follower.join(listener, lastEventId) });
     const guest = addGuest(store, status.id, "Robin");
-    const target = new URL(server.wayInTargets.quick!);
+    const target = new URL(server.wayInTargets.custom!);
     const post = (path: string, body: string, headers: Record<string, string>) => new Promise<{ status: number; cookie: string }>((resolve, reject) => {
       const outgoing = httpRequest({ host: "127.0.0.1", port: Number(target.port), path, method: "POST", headers: { host: tunnelHost, "content-type": "application/json", origin: `https://${tunnelHost}`, ...headers } }, (incoming) => {
         incoming.resume();

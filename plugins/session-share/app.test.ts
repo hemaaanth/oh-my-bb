@@ -16,14 +16,12 @@ afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 function makeShare(overrides: Partial<ShareStatus> = {}): ShareStatus {
   return {
-    id: "share-1", threadId: "thread-1", title: "Shared review", mode: "view", tunnelMode: "quick",
+    id: "share-1", threadId: "thread-1", title: "Shared review", mode: "view", tunnelMode: "custom",
     publicUrl: "https://share.example.test/session", localUrl: "http://127.0.0.1:3000",
     previewUrl: null, ready: true, startedAt: Date.now(), expiresAt: null, lockedUntil: null, access: "invite", ...overrides,
   };
 }
-const available = { available: true, reason: null };
-const waysIn = { quick: available, custom: available };
-const configuration = { share: null, customHostname: "share.example.test", customConfigured: true, cloudflaredAvailable: true, waysIn, pinpointTargetUrl: null };
+const configuration = { share: null, unavailableReason: null, pinpointTargetUrl: null };
 async function advance(ms = 0) { await act(async () => { await vi.advanceTimersByTimeAsync(ms); }); }
 async function openSharing(app: CapturedPluginApp, threadId = "thread-1") {
   const action = app.threadActions.find(({ id }) => id === "session-share")!;
@@ -48,9 +46,9 @@ describe("Session Share modal", () => {
   it("waits for settings and defaults to the active thread's Pinpoint review", async () => {
     const settings = Promise.withResolvers<typeof configuration>();
     let share: ShareStatus | null = null;
-    let pending: { tunnelMode: "custom"; expiresAt: number; error: string | null } | null = null;
+    let pending: { expiresAt: number; error: string | null } | null = null;
     // A public start returns at once: the owner's OK comes later, in the composer.
-    const start = vi.fn(() => ({ share: null, pending: pending = { tunnelMode: "custom" as const, expiresAt: Date.now() + 300_000, error: null } }));
+    const start = vi.fn(() => ({ share: null, pending: pending = { expiresAt: Date.now() + 300_000, error: null } }));
     const cancelStart = vi.fn(() => { pending = null; return { cancelled: true }; });
     const status = () => share || pending ? { ...configuration, share, pending } : settings.promise;
     const { app, slot } = await mount({ status, reviewTarget: () => ({ url: "https://app.example.test/" }), start, cancelStart, guests: () => ({ guests: [] }) });
@@ -63,7 +61,7 @@ describe("Session Share modal", () => {
     fireEvent.click(slot.getByRole("button", { name: "Start sharing" }));
     await advance();
     expect(start.mock.calls).toHaveLength(1);
-    expect(slot.inspection.rpcCalls.find(call => call.method === "start")?.input).toMatchObject({ threadId: "thread-1", mode: "review", tunnelMode: "custom" });
+    expect(slot.inspection.rpcCalls.find(call => call.method === "start")?.input).toMatchObject({ threadId: "thread-1", mode: "review" });
     // The confirm is in the composer, which the dialog covers, so the dialog steps aside.
     expect(slot.queryByRole("dialog")).toBeNull();
 
@@ -81,17 +79,17 @@ describe("Session Share modal", () => {
     fireEvent.keyDown(slot.getByRole("dialog"), { key: "Escape" });
     await advance();
     expect(slot.queryByRole("dialog")).toBeNull();
-    share = makeShare({ mode: "review", tunnelMode: "custom" });
+    share = makeShare({ mode: "review" });
     await openSharing(app);
     // New shares have no access code. The owner adds guests instead.
     expect(slot.getByRole("textbox", { name: "Guest name" })).toBeTruthy();
     expect(slot.queryByRole("button", { name: "Rotate code" })).toBeNull();
   });
 
-  it("keeps conversation sharing usable without Pinpoint or a custom domain", async () => {
+  it("keeps conversation sharing usable without Pinpoint", async () => {
     let share: ShareStatus | null = null;
     const { app, slot } = await mount({
-      status: () => ({ ...configuration, customHostname: "", customConfigured: false, share }),
+      status: () => ({ ...configuration, share }),
       reviewTarget: () => { throw new Error("Plugin not installed"); },
       start: () => ({ share: share = makeShare() }),
       guests: () => ({ guests: [] }),
@@ -100,16 +98,16 @@ describe("Session Share modal", () => {
     expect(slot.getByRole("button", { name: "Conversation" }).getAttribute("aria-pressed")).toBe("true");
     fireEvent.click(slot.getByRole("button", { name: "Start sharing" }));
     await advance();
-    expect(slot.inspection.rpcCalls.find(call => call.method === "start")?.input).toMatchObject({ mode: "view", tunnelMode: "quick" });
+    expect(slot.inspection.rpcCalls.find(call => call.method === "start")?.input).toMatchObject({ mode: "view" });
     expect(slot.getByRole("button", { name: "Open viewer" }).hasAttribute("disabled")).toBe(false);
   });
 
-  it("never falls back to a temporary URL when a configured domain lacks its token", async () => {
-    const custom = { available: false, reason: "Add a custom hostname and tunnel token in settings." };
-    const { app, slot } = await mount({ status: () => ({ ...configuration, customConfigured: false, waysIn: { ...waysIn, custom } }), reviewTarget: () => ({ url: null }) });
+  it("blocks sharing and links the setup guide when the custom hostname or token is missing", async () => {
+    const unavailableReason = "Sharing needs a custom tunnel hostname and a Cloudflare tunnel token.";
+    const { app, slot } = await mount({ status: () => ({ ...configuration, unavailableReason }), reviewTarget: () => ({ url: null }) });
     await openSharing(app);
     expect(slot.getByRole("button", { name: "Start sharing" }).hasAttribute("disabled")).toBe(true);
-    expect(slot.getByText(/Cloudflare is not available\. Add a custom hostname and tunnel token/)).toBeTruthy();
+    expect(slot.getByText(/Sharing is not available\. Sharing needs a custom tunnel hostname and a Cloudflare tunnel token/)).toBeTruthy();
     fireEvent.click(slot.getByRole("button", { name: "Open setup guide" }));
     expect(slot.inspection.navigateCalls).toContainEqual(expect.objectContaining({ method: "toPluginPanel", path: "setup" }));
     expect(slot.inspection.rpcCalls.some(call => call.method === "start")).toBe(false);
@@ -142,15 +140,21 @@ describe("Session Share modal", () => {
     expect(slot.inspection.rpcCalls.some(call => call.method === "reviewTarget")).toBe(false);
   });
 
-  it("enables the viewer after a preparing share becomes ready", async () => {
+  it("shows no link, copy, viewer or invite while preparing, then all of them once ready", async () => {
     let share = makeShare({ ready: false });
-    const { app, slot } = await mount({ status: () => ({ ...configuration, share }) });
+    const { app, slot } = await mount({ status: () => ({ ...configuration, share }), guests: () => ({ guests: [], watchingWithCode: 0 }) });
     await openSharing(app);
-    expect(slot.getByRole("button", { name: "Open viewer" }).hasAttribute("disabled")).toBe(true);
+    expect(slot.queryByText(share.publicUrl)).toBeNull();
+    expect(slot.queryByRole("button", { name: /copy/i })).toBeNull();
+    expect(slot.queryByRole("button", { name: "Open viewer" })).toBeNull();
+    expect(slot.queryByRole("textbox", { name: "Guest name" })).toBeNull();
+    expect(slot.getByText(/It appears here once the share is live/)).toBeTruthy();
     share = makeShare({ ready: true });
     await slot.behavior.emitRealtime("session-share", { threadId: "thread-1" });
     await advance();
+    expect(slot.getByText(share.publicUrl)).toBeTruthy();
     expect(slot.getByRole("button", { name: "Open viewer" }).hasAttribute("disabled")).toBe(false);
+    expect(slot.getByRole("textbox", { name: "Guest name" })).toBeTruthy();
   });
 
   it("retains a newly started share when an earlier status request returns stale data", async () => {
@@ -497,29 +501,20 @@ describe("Session Share modal", () => {
     const app = await loadPluginApp(() => import("./app"));
     const confirm = app.pendingInteractions.find(({ id }) => id === "public-share-confirm")!;
     const answers: unknown[] = [];
-    const props = (tunnelMode: string) => ({
-      interaction: { id: "i-1", threadId: "thread-1", title: "Open a public share link", payload: { tunnelMode }, createdAt: 0, expiresAt: 300_000 },
+    const props = () => ({
+      interaction: { id: "i-1", threadId: "thread-1", title: "Open a public share link", payload: {}, createdAt: 0, expiresAt: 300_000 },
       submit: async (value: unknown) => { answers.push(value); },
       cancel: async () => {},
     });
-    const quick = renderSlot(confirm, props("quick") as never);
-    expect(quick.getByText(/a Cloudflare quick tunnel/)).toBeTruthy();
-    fireEvent.click(quick.getByRole("button", { name: "Deny" }));
+    const denied = renderSlot(confirm, props() as never);
+    fireEvent.click(denied.getByRole("button", { name: "Deny" }));
     await advance();
-    quick.unmount();
-    const custom = renderSlot(confirm, props("custom") as never);
+    denied.unmount();
+    const custom = renderSlot(confirm, props() as never);
     expect(custom.getByText(/your Cloudflare custom hostname/)).toBeTruthy();
     fireEvent.click(custom.getByRole("button", { name: "Approve" }));
     await advance();
     expect(answers).toEqual([{ approve: false }, { approve: true }]);
-  });
-
-  it("tells the owner to resend links after a quick tunnel address change", async () => {
-    const share = makeShare({ addressChanged: true, publicUrl: "https://second.example.test/s/share-1/" });
-    const { app, slot } = await mount({ status: () => ({ ...configuration, share }), guests: () => ({ guests: [], watchingWithCode: 0 }) });
-    await openSharing(app);
-    expect(slot.getByRole("alert").textContent).toMatch(/address changed after a restart.*resend them/);
-    expect(slot.getByText(share.publicUrl)).toBeTruthy();
   });
 
   it("registers the setup guide as a hidden page", async () => {

@@ -75,20 +75,6 @@ describe("persistent share store", () => {
     expect(store.list().map((share) => share.id)).toEqual(["share_one"]);
   });
 
-  it("updates a restored quick share to its replacement public URL", () => {
-    const store = setup();
-    const share = persistentShare({ tunnelMode: "quick" });
-    store.save(share);
-
-    store.updatePublicUrl(
-      share.id,
-      "https://replacement.trycloudflare.com/s/share_one/",
-    );
-
-    expect(store.get(share.id)?.publicUrl).toBe(
-      "https://replacement.trycloudflare.com/s/share_one/",
-    );
-  });
   it("migrates legacy review identities without changing links or credentials", () => {
     const database = new Database(":memory:");
     databases.push(database);
@@ -191,7 +177,7 @@ describe("persistent share store", () => {
         tokenHash: hashSecret(`token:${name}`),
         proxyHash: hashSecret(`proxy:${name}`),
         expiresAt: now + 60_000,
-        listener: "quick" as const,
+        listener: "custom" as const,
       };
     }
     function addGuest(store: ReturnType<typeof setup>, id: string, secret: string, shareId = "share_one") {
@@ -214,7 +200,7 @@ describe("persistent share store", () => {
         { id: "guest-a", name: "Name guest-a", role: "viewer", createdAt: now, redeemedAt: now },
       ]);
       expect(store.findSession("token", hashSecret("token:a"), now)).toMatchObject({
-        guestId: "guest-a", participantRef: "guest-a", name: "Name guest-a", role: "viewer", listener: "quick",
+        guestId: "guest-a", participantRef: "guest-a", name: "Name guest-a", role: "viewer", listener: "custom",
       });
       expect(store.findSession("token", hashSecret("token:b"), now)).toBeNull();
       // An expired session is not found.

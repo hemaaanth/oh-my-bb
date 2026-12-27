@@ -126,32 +126,35 @@ function SessionShareSettings() {
                   }
                   description={
                     <div className="mt-2 space-y-2">
-                      <div className="flex items-center gap-2 rounded-md bg-muted/40 p-2 pl-3 text-foreground">
-                        <code className="min-w-0 flex-1 truncate text-xs">
-                          {share.publicUrl}
-                        </code>
-                        <Button
-                          aria-label="Copy public link"
-                          className="size-7"
-                          onClick={() => copy(share.publicUrl, "Link")}
-                          size="icon"
-                          type="button"
-                          variant="ghost"
-                        >
-                          <Icon name="Copy" />
-                        </Button>
-                        <Button
-                          aria-label="Open public link"
-                          className="size-7"
-                          disabled={!share.ready}
-                          onClick={() => openUrl(share.publicUrl)}
-                          size="icon"
-                          type="button"
-                          variant="ghost"
-                        >
-                          <Icon name="ExternalLink" />
-                        </Button>
-                      </div>
+                      {share.ready ? (
+                        <div className="flex items-center gap-2 rounded-md bg-muted/40 p-2 pl-3 text-foreground">
+                          <code className="min-w-0 flex-1 truncate text-xs">
+                            {share.publicUrl}
+                          </code>
+                          <Button
+                            aria-label="Copy public link"
+                            className="size-7"
+                            onClick={() => copy(share.publicUrl, "Link")}
+                            size="icon"
+                            type="button"
+                            variant="ghost"
+                          >
+                            <Icon name="Copy" />
+                          </Button>
+                          <Button
+                            aria-label="Open public link"
+                            className="size-7"
+                            onClick={() => openUrl(share.publicUrl)}
+                            size="icon"
+                            type="button"
+                            variant="ghost"
+                          >
+                            <Icon name="ExternalLink" />
+                          </Button>
+                        </div>
+                      ) : (
+                        <p className="text-xs text-muted-foreground">The link appears once the share is Ready.</p>
+                      )}
                       {share.access === "invite" ? (
                         <p className="text-xs text-muted-foreground">
                           Personal invite links. Add guests from the thread&apos;s Session Share dialog.
@@ -208,7 +211,7 @@ function SetupGuide() {
     <div className="flex flex-wrap items-center justify-between gap-4 rounded-md border border-border bg-card px-3 py-3">
       <div className="min-w-0">
         <p className="text-sm text-foreground">Setup guide</p>
-        <p className="mt-0.5 text-xs leading-snug text-muted-foreground">Cloudflare quick and custom tunnels, approvals, guests and roles.</p>
+        <p className="mt-0.5 text-xs leading-snug text-muted-foreground">Cloudflare custom hostname, approvals, guests and roles.</p>
       </div>
       <Button onClick={() => navigate.toPluginPanel(SETUP_PANEL_PATH)} size="sm" type="button" variant="outline">Open setup guide</Button>
     </div>

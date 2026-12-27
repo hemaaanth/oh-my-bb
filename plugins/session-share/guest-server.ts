@@ -13,7 +13,7 @@ import {
   favicon,
   renderOpenGraphImage,
 } from "./social-assets.js";
-import type { ShareStatus, TunnelMode } from "./contract.js";
+import { HEALTH_PATH, type ShareStatus, type TunnelMode } from "./contract.js";
 import { PREVIEW_ERROR_HEADERS, preparedPreviewSchema, PREVIEW_MAX_BYTES } from "./preview-contract.js";
 import type { GuestRow } from "./guest-review-contract.js";
 import { guestCan, pinpointPermissions, type GuestAction, type GuestRole } from "./guest-role.js";
@@ -305,12 +305,13 @@ export interface WatchingGuest {
 
 interface GuestServerOptions {
   /**
-   * The custom Cloudflare tunnel's port. cloudflared sends guest traffic
-   * here. Quick tunnels get their own random port. Only the Cloudflare
-   * listeners read `cf-connecting-ip`. A separate loopback listener on a
+   * The named Cloudflare tunnel's port. cloudflared sends guest traffic
+   * here. Only the Cloudflare listener reads `cf-connecting-ip`. A separate loopback listener on a
    * random port serves local requests and never reads it.
    */
   port: number;
+  /** The tunnel's hostname. The health path answers only for it. */
+  healthHost?(): string | null;
   log(message: string): void;
   store: GuestStore;
   /** Called once when a share locks after too many wrong codes. */
@@ -344,6 +345,8 @@ interface GuestSession extends StoredGuestSession {
 export interface GuestServerHandle {
   /** Loopback listener for local use. It never trusts tunnel headers. */
   localUrl: string;
+  /** True once for a health nonce this listener received in the last 30 seconds. */
+  takeHealthNonce(nonce: string): boolean;
   /**
    * The open listener of each way in, as `http://127.0.0.1:<port>`. Null
    * while it is closed.
@@ -536,9 +539,8 @@ interface RequestAccess {
  * reads `cf-connecting-ip`, which the Cloudflare edge sets.
  *
  * shortcut: the tunnel listener is a loopback TCP port, so a local process
- * can also reach it and set `cf-connecting-ip`. cloudflared quick tunnels
- * cannot target a Unix socket (`--url` is required and `--unix-socket` must
- * be used alone). The share-wide lock does not depend on this header, so it
+ * can also reach it and set `cf-connecting-ip`. The named tunnel's ingress
+ * is set in the Cloudflare dashboard and names this TCP port. The share-wide lock does not depend on this header, so it
  * still bounds guessing. Move to a 0600 Unix socket if cloudflared allows it.
  */
 function requestAccess(
@@ -597,6 +599,7 @@ export async function createGuestServer(
     }
   };
   let localPort = 0;
+  const healthNonces = new Map<string, number>();
   let openGraphImage: Promise<Buffer> | null = null;
 
   function publicHosts(): Set<string> {
@@ -791,6 +794,19 @@ export async function createGuestServer(
       const url = new URL(request.url ?? "/", "http://session-share.local");
       if (/^\/s\/[^/]+\/(?:sandbox|preview)\//.test(url.pathname)) {
         for (const [name, value] of Object.entries(PREVIEW_ERROR_HEADERS)) response.setHeader(name, value);
+      }
+      // The tunnel's readiness check. It proves a request through the tunnel
+      // hostname reached this listener, with or without live shares.
+      if (listener !== "local" && isPublicRead(request) && url.pathname === HEALTH_PATH) {
+        const host = options.healthHost?.()?.toLowerCase();
+        if (host && request.headers.host?.toLowerCase() === host) {
+          // Record the probe's fresh nonce. Only this listener can confirm it.
+          const nonce = url.searchParams.get("nonce") ?? "";
+          if (/^[0-9a-f]{32}$/.test(nonce)) healthNonces.set(nonce, Date.now());
+          if (healthNonces.size > 64) healthNonces.delete(healthNonces.keys().next().value!);
+          sendJson(response, 200, { ok: true });
+        } else sendJson(response, 421, { error: "Unknown host." });
+        return;
       }
       const access = requestAccess(request, listener, localPort, publicHosts());
       if (!access) {
@@ -1392,7 +1408,7 @@ export async function createGuestServer(
     if (pending) return pending;
     const started = (async () => {
       const server = createServer(handle(mode));
-      const target = `http://127.0.0.1:${await listen(server, mode === "custom" ? options.port : 0)}`;
+      const target = `http://127.0.0.1:${await listen(server, options.port)}`;
       open.set(mode, { server, target });
       return target;
     })().finally(() => opening.delete(mode));
@@ -1410,11 +1426,12 @@ export async function createGuestServer(
 
   return {
     localUrl: `http://127.0.0.1:${localPort}`,
+    takeHealthNonce(nonce) {
+      const receivedAt = healthNonces.get(nonce) ?? 0;
+      return healthNonces.delete(nonce) && Date.now() - receivedAt < 30_000;
+    },
     get wayInTargets() {
-      return {
-        custom: open.get("custom")?.target ?? null,
-        quick: open.get("quick")?.target ?? null,
-      };
+      return { custom: open.get("custom")?.target ?? null };
     },
     openWayIn,
     closeWayIn,
@@ -1483,7 +1500,8 @@ export async function createGuestServer(
       shares.clear();
       receipts.clear();
       presence.clear();
-      await Promise.all([...open.keys()].map(closeWayIn));
+      // A way in still opening closes too.
+      await Promise.all([...new Set([...open.keys(), ...opening.keys()])].map(closeWayIn));
       await stop(localServer);
     },
   };
