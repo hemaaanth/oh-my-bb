@@ -76,6 +76,8 @@ interface ActiveShare {
 
 interface TunnelState {
   handle: TunnelHandle | null;
+  /** The tunnel's hostname. The health path answers only for it. */
+  host: string | null;
   ready: boolean;
   retryCount: number;
 }
@@ -212,7 +214,7 @@ function normalizeTunnelConfiguration(configuration: {
   };
 }
 
-export const SETUP_PAGE = "/settings/plugins/session-share";
+export const SETUP_PAGE = "/plugins/session-share/setup";
 
 /** True when the custom hostname or tunnel token is missing. There is no other way in. */
 function setupMissing(configuration: TunnelConfiguration): boolean {
@@ -223,7 +225,7 @@ function setupMissing(configuration: TunnelConfiguration): boolean {
 const SETUP_MISSING = "Sharing needs a custom tunnel hostname and a Cloudflare tunnel token.";
 
 /** Start fails at once with this when the hostname or token is missing. */
-export const SETUP_MISSING_ERROR = `${SETUP_MISSING} Open the setup guide: Settings → Plugins → Session Share (${SETUP_PAGE}).`;
+export const SETUP_MISSING_ERROR = `${SETUP_MISSING} Open the setup guide: ${SETUP_PAGE}`;
 
 async function setupProblem(configuration: TunnelConfiguration): Promise<string | null> {
   if (setupMissing(configuration)) return SETUP_MISSING;
@@ -749,7 +751,7 @@ export default async function plugin(bb: BbPluginApi) {
   let guestServer: GuestServerHandle | null = null;
   /** Background stops of tunnels and the guest server. Await before reuse. */
   let teardown: Promise<void> = Promise.resolve();
-  const tunnelState: TunnelState = { handle: null, ready: false, retryCount: 0 };
+  const tunnelState: TunnelState = { handle: null, host: null, ready: false, retryCount: 0 };
   // Owner actions (start, revoke, rotate, restore) share one queue. Guest
   // requests use a queue per share, so a busy guest never delays a revoke.
   const serialize = createQueue();
@@ -938,6 +940,7 @@ export default async function plugin(bb: BbPluginApi) {
     if (guestServer) return guestServer;
     guestServer = await createGuestServer({
       port,
+      healthHost: () => tunnelState.host,
       log: (message) => bb.log.warn(message),
       store: shareStore,
       onLockout: (shareId, lockedUntil) => {
@@ -978,6 +981,18 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
 
+  function markTunnelPreparing(): void {
+    tunnelState.ready = false;
+    for (const share of shares.values()) {
+      share.status.ready = false;
+      bb.realtime.publish("session-share", {
+        shareId: share.status.id,
+        threadId: share.status.threadId,
+        state: "preparing",
+      });
+    }
+  }
+
   /**
    * Start the named tunnel to the way-in listener. A slow readiness check never
    * stops it: the tunnel keeps checking until the host answers. Only a
@@ -992,10 +1007,12 @@ export default async function plugin(bb: BbPluginApi) {
     await server.openWayIn("custom");
     // The caller closes the listener. Open no tunnel for a cancelled start.
     if (signal?.aborted) throw new Error(START_CANCELLED);
+    tunnelState.host = configuration.customHostname;
     const tunnel = await startCloudflareTunnel({
       cloudflaredPath: configuration.cloudflaredPath,
       customHostname: configuration.customHostname,
       tunnelToken: configuration.tunnelToken,
+      listenerId: server.listenerId,
       log: (message) => bb.log.info(`[cloudflared] ${message}`),
     });
     tunnelState.handle = tunnel;
@@ -1005,36 +1022,37 @@ export default async function plugin(bb: BbPluginApi) {
       },
       (error) => bb.log.warn(`tunnel stopped before the public URL answered: ${String(error)}`),
     );
-    void tunnel.closed.then(() => void serialize(() => recoverTunnel(tunnel)));
+    // Not Ready from the moment cloudflared exits. The restart waits its turn.
+    void tunnel.closed.then(() => {
+      if (tunnelState.handle !== tunnel) return;
+      markTunnelPreparing();
+      void serialize(() => recoverTunnel(tunnel));
+    });
     return tunnel;
   }
 
   async function recoverTunnel(failed: TunnelHandle): Promise<void> {
     if (tunnelState.handle !== failed) return;
     tunnelState.handle = null;
-    tunnelState.ready = false;
     await failed.stop().catch(() => undefined);
-    for (const share of shares.values()) {
-      share.status.ready = false;
-      bb.realtime.publish("session-share", {
-        shareId: share.status.id,
-        threadId: share.status.threadId,
-        state: "preparing",
-      });
-    }
-    if (shares.size === 0 || !guestServer) return;
-    const tunnelConfiguration = normalizeTunnelConfiguration(await settings.get());
+    // Live shares keep their URL. A changed hostname applies to new shares only.
+    const tunnelConfiguration = {
+      ...normalizeTunnelConfiguration(await settings.get()),
+      customHostname: new URL(failed.publicUrl).host,
+    };
     if (setupMissing(tunnelConfiguration)) return;
-    while (tunnelState.retryCount < 3 && !tunnelState.handle) {
+    // Stop when the last share stops, before and after each try.
+    while (tunnelState.retryCount < 3 && !tunnelState.handle && shares.size > 0 && guestServer) {
       tunnelState.retryCount += 1;
       try {
         await ensureTunnel(tunnelConfiguration, guestServer);
+        if (shares.size === 0) await stopUnusedInfrastructure();
       } catch (error) {
         bb.log.warn(`could not restart the tunnel: ${String(error)}`);
         await delay(1_000, undefined, { ref: false });
       }
     }
-    if (!tunnelState.handle) bb.log.warn("The tunnel failed after three automatic retries.");
+    if (!tunnelState.handle && shares.size > 0) bb.log.warn("The tunnel failed after three automatic retries.");
   }
 
   /**
@@ -1201,16 +1219,21 @@ export default async function plugin(bb: BbPluginApi) {
     return timer;
   }
 
+  /** Every owner response goes through here. No link before Ready. */
+  function ownerShare(status: ShareStatus): ShareStatus {
+    return status.ready ? status : { ...status, publicUrl: "" };
+  }
+
   function persistentShareStatus(share: PersistentShare): ShareStatus {
     const active = shares.get(share.id)?.status;
-    if (active) return active;
+    if (active) return ownerShare(active);
     return {
       id: share.id,
       threadId: share.threadId,
       title: share.title,
       mode: share.mode,
       tunnelMode: share.tunnelMode,
-      publicUrl: share.publicUrl,
+      publicUrl: "",
       localUrl: "",
       access: share.accessCredentials ? "password" : "invite",
       previewUrl: share.previewUrl,
@@ -1800,7 +1823,7 @@ export default async function plugin(bb: BbPluginApi) {
         });
       }
       pruneAudit();
-      bb.log.info(`sharing thread ${status.threadId} at ${status.publicUrl}`);
+      bb.log.info(`sharing thread ${status.threadId}`);
       bb.realtime.publish("session-share", {
         shareId,
         threadId: status.threadId,
@@ -1883,7 +1906,7 @@ export default async function plugin(bb: BbPluginApi) {
       state: "rotated",
     });
     // Calls the old guests already sent to Pinpoint carry the old pass.
-    const share = { ...active.status, accessCode };
+    const share = { ...ownerShare(active.status), accessCode };
     return await active.cutOffGuests() ? { share } : { share, warning: CUT_OFF_NOT_CONFIRMED_WARNING };
   }
 
@@ -1987,7 +2010,7 @@ export default async function plugin(bb: BbPluginApi) {
     const server = guestServer;
     const tunnel = tunnelState.handle;
     guestServer = null;
-    Object.assign(tunnelState, { handle: null, ready: false, retryCount: 0 });
+    Object.assign(tunnelState, { handle: null, host: null, ready: false, retryCount: 0 });
     await Promise.allSettled([
       teardown,
       ...(tunnel ? [tunnel.stop()] : []),

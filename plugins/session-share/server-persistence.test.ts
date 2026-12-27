@@ -211,9 +211,10 @@ describe("persistent session shares", () => {
         await instance.harness.behavior.callRpc("list", null),
       ).toEqual({
         shares: [
+          // Not live yet, so no link.
           expect.objectContaining({
             id: share.id,
-            publicUrl: share.publicUrl,
+            publicUrl: "",
             ready: false,
           }),
         ],
@@ -600,6 +601,41 @@ describe("persistent session shares", () => {
       expect((await unlock(share, thirdCode!)).status).toBe(200);
       expect(JSON.stringify(await instance.harness.behavior.callRpc("list", null))).not.toContain(thirdCode!);
       await expect(instance.harness.behavior.callRpc("rotate", { shareId: "share_missing" })).rejects.toThrow(/not live/);
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
+  it("hides the link from every owner response and the log while the share is preparing", async () => {
+    const instance = shareHost(await availablePort());
+    // The public URL never answers in this test.
+    tunnel.start.mockImplementationOnce(async () => ({
+      publicUrl: "https://share.example.test",
+      reachable: new Promise<void>(() => undefined),
+      closed: new Promise<void>(() => undefined),
+      stop: tunnel.stop,
+    }));
+    const info = vi.spyOn(instance.bb.log, "info");
+    try {
+      await plugin(instance.bb);
+      const id = `share_${randomBytes(18).toString("base64url")}`;
+      createShareStore(instance.bb.storage.database() as never).save({
+        id, threadId: "thr_preparing", title: "Session thr_preparing", mode: "view", tunnelMode: "custom",
+        publicUrl: `https://share.example.test/s/${id}/`, accessCredentials: await hashAccessCode("legacy-code-1234"),
+        previewUrl: null, startedAt: Date.now(), expiresAt: Date.now() + 3_600_000, reviewRef: "",
+      });
+      await runRestoreOnce(instance);
+      const responses = [
+        await instance.harness.behavior.callRpc("status", { threadId: "thr_preparing" }),
+        await instance.harness.behavior.callRpc("share", { threadId: "thr_preparing" }),
+        await instance.harness.behavior.callRpc("list", null),
+        await instance.harness.behavior.callRpc("rotate", { shareId: id }),
+      ] as Array<{ share?: { ready: boolean } }>;
+      expect(responses[0]!.share).toMatchObject({ id, ready: false, publicUrl: "" });
+      expect(responses[3]!.share).toMatchObject({ id, ready: false, publicUrl: "" });
+      for (const response of responses) expect(JSON.stringify(response)).not.toContain("share.example.test");
+      expect(info.mock.calls.flat().join("\n")).toContain("sharing thread thr_preparing");
+      expect(info.mock.calls.flat().join("\n")).not.toContain("share.example.test");
     } finally {
       await instance.harness.lifecycle.dispose();
     }
@@ -2048,7 +2084,7 @@ describe("persistent session shares", () => {
     await service.done;
   }
 
-  it("upgrade to 0.10.0: revokes Tailscale and quick shares with their guests, and restores a custom share", async () => {
+  it("upgrade to 0.10.0: revokes Tailscale and quick shares with their guests and sessions, and restores a custom share", async () => {
     tunnel.start.mockClear();
     const instance = shareHost(await availablePort());
     try {
@@ -2073,7 +2109,15 @@ describe("persistent session shares", () => {
         INSERT INTO share_guests (id, share_id, name, role, invite_hash, created_at, login)
           VALUES ('guest_tailnet', 'share_serve_old', 'Tailnet guest', 'viewer', randomblob(32), ${startedAt}, 'guest@example.com');
         INSERT INTO guest_sessions (token_hash, proxy_hash, share_id, guest_id, participant_ref, created_at, expires_at, listener)
-          VALUES (randomblob(32), randomblob(32), 'share_serve_old', 'guest_tailnet', 'participant_tailnet', ${startedAt}, ${startedAt + 3_600_000}, 'serve')`);
+          VALUES (randomblob(32), randomblob(32), 'share_serve_old', 'guest_tailnet', 'participant_tailnet', ${startedAt}, ${startedAt + 3_600_000}, 'serve');
+        INSERT INTO share_guests (id, share_id, name, role, invite_hash, created_at)
+          VALUES ('guest_quick', 'share_quick_old', 'Quick guest', 'viewer', randomblob(32), ${startedAt});
+        INSERT INTO guest_sessions (token_hash, proxy_hash, share_id, guest_id, participant_ref, created_at, expires_at, listener)
+          VALUES (randomblob(32), randomblob(32), 'share_quick_old', 'guest_quick', 'participant_quick', ${startedAt}, ${startedAt + 3_600_000}, 'quick')`);
+      const rowsOf = (shareId: string) => database.prepare(
+        "SELECT (SELECT count(*) FROM share_guests WHERE share_id = ?) AS guests, (SELECT count(*) FROM guest_sessions WHERE share_id = ?) AS sessions",
+      ).get(shareId, shareId);
+      expect(rowsOf("share_quick_old")).toEqual({ guests: 1, sessions: 1 });
 
       const warn = vi.spyOn(instance.bb.log, "warn");
       await plugin(instance.bb);
@@ -2097,9 +2141,10 @@ describe("persistent session shares", () => {
       expect(warn).toHaveBeenCalledWith(
         expect.stringContaining("revoking shared session share_quick_old: its Cloudflare quick tunnel was removed"),
       );
-      // The rows, the tailnet guest and its session are gone. Only the custom tunnel ran.
+      // The rows, the tailnet and quick guests and their sessions are gone. Only the custom tunnel ran.
       await vi.waitFor(() => {
         expect(database.prepare("SELECT id FROM persistent_shares").all()).toEqual([{ id: "share_custom_kept" }]);
+        expect(rowsOf("share_quick_old")).toEqual({ guests: 0, sessions: 0 });
         expect(database.prepare("SELECT count(*) AS count FROM share_guests").get()).toEqual({ count: 0 });
         expect(database.prepare("SELECT count(*) AS count FROM guest_sessions").get()).toEqual({ count: 0 });
       });

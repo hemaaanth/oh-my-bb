@@ -41,6 +41,7 @@ describe("startCloudflareTunnel", () => {
         cloudflaredPath: executable,
         customHostname: "review.example.com",
         tunnelToken: "secret-tunnel-token",
+        listenerId: "listener-1",
         log: (message) => logs.push(message),
         checkReachability: async () => true,
       });
@@ -77,6 +78,7 @@ describe("startCloudflareTunnel", () => {
       cloudflaredPath: executable,
       customHostname: "review.example.com",
       tunnelToken: "token",
+      listenerId: "listener-1",
       log: () => undefined,
       checkReachability: async (url) => {
         checked.push(url);
@@ -104,6 +106,7 @@ describe("startCloudflareTunnel", () => {
       cloudflaredPath: executable,
       customHostname: "review.example.com",
       tunnelToken: "token",
+      listenerId: "listener-1",
       log: () => undefined,
       checkReachability: async () => { checks += 1; return false; },
     });
@@ -114,11 +117,46 @@ describe("startCloudflareTunnel", () => {
     expect(checks).toBe(1);
   });
 
+  it("passes the listener ID to each check", async () => {
+    const executable = await fakeCloudflared(connectsAndWaits);
+    const seen: string[] = [];
+    const tunnel = await startCloudflareTunnel({
+      cloudflaredPath: executable,
+      customHostname: "review.example.com",
+      tunnelToken: "token",
+      listenerId: "listener-1",
+      log: () => undefined,
+      checkReachability: async (_url, listenerId) => { seen.push(listenerId); return true; },
+    });
+    await tunnel.reachable;
+    await tunnel.stop();
+    expect(seen).toEqual(["listener-1"]);
+  });
+
+  it("is not reachable when cloudflared exits while a check is running", async () => {
+    const executable = await fakeCloudflared(connectsAndWaits);
+    const answer = Promise.withResolvers<boolean>();
+    const tunnel = await startCloudflareTunnel({
+      cloudflaredPath: executable,
+      customHostname: "review.example.com",
+      tunnelToken: "token",
+      listenerId: "listener-1",
+      log: () => undefined,
+      checkReachability: () => answer.promise,
+    });
+    const outcome = tunnel.reachable.then(() => "reachable", (error: Error) => error.message);
+    await tunnel.stop();
+    // The check succeeds only after the exit. It does not count.
+    answer.resolve(true);
+    expect(await outcome).toBe("cloudflared exited before the public URL answered");
+  });
+
   it("rejects a missing executable without hanging during cleanup", async () => {
     await expect(startCloudflareTunnel({
       cloudflaredPath: join(tmpdir(), "session-share-executable-does-not-exist"),
       customHostname: "review.example.com",
       tunnelToken: "token",
+      listenerId: "listener-1",
       log: () => undefined,
       checkReachability: async () => true,
     })).rejects.toThrow("cloudflared was not found");

@@ -310,6 +310,8 @@ interface GuestServerOptions {
    * random port serves local requests and never reads it.
    */
   port: number;
+  /** The tunnel's hostname. The health path answers only for it. */
+  healthHost?(): string | null;
   log(message: string): void;
   store: GuestStore;
   /** Called once when a share locks after too many wrong codes. */
@@ -343,6 +345,8 @@ interface GuestSession extends StoredGuestSession {
 export interface GuestServerHandle {
   /** Loopback listener for local use. It never trusts tunnel headers. */
   localUrl: string;
+  /** Random per listener start. The health path returns it, so a probe knows it reached this one. */
+  listenerId: string;
   /**
    * The open listener of each way in, as `http://127.0.0.1:<port>`. Null
    * while it is closed.
@@ -595,6 +599,7 @@ export async function createGuestServer(
     }
   };
   let localPort = 0;
+  const listenerId = randomBytes(16).toString("hex");
   let openGraphImage: Promise<Buffer> | null = null;
 
   function publicHosts(): Set<string> {
@@ -790,6 +795,14 @@ export async function createGuestServer(
       if (/^\/s\/[^/]+\/(?:sandbox|preview)\//.test(url.pathname)) {
         for (const [name, value] of Object.entries(PREVIEW_ERROR_HEADERS)) response.setHeader(name, value);
       }
+      // The tunnel's readiness check. It proves a request through the tunnel
+      // hostname reached this listener, with or without live shares.
+      if (listener !== "local" && isPublicRead(request) && url.pathname === HEALTH_PATH) {
+        const host = options.healthHost?.()?.toLowerCase();
+        if (host && request.headers.host?.toLowerCase() === host) sendJson(response, 200, { id: listenerId });
+        else sendJson(response, 421, { error: "Unknown host." });
+        return;
+      }
       const access = requestAccess(request, listener, localPort, publicHosts());
       if (!access) {
         sendJson(response, 421, { error: "Unknown host." });
@@ -814,12 +827,6 @@ export async function createGuestServer(
         url.pathname === "/favicon-32x32-dark.png"
       ) {
         sendPng(response, darkFavicon, request.method);
-        return;
-      }
-      // The tunnel's readiness check. It proves a request through the public
-      // hostname reached this listener. It reads and reveals nothing.
-      if (isPublicRead(request) && url.pathname === HEALTH_PATH) {
-        sendJson(response, 200, { ready: true });
         return;
       }
       if (isPublicRead(request) && url.pathname === "/") {
@@ -1414,6 +1421,7 @@ export async function createGuestServer(
 
   return {
     localUrl: `http://127.0.0.1:${localPort}`,
+    listenerId,
     get wayInTargets() {
       return { custom: open.get("custom")?.target ?? null };
     },
@@ -1484,7 +1492,8 @@ export async function createGuestServer(
       shares.clear();
       receipts.clear();
       presence.clear();
-      await Promise.all([...open.keys()].map(closeWayIn));
+      // A way in still opening closes too.
+      await Promise.all([...new Set([...open.keys(), ...opening.keys()])].map(closeWayIn));
       await stop(localServer);
     },
   };

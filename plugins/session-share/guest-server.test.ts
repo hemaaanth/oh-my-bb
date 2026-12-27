@@ -14,6 +14,7 @@ import {
   type GuestShareRegistration,
 } from "./guest-server.js";
 import { HEALTH_PATH, type ShareStatus } from "./contract.js";
+import { checkPublicUrl } from "./tunnel.js";
 import Database from "better-sqlite3";
 import { SHARE_MIGRATIONS, createShareStore } from "./share-store.js";
 import { PREVIEW_ERROR_HEADERS, PREVIEW_SANDBOX, preparedPreviewSchema } from "./preview-contract.js";
@@ -1297,19 +1298,39 @@ describe("ways in", () => {
     await expect(send(server, "local", "/")).resolves.toMatchObject({ status: expect.any(Number) });
   });
 
-  it("answers the health path only under a live share's public hostname", async () => {
-    const { server, id } = await setup();
-    const health = await send(server, "custom", HEALTH_PATH);
+  it("answers the health path with its listener ID for the tunnel hostname only, with or without shares", async () => {
+    const { server } = await setup();
+    const tunnelHost = await createGuestServer({ port: 0, store: testStore(), log: vi.fn(), healthHost: () => publicHost });
+    handles.push(tunnelHost);
+    await tunnelHost.openWayIn("custom");
+    // No share is registered here, and the hostname still answers.
+    const health = await send(tunnelHost, "custom", HEALTH_PATH);
     expect(health.status).toBe(200);
-    expect(JSON.parse(health.text)).toEqual({ ready: true });
-    // It reveals nothing about shares or BB.
-    expect(health.text).not.toContain(id);
+    expect(JSON.parse(health.text)).toEqual({ id: tunnelHost.listenerId });
+    expect(tunnelHost.listenerId).toMatch(/^[0-9a-f]{32}$/);
     for (const host of ["evil.example", "127.0.0.1:1", `${publicHost}.evil.example`]) {
-      expect((await send(server, "custom", HEALTH_PATH, { host })).status, host).toBe(421);
+      expect((await send(tunnelHost, "custom", HEALTH_PATH, { host })).status, host).toBe(421);
     }
-    // Once the share stops, the hostname no longer answers.
-    server.removeShare(id);
+    // The local listener never answers it.
+    expect((await send(tunnelHost, "local", HEALTH_PATH)).text).not.toContain(tunnelHost.listenerId);
+    // A live share does not make an unconfigured listener answer.
     expect((await send(server, "custom", HEALTH_PATH)).status).toBe(421);
+    expect(server.listenerId).not.toBe(tunnelHost.listenerId);
+  });
+
+  it("the production probe counts Ready only for this listener's ID", async () => {
+    let host: string | null = null;
+    const server = await createGuestServer({ port: 0, store: testStore(), log: vi.fn(), healthHost: () => host });
+    const other = await createGuestServer({ port: 0, store: testStore(), log: vi.fn() });
+    handles.push(server, other);
+    const target = await server.openWayIn("custom");
+    host = new URL(target).host;
+    expect(await checkPublicUrl(target, server.listenerId)).toBe(true);
+    // Another connector's listener has another ID. It is not Ready.
+    expect(await checkPublicUrl(target, other.listenerId)).toBe(false);
+    // Without the configured hostname the listener does not answer.
+    host = null;
+    expect(await checkPublicUrl(target, server.listenerId)).toBe(false);
   });
 });
 

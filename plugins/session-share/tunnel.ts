@@ -17,13 +17,18 @@ interface StartTunnelOptions {
   cloudflaredPath: string;
   customHostname: string;
   tunnelToken: string;
+  /** The guest listener's own ID. Ready only when the health path returns it. */
+  listenerId: string;
   log(message: string): void;
-  /** One readiness try. True when the public URL answered. Tests pass a fake. */
-  checkReachability?(url: string): Promise<boolean>;
+  /** One readiness try. True when this listener answered. Tests pass a fake. */
+  checkReachability?(url: string, listenerId: string): Promise<boolean>;
 }
 
-/** One HTTPS request through the real hostname to the guest listener's health path. */
-export async function checkPublicUrl(url: string): Promise<boolean> {
+/**
+ * One HTTPS request through the real hostname to the guest listener's health
+ * path. Another connector on the same tunnel answers with another ID.
+ */
+export async function checkPublicUrl(url: string, listenerId: string): Promise<boolean> {
   try {
     const response = await fetch(`${url}${HEALTH_PATH}`, {
       cache: "no-store",
@@ -31,7 +36,7 @@ export async function checkPublicUrl(url: string): Promise<boolean> {
       signal: AbortSignal.timeout(5_000),
     });
     const body: unknown = await response.json();
-    return response.status === 200 && (body as { ready?: unknown } | null)?.ready === true;
+    return response.status === 200 && (body as { id?: unknown } | null)?.id === listenerId;
   } catch {
     return false;
   }
@@ -133,7 +138,8 @@ export async function startCloudflareTunnel(
   // Retry with backoff until the host answers. A slow check keeps the tunnel.
   const reachable = (async () => {
     for (let wait = 1_000; !exited(child); wait = Math.min(wait * 2, 10_000)) {
-      if (await check(publicUrl)) return;
+      // A result that arrives after cloudflared exited does not count.
+      if (await check(publicUrl, options.listenerId) && !exited(child)) return;
       await Promise.race([delay(wait, undefined, { ref: false }), closed]);
     }
     throw new Error("cloudflared exited before the public URL answered");

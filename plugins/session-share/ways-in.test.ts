@@ -288,9 +288,9 @@ describe("setup", () => {
       expect((await threadState(instance, "thr_setup")).unavailableReason).toMatch(/custom tunnel hostname and a Cloudflare tunnel token/);
       const status = await instance.harness.behavior.runCli(["status", "thr_setup"], {} as never) as { stdout: string };
       expect(status.stdout).toContain("Sharing: not available.");
-      expect(status.stdout).toContain("/settings/plugins/session-share");
+      expect(status.stdout).toContain("/plugins/session-share/setup");
 
-      expect(SETUP_MISSING_ERROR).toContain("/settings/plugins/session-share");
+      expect(SETUP_MISSING_ERROR).toContain("/plugins/session-share/setup");
       await expect(startRpc(instance, "thr_setup")).rejects.toThrow(SETUP_MISSING_ERROR);
       expect(await instance.harness.behavior.runCli(["start", "thr_setup"], {} as never))
         .toMatchObject({ exitCode: 1, stderr: SETUP_MISSING_ERROR });
@@ -552,22 +552,112 @@ describe("Ready", () => {
       expect(result.stderr).toMatch(/did not answer within 90 seconds/);
       expect(result.stdout).not.toContain("share.example.com");
 
-      // A slow check never stops the tunnel or changes the URL.
+      // A slow check never stops the tunnel. The owner sees no URL yet.
       await vi.advanceTimersByTimeAsync(10 * 60_000);
       expect(tunnel.stop).not.toHaveBeenCalled();
       expect(tunnel.start).toHaveBeenCalledTimes(1);
-      expect((await threadState(instance, "thr_slow")).share).toMatchObject({ publicUrl: preparing.publicUrl, ready: false });
+      expect(preparing.publicUrl).toBe("");
+      expect((await threadState(instance, "thr_slow")).share).toMatchObject({ publicUrl: "", ready: false });
 
-      // The host answers: the same URL becomes Ready.
+      // The host answers: the URL appears and is Ready.
       answer();
+      const url = `https://share.example.com/s/${preparing.id}/`;
       await vi.waitFor(async () => expect((await threadState(instance, "thr_slow")).share).toMatchObject({
-        publicUrl: preparing.publicUrl, ready: true,
+        publicUrl: url, ready: true,
       }));
       const ready = await instance.harness.behavior.runCli(["status", "thr_slow"], {} as never) as { stdout: string };
-      expect(ready.stdout).toContain(preparing.publicUrl);
+      expect(ready.stdout).toContain(url);
       expect(tunnel.start).toHaveBeenCalledTimes(1);
     } finally {
       vi.useRealTimers();
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+});
+
+describe("tunnel recovery", () => {
+  /** A tunnel that answers at once. The test ends its cloudflared by hand. */
+  function exitingTunnel(publicUrl = "https://share.example.com") {
+    const exit = Promise.withResolvers<void>();
+    const stop = vi.fn(async () => undefined);
+    tunnel.start.mockImplementationOnce(async () => ({ ...tunnel.handle(publicUrl), closed: exit.promise, stop }));
+    return { exit: exit.resolve, stop };
+  }
+
+  const hostnames = () => tunnel.start.mock.calls.map((call) => (call as unknown as [{ customHostname: string }])[0].customHostname);
+
+  it("clears Ready at once on a cloudflared exit and restarts on the live shares' hostname", async () => {
+    const instance = await host();
+    const first = exitingTunnel();
+    try {
+      await plugin(instance.bb);
+      const share = await approvedStart(instance, "thr_live");
+      await vi.waitFor(async () => expect((await threadState(instance, "thr_live")).share?.ready).toBe(true));
+      // A changed hostname applies only to new shares.
+      await instance.harness.behavior.setSettings({ customHostname: "other.example.com" });
+      // Another start holds the owner queue.
+      const hold = Promise.withResolvers<void>();
+      threadHolds.set("thr_busy", hold.promise);
+      await startRpc(instance, "thr_busy");
+      instance.harness.behavior.submitInteraction((await confirmForm(instance)).id, { approve: true });
+      await settle();
+
+      first.exit();
+      await vi.waitFor(async () => expect((await threadState(instance, "thr_live")).share).toMatchObject({ ready: false, publicUrl: "" }));
+      expect(tunnel.start).toHaveBeenCalledTimes(1);
+
+      hold.resolve();
+      await vi.waitFor(() => expect(tunnel.start).toHaveBeenCalledTimes(2));
+      expect(hostnames()).toEqual(["share.example.com", "share.example.com"]);
+      await vi.waitFor(async () => expect((await threadState(instance, "thr_live")).share).toMatchObject({
+        ready: true, publicUrl: `https://share.example.com/s/${share.id}/`,
+      }));
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
+  it("stops recovery when the last share is revoked", async () => {
+    const instance = await host();
+    const first = exitingTunnel();
+    const warn = vi.spyOn(instance.bb.log, "warn");
+    try {
+      await plugin(instance.bb);
+      const share = await approvedStart(instance, "thr_last");
+      // The restart is slow. The owner revokes the last share meanwhile.
+      const restart = Promise.withResolvers<ReturnType<typeof tunnel.handle>>();
+      const restartStop = vi.fn(async () => undefined);
+      tunnel.start.mockImplementationOnce(() => restart.promise);
+      first.exit();
+      await vi.waitFor(() => expect(tunnel.start).toHaveBeenCalledTimes(2));
+      expect(await instance.harness.behavior.callRpc("revoke", { shareId: share.id })).toEqual({ stopped: true });
+      restart.resolve({ ...tunnel.handle("https://share.example.com"), stop: restartStop });
+
+      // The new cloudflared stops at once, and no retry starts another.
+      await vi.waitFor(() => expect(restartStop).toHaveBeenCalled());
+      await settle();
+      expect(tunnel.start).toHaveBeenCalledTimes(2);
+      expect(warn).not.toHaveBeenCalledWith(expect.stringContaining("automatic retries"));
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
+  it("starts no retry after the last share is revoked during a failed restart", async () => {
+    const instance = await host();
+    const first = exitingTunnel();
+    try {
+      await plugin(instance.bb);
+      const share = await approvedStart(instance, "thr_failed");
+      const restart = Promise.withResolvers<never>();
+      tunnel.start.mockImplementationOnce(() => restart.promise);
+      first.exit();
+      await vi.waitFor(() => expect(tunnel.start).toHaveBeenCalledTimes(2));
+      await instance.harness.behavior.callRpc("revoke", { shareId: share.id });
+      restart.reject(new Error("cloudflared exited before the tunnel was ready"));
+      await new Promise((done) => setTimeout(done, 1_500));
+      expect(tunnel.start).toHaveBeenCalledTimes(2);
+    } finally {
       await instance.harness.lifecycle.dispose();
     }
   });
