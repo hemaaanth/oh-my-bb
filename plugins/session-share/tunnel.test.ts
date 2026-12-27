@@ -1,7 +1,7 @@
 import { writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { cloudflaredEnvironment, startCloudflareTunnel } from "./tunnel.js";
 
 const executables: string[] = [];
@@ -149,6 +149,30 @@ describe("startCloudflareTunnel", () => {
     // The check succeeds only after the exit. It does not count.
     answer.resolve(true);
     expect(await outcome).toBe("cloudflared exited before the public URL answered");
+  });
+
+  it("stops a cloudflared that is still connecting when its start is aborted", async () => {
+    // Never connects. It prints its pid, then waits.
+    const executable = await fakeCloudflared([
+      "process.stderr.write(`pid ${process.pid}\\n`, () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0));",
+    ]);
+    const logs: string[] = [];
+    const abort = new AbortController();
+    const started = Date.now();
+    const start = startCloudflareTunnel({
+      cloudflaredPath: executable,
+      customHostname: "review.example.com",
+      tunnelToken: "token",
+      listenerId: "listener-1",
+      log: (message) => logs.push(message),
+      signal: abort.signal,
+    });
+    await vi.waitFor(() => expect(logs[0]).toMatch(/^pid \d+$/));
+    abort.abort();
+    await expect(start).rejects.toThrow("cloudflared start was cancelled");
+    // Well before the 30 second connect timeout, and the child is gone.
+    expect(Date.now() - started).toBeLessThan(10_000);
+    expect(() => process.kill(Number(logs[0]!.slice(4)), 0)).toThrow();
   });
 
   it("rejects a missing executable without hanging during cleanup", async () => {

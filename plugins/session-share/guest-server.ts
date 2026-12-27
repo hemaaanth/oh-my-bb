@@ -799,7 +799,9 @@ export async function createGuestServer(
       // hostname reached this listener, with or without live shares.
       if (listener !== "local" && isPublicRead(request) && url.pathname === HEALTH_PATH) {
         const host = options.healthHost?.()?.toLowerCase();
-        if (host && request.headers.host?.toLowerCase() === host) sendJson(response, 200, { id: listenerId });
+        // The probe's fresh nonce comes back, so a cached answer cannot pass.
+        const nonce = /^[0-9a-f]{32}$/.exec(url.searchParams.get("nonce") ?? "")?.[0] ?? null;
+        if (host && request.headers.host?.toLowerCase() === host) sendJson(response, 200, { id: listenerId, nonce });
         else sendJson(response, 421, { error: "Unknown host." });
         return;
       }

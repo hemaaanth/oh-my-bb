@@ -1,4 +1,4 @@
-import { request as httpRequest } from "node:http";
+import { createServer as createHttpServer, request as httpRequest } from "node:http";
 import { connect } from "node:net";
 import { z } from "zod";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -1306,7 +1306,7 @@ describe("ways in", () => {
     // No share is registered here, and the hostname still answers.
     const health = await send(tunnelHost, "custom", HEALTH_PATH);
     expect(health.status).toBe(200);
-    expect(JSON.parse(health.text)).toEqual({ id: tunnelHost.listenerId });
+    expect(JSON.parse(health.text)).toEqual({ id: tunnelHost.listenerId, nonce: null });
     expect(tunnelHost.listenerId).toMatch(/^[0-9a-f]{32}$/);
     for (const host of ["evil.example", "127.0.0.1:1", `${publicHost}.evil.example`]) {
       expect((await send(tunnelHost, "custom", HEALTH_PATH, { host })).status, host).toBe(421);
@@ -1331,6 +1331,34 @@ describe("ways in", () => {
     // Without the configured hostname the listener does not answer.
     host = null;
     expect(await checkPublicUrl(target, server.listenerId)).toBe(false);
+  });
+
+  it("the production probe needs its fresh nonce back, so a cached answer is not Ready", async () => {
+    let host: string | null = null;
+    const server = await createGuestServer({ port: 0, store: testStore(), log: vi.fn(), healthHost: () => host });
+    handles.push(server);
+    const target = await server.openWayIn("custom");
+    host = new URL(target).host;
+    const nonce = "a".repeat(32);
+    const fresh = await fetch(`${target}${HEALTH_PATH}?nonce=${nonce}`);
+    expect(fresh.headers.get("cache-control")).toBe("no-store");
+    const cached = await fresh.text();
+    expect(JSON.parse(cached)).toEqual({ id: server.listenerId, nonce });
+    // Only a 32-hex nonce comes back.
+    expect(await (await fetch(`${target}${HEALTH_PATH}?nonce=%3Cscript%3E`)).json()).toEqual({ id: server.listenerId, nonce: null });
+    // A cache that replays the old answer has the right ID but an old nonce.
+    const replay = createHttpServer((_request, response) => {
+      response.setHeader("content-type", "application/json");
+      response.end(cached);
+    });
+    await new Promise<void>((done) => replay.listen(0, "127.0.0.1", done));
+    try {
+      const { port } = replay.address() as { port: number };
+      expect(await checkPublicUrl(`http://127.0.0.1:${port}`, server.listenerId)).toBe(false);
+      expect(await checkPublicUrl(target, server.listenerId)).toBe(true);
+    } finally {
+      await new Promise((done) => replay.close(done));
+    }
   });
 });
 

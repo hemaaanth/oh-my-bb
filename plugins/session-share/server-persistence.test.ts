@@ -952,6 +952,94 @@ describe("persistent session shares", () => {
     }
   });
 
+  it("builds status and rotate replies after their last wait, so a tunnel exit during it hides the link", async () => {
+    const exit = Promise.withResolvers<void>();
+    tunnel.start.mockImplementationOnce(async () => ({
+      publicUrl: "https://share.example.test", reachable: Promise.resolve(), closed: exit.promise, stop: tunnel.stop,
+    })).mockImplementationOnce(async () => ({
+      // The restart stays Preparing.
+      publicUrl: "https://share.example.test", reachable: new Promise<void>(() => undefined), closed: new Promise<void>(() => undefined), stop: tunnel.stop,
+    }));
+    let issueGate: Promise<void> | null = null;
+    const issuing = Promise.withResolvers<void>();
+    const instance = await reviewHost(async () => ({ ok: true }), {
+      issue: async (input) => {
+        if (issueGate) {
+          issuing.resolve();
+          await issueGate;
+        }
+        return { reviewRef: input.reviewRef, pass: "pass_rotated", expiresAt: Date.now() + 3_600_000 };
+      },
+    });
+    // `status` waits on the settings. The test holds that wait.
+    let settingsGate: Promise<void> | null = null;
+    const reading = Promise.withResolvers<void>();
+    const define = instance.bb.settings.define.bind(instance.bb.settings);
+    instance.bb.settings.define = ((spec: never) => {
+      const defined = define(spec);
+      return Object.assign(Object.create(defined), {
+        get: async () => {
+          const value = await defined.get();
+          if (settingsGate) {
+            reading.resolve();
+            await settingsGate;
+          }
+          return value;
+        },
+      });
+    }) as never;
+    try {
+      await plugin(instance.bb);
+      const share = await startPassword(instance, "thr_exit_wait", { mode: "review" });
+      const gate = Promise.withResolvers<void>();
+      issueGate = gate.promise;
+      settingsGate = gate.promise;
+      const status = instance.harness.behavior.callRpc("status", { threadId: "thr_exit_wait" });
+      const rotated = instance.harness.behavior.callRpc("rotate", { shareId: share.id });
+      await Promise.all([reading.promise, issuing.promise]);
+      exit.resolve();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      gate.resolve();
+      for (const reply of await Promise.all([status, rotated]) as Array<{ share: unknown }>) {
+        expect(reply.share).toMatchObject({ id: share.id, ready: false, publicUrl: "" });
+      }
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
+  it("reads Ready when a review share is registered, after its Pinpoint wait", async () => {
+    const reach = Promise.withResolvers<void>();
+    tunnel.start.mockImplementationOnce(async () => ({
+      publicUrl: "https://share.example.test", reachable: reach.promise, closed: new Promise<void>(() => undefined), stop: tunnel.stop,
+    }));
+    const gate = Promise.withResolvers<void>();
+    const issuing = Promise.withResolvers<void>();
+    const instance = await reviewHost(async (method) => method === "liveTarget" ? { url: "http://preview.example.test/" } : { ok: true }, {
+      issue: async (input) => {
+        issuing.resolve();
+        await gate.promise;
+        return { reviewRef: input.reviewRef, pass: "pass_1", expiresAt: Date.now() + 3_600_000 };
+      },
+    });
+    try {
+      await plugin(instance.bb);
+      const started = instance.harness.behavior.callRpc("start", { threadId: "thr_wait_ready", durationMinutes: 60, mode: "review" });
+      // The tunnel becomes Ready while the new review waits for its pass.
+      await issuing.promise;
+      reach.resolve();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      gate.resolve();
+      const { share } = await started as { share: StartedShare };
+      const { share: current } = await instance.harness.behavior.callRpc("share", { threadId: "thr_wait_ready" }) as {
+        share: { ready: boolean; publicUrl: string };
+      };
+      expect(current).toMatchObject({ ready: true, publicUrl: `https://share.example.test/s/${share.id}/` });
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
   it("asks Pinpoint for one pass per review and sends it on every guest call, never to the guest", async () => {
     const previewUrl = "http://preview.example.test/";
     const row = {

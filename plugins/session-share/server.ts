@@ -752,6 +752,8 @@ export default async function plugin(bb: BbPluginApi) {
   /** Background stops of tunnels and the guest server. Await before reuse. */
   let teardown: Promise<void> = Promise.resolve();
   const tunnelState: TunnelState = { handle: null, host: null, ready: false, retryCount: 0 };
+  /** Aborts a recovery start that is still connecting when the last share stops. */
+  let recovery: AbortController | null = null;
   // Owner actions (start, revoke, rotate, restore) share one queue. Guest
   // requests use a queue per share, so a busy guest never delays a revoke.
   const serialize = createQueue();
@@ -1007,13 +1009,15 @@ export default async function plugin(bb: BbPluginApi) {
     await server.openWayIn("custom");
     // The caller closes the listener. Open no tunnel for a cancelled start.
     if (signal?.aborted) throw new Error(START_CANCELLED);
-    tunnelState.host = configuration.customHostname;
+    // Live shares keep their hostname. A changed setting waits until none are left.
+    if (shares.size === 0 || !tunnelState.host) tunnelState.host = configuration.customHostname;
     const tunnel = await startCloudflareTunnel({
       cloudflaredPath: configuration.cloudflaredPath,
-      customHostname: configuration.customHostname,
+      customHostname: tunnelState.host,
       tunnelToken: configuration.tunnelToken,
       listenerId: server.listenerId,
       log: (message) => bb.log.info(`[cloudflared] ${message}`),
+      signal,
     });
     tunnelState.handle = tunnel;
     void tunnel.reachable.then(
@@ -1041,17 +1045,19 @@ export default async function plugin(bb: BbPluginApi) {
       customHostname: new URL(failed.publicUrl).host,
     };
     if (setupMissing(tunnelConfiguration)) return;
+    const stop = recovery = new AbortController();
     // Stop when the last share stops, before and after each try.
     while (tunnelState.retryCount < 3 && !tunnelState.handle && shares.size > 0 && guestServer) {
       tunnelState.retryCount += 1;
       try {
-        await ensureTunnel(tunnelConfiguration, guestServer);
+        await ensureTunnel(tunnelConfiguration, guestServer, stop.signal);
         if (shares.size === 0) await stopUnusedInfrastructure();
       } catch (error) {
         bb.log.warn(`could not restart the tunnel: ${String(error)}`);
         await delay(1_000, undefined, { ref: false });
       }
     }
+    if (recovery === stop) recovery = null;
     if (!tunnelState.handle && shares.size > 0) bb.log.warn("The tunnel failed after three automatic retries.");
   }
 
@@ -1110,6 +1116,7 @@ export default async function plugin(bb: BbPluginApi) {
     if (shareIdByThread.get(threadId) === shareId) {
       shareIdByThread.delete(threadId);
     }
+    if (shares.size === 0) recovery?.abort();
     // Access is closed above. A failed delete must not skip the teardown.
     const rowGone = deleteStoredRow(shareId);
     // Only review shares hold a Pinpoint pass.
@@ -1381,7 +1388,8 @@ export default async function plugin(bb: BbPluginApi) {
         localUrl: `${server.localUrl}${path}`,
         access: accessCredentials ? "password" : "invite",
         previewUrl,
-        ready: tunnelState.ready,
+        // Set from the tunnel when the share is registered, after every wait.
+        ready: false,
         startedAt,
         expiresAt,
         lockedUntil: null,
@@ -1799,6 +1807,7 @@ export default async function plugin(bb: BbPluginApi) {
         reviewRef,
       });
       const expiryTimer = expiresAt === null ? null : armExpiry(shareId, expiresAt);
+      status.ready = tunnelState.ready;
       registered = true;
       shares.set(shareId, {
         status,
@@ -1906,8 +1915,10 @@ export default async function plugin(bb: BbPluginApi) {
       state: "rotated",
     });
     // Calls the old guests already sent to Pinpoint carry the old pass.
+    const cutOff = await active.cutOffGuests();
+    // Built after the wait, so a tunnel exit during it hides the link.
     const share = { ...ownerShare(active.status), accessCode };
-    return await active.cutOffGuests() ? { share } : { share, warning: CUT_OFF_NOT_CONFIRMED_WARNING };
+    return cutOff ? { share } : { share, warning: CUT_OFF_NOT_CONFIRMED_WARNING };
   }
 
   /**
@@ -2011,6 +2022,7 @@ export default async function plugin(bb: BbPluginApi) {
     const tunnel = tunnelState.handle;
     guestServer = null;
     Object.assign(tunnelState, { handle: null, host: null, ready: false, retryCount: 0 });
+    recovery?.abort();
     await Promise.allSettled([
       teardown,
       ...(tunnel ? [tunnel.stop()] : []),
@@ -2021,10 +2033,13 @@ export default async function plugin(bb: BbPluginApi) {
 
   bb.rpc.register(rpcContract, {
     async status({ threadId }) {
+      // Read the share after the last await, so its Ready state is current.
+      const unavailableReason = await setupProblem(normalizeTunnelConfiguration(await settings.get()));
+      const share = currentThreadShare(threadId);
       return {
-        share: currentThreadShare(threadId),
-        unavailableReason: await setupProblem(normalizeTunnelConfiguration(await settings.get())),
-        pinpointTargetUrl: currentThreadShare(threadId)?.previewUrl ?? null,
+        share,
+        unavailableReason,
+        pinpointTargetUrl: share?.previewUrl ?? null,
         pending: pendingStatus(threadId),
       };
     },
@@ -2260,12 +2275,12 @@ export default async function plugin(bb: BbPluginApi) {
         if (command === "status") {
           const threadId = positionals[0] ?? ctx.threadId;
           if (!threadId) return { exitCode: 1, stderr: "No thread id." };
+          const problem = await setupProblem(normalizeTunnelConfiguration(await settings.get()));
           const persisted = storedShareByThread(threadId);
           const status =
             persisted && persistentShareIsCurrent(persisted)
               ? persistentShareStatus(persisted)
               : null;
-          const problem = await setupProblem(normalizeTunnelConfiguration(await settings.get()));
           return {
             exitCode: 0,
             stdout: `${status ? describeShare(status, listGuests(status.id)) : "No stored share for that thread."}\nSharing: ${problem ? `not available. ${problem} Setup guide: ${SETUP_PAGE}` : "available"}`,

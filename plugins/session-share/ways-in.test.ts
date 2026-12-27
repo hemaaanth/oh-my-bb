@@ -631,6 +631,8 @@ describe("tunnel recovery", () => {
       first.exit();
       await vi.waitFor(() => expect(tunnel.start).toHaveBeenCalledTimes(2));
       expect(await instance.harness.behavior.callRpc("revoke", { shareId: share.id })).toEqual({ stopped: true });
+      // The start still connecting is told to stop at once.
+      expect((tunnel.start.mock.calls[1] as unknown as [{ signal: AbortSignal }])[0].signal.aborted).toBe(true);
       restart.resolve({ ...tunnel.handle("https://share.example.com"), stop: restartStop });
 
       // The new cloudflared stops at once, and no retry starts another.
@@ -642,6 +644,35 @@ describe("tunnel recovery", () => {
       await instance.harness.lifecycle.dispose();
     }
   });
+
+  it("starts every tunnel on the live shares' hostname until no share is left", async () => {
+    const instance = await host();
+    const first = exitingTunnel();
+    const warn = vi.spyOn(instance.bb.log, "warn");
+    try {
+      await plugin(instance.bb);
+      const live = await approvedStart(instance, "thr_old_host");
+      await instance.harness.behavior.setSettings({ customHostname: "other.example.com" });
+      // Recovery fails three times and gives up.
+      for (let index = 0; index < 3; index += 1) {
+        tunnel.start.mockImplementationOnce(async () => {
+          throw new Error("cloudflared exited before the tunnel was ready");
+        });
+      }
+      first.exit();
+      await vi.waitFor(() => expect(warn).toHaveBeenCalledWith(expect.stringContaining("automatic retries")), { timeout: 8_000 });
+      // A new share while the old one is live keeps the old hostname.
+      const second = await approvedStart(instance, "thr_new_share");
+      expect(hostnames()).toEqual(Array(5).fill("share.example.com"));
+      // With no share left, the new setting applies.
+      await instance.harness.behavior.callRpc("revoke", { shareId: live.id });
+      await instance.harness.behavior.callRpc("revoke", { shareId: second.id });
+      await approvedStart(instance, "thr_after");
+      expect(hostnames().at(-1)).toBe("other.example.com");
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  }, 15_000);
 
   it("starts no retry after the last share is revoked during a failed restart", async () => {
     const instance = await host();

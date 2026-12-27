@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { HEALTH_PATH } from "./contract.js";
 
@@ -20,6 +21,8 @@ interface StartTunnelOptions {
   /** The guest listener's own ID. Ready only when the health path returns it. */
   listenerId: string;
   log(message: string): void;
+  /** Stops a start that is still connecting, for example when the last share stops. */
+  signal?: AbortSignal;
   /** One readiness try. True when this listener answered. Tests pass a fake. */
   checkReachability?(url: string, listenerId: string): Promise<boolean>;
 }
@@ -29,14 +32,16 @@ interface StartTunnelOptions {
  * path. Another connector on the same tunnel answers with another ID.
  */
 export async function checkPublicUrl(url: string, listenerId: string): Promise<boolean> {
+  // The ID stops another connector. The fresh nonce stops a cached answer.
+  const nonce = randomBytes(16).toString("hex");
   try {
-    const response = await fetch(`${url}${HEALTH_PATH}`, {
+    const response = await fetch(`${url}${HEALTH_PATH}?nonce=${nonce}`, {
       cache: "no-store",
       redirect: "manual",
       signal: AbortSignal.timeout(5_000),
     });
-    const body: unknown = await response.json();
-    return response.status === 200 && (body as { id?: unknown } | null)?.id === listenerId;
+    const body = await response.json() as { id?: unknown; nonce?: unknown } | null;
+    return response.status === 200 && body?.id === listenerId && body?.nonce === nonce;
   } catch {
     return false;
   }
@@ -123,6 +128,9 @@ export async function startCloudflareTunnel(
     30_000,
   );
   timeout.unref?.();
+  const cancel = () => reject(new Error("cloudflared start was cancelled"));
+  options.signal?.addEventListener("abort", cancel, { once: true });
+  if (options.signal?.aborted) cancel();
 
   try {
     await connected;
@@ -131,6 +139,7 @@ export async function startCloudflareTunnel(
     throw error;
   } finally {
     clearTimeout(timeout);
+    options.signal?.removeEventListener("abort", cancel);
   }
   const publicUrl = `https://${options.customHostname}`;
   const closed = waitForExit(child);
