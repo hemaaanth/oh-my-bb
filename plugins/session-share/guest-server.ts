@@ -13,7 +13,7 @@ import {
   favicon,
   renderOpenGraphImage,
 } from "./social-assets.js";
-import type { ShareStatus, TunnelMode } from "./contract.js";
+import { HEALTH_PATH, type ShareStatus, type TunnelMode } from "./contract.js";
 import { PREVIEW_ERROR_HEADERS, preparedPreviewSchema, PREVIEW_MAX_BYTES } from "./preview-contract.js";
 import type { GuestRow } from "./guest-review-contract.js";
 import { guestCan, pinpointPermissions, type GuestAction, type GuestRole } from "./guest-role.js";
@@ -305,9 +305,8 @@ export interface WatchingGuest {
 
 interface GuestServerOptions {
   /**
-   * The custom Cloudflare tunnel's port. cloudflared sends guest traffic
-   * here. Quick tunnels get their own random port. Only the Cloudflare
-   * listeners read `cf-connecting-ip`. A separate loopback listener on a
+   * The named Cloudflare tunnel's port. cloudflared sends guest traffic
+   * here. Only the Cloudflare listener reads `cf-connecting-ip`. A separate loopback listener on a
    * random port serves local requests and never reads it.
    */
   port: number;
@@ -536,9 +535,8 @@ interface RequestAccess {
  * reads `cf-connecting-ip`, which the Cloudflare edge sets.
  *
  * shortcut: the tunnel listener is a loopback TCP port, so a local process
- * can also reach it and set `cf-connecting-ip`. cloudflared quick tunnels
- * cannot target a Unix socket (`--url` is required and `--unix-socket` must
- * be used alone). The share-wide lock does not depend on this header, so it
+ * can also reach it and set `cf-connecting-ip`. The named tunnel's ingress
+ * is set in the Cloudflare dashboard and names this TCP port. The share-wide lock does not depend on this header, so it
  * still bounds guessing. Move to a 0600 Unix socket if cloudflared allows it.
  */
 function requestAccess(
@@ -816,6 +814,12 @@ export async function createGuestServer(
         url.pathname === "/favicon-32x32-dark.png"
       ) {
         sendPng(response, darkFavicon, request.method);
+        return;
+      }
+      // The tunnel's readiness check. It proves a request through the public
+      // hostname reached this listener. It reads and reveals nothing.
+      if (isPublicRead(request) && url.pathname === HEALTH_PATH) {
+        sendJson(response, 200, { ready: true });
         return;
       }
       if (isPublicRead(request) && url.pathname === "/") {
@@ -1392,7 +1396,7 @@ export async function createGuestServer(
     if (pending) return pending;
     const started = (async () => {
       const server = createServer(handle(mode));
-      const target = `http://127.0.0.1:${await listen(server, mode === "custom" ? options.port : 0)}`;
+      const target = `http://127.0.0.1:${await listen(server, options.port)}`;
       open.set(mode, { server, target });
       return target;
     })().finally(() => opening.delete(mode));
@@ -1411,10 +1415,7 @@ export async function createGuestServer(
   return {
     localUrl: `http://127.0.0.1:${localPort}`,
     get wayInTargets() {
-      return {
-        custom: open.get("custom")?.target ?? null,
-        quick: open.get("quick")?.target ?? null,
-      };
+      return { custom: open.get("custom")?.target ?? null };
     },
     openWayIn,
     closeWayIn,

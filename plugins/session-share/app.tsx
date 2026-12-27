@@ -24,8 +24,6 @@ import type {
   ShareGuestStatus,
   ShareMode,
   ShareStatus,
-  TunnelMode,
-  WayInAvailability,
 } from "./contract";
 import {
   OPEN_SHARE,
@@ -53,16 +51,9 @@ const LazySetupPage = experimental_lazy(() =>
 );
 
 interface ConfigurationState {
-  customHostname: string;
-  cloudflaredAvailable: boolean;
-  customConfigured: boolean;
-  waysIn: Record<TunnelMode, WayInAvailability>;
+  /** Null when sharing can start. */
+  unavailableReason: string | null;
 }
-
-const WAY_IN_NAMES: Record<TunnelMode, string> = {
-  quick: "a Cloudflare quick tunnel",
-  custom: "your Cloudflare custom hostname",
-};
 
 function Warning({ children, role }: { children: React.ReactNode; role?: "alert" }) {
   return (
@@ -286,10 +277,13 @@ function WatchingDot() {
 /** Named guests of an invite share. Each guest gets one link that works once. */
 function GuestsSection({
   shareId,
+  ready,
   reviewEnabled,
   announce,
 }: {
   shareId: string;
+  /** No invite link while the share is preparing. */
+  ready: boolean;
   reviewEnabled: boolean;
   announce(text: string, isError?: boolean): void;
 }) {
@@ -395,7 +389,7 @@ function GuestsSection({
             ))}
           </ul>
         )}
-        {shownLink && (
+        {ready && shownLink && (
           <div className="space-y-1.5 rounded-md border border-border bg-muted/30 p-3">
             <CopyField
               label={`Link for ${shownLink.name}`}
@@ -409,7 +403,7 @@ function GuestsSection({
           </div>
         )}
       </section>
-      <section className="space-y-1.5">
+      {ready && <section className="space-y-1.5">
         <SectionHeading>Add guest</SectionHeading>
         <div className="flex h-8 items-stretch gap-2">
           <input
@@ -438,7 +432,7 @@ function GuestsSection({
             Add
           </Button>
         </div>
-      </section>
+      </section>}
     </>
   );
 }
@@ -522,12 +516,7 @@ function SessionSharePanel({ threadId, onClose }: { threadId: string; onClose():
     if (version !== requestVersion.current) return;
     setShare(result.share);
     setPending(result.pending);
-    setConfiguration({
-      customHostname: result.customHostname,
-      cloudflaredAvailable: result.cloudflaredAvailable,
-      customConfigured: result.customConfigured,
-      waysIn: result.waysIn,
-    });
+    setConfiguration({ unavailableReason: result.unavailableReason });
     if (!checkedTarget.current) {
       checkedTarget.current = true;
       if (result.share) {
@@ -590,7 +579,6 @@ function SessionSharePanel({ threadId, onClose }: { threadId: string; onClose():
     if (operation.current || !configuration || !mode) return;
     operation.current = true;
     requestVersion.current++;
-    const tunnelMode: TunnelMode = configuration.customHostname.trim() ? "custom" : "quick";
     setBusy(true);
     announce("");
     try {
@@ -598,12 +586,11 @@ function SessionSharePanel({ threadId, onClose }: { threadId: string; onClose():
         threadId,
         durationMinutes: Number(durationMinutes),
         mode,
-        tunnelMode,
       });
       setShare(result.share);
       setPending(result.pending);
       if (result.share) {
-        announce(result.share.ready ? "Viewer is ready. Add a guest to get a link." : "Publishing DNS…");
+        announce(result.share.ready ? "Viewer is ready. Add a guest to get a link." : "Preparing the link…");
       } else {
         // Every start waits for the owner's OK in the thread composer,
         // which this dialog covers. Approving there opens the dialog again.
@@ -717,19 +704,21 @@ function SessionSharePanel({ threadId, onClose }: { threadId: string; onClose():
           </div>
         </section>
 
-        <CopyField
-          label="Public link"
-          onCopied={() => announce("Link copied.")}
-          onCopyFailed={() => announce("Could not copy the link.", true)}
-          value={share.publicUrl}
-        />
-        {share.addressChanged && (
-          <Warning role="alert">
-            <p>The address changed after a restart. Links you have not sent yet name the old address: resend them.</p>
-          </Warning>
+        {/* No link while preparing: a browser that opens it too early can cache a miss. */}
+        {share.ready ? (
+          <CopyField
+            label="Public link"
+            onCopied={() => announce("Link copied.")}
+            onCopyFailed={() => announce("Could not copy the link.", true)}
+            value={share.publicUrl}
+          />
+        ) : (
+          <p className="text-xs text-muted-foreground">
+            Checking that the link answers. It appears here once the share is live.
+          </p>
         )}
         {share.access === "invite" ? (
-          <GuestsSection announce={announce} key={share.id} reviewEnabled={share.mode === "review"} shareId={share.id} />
+          <GuestsSection announce={announce} key={share.id} ready={share.ready} reviewEnabled={share.mode === "review"} shareId={share.id} />
         ) : code ? (
           <div className="space-y-1.5">
             <CopyField
@@ -759,15 +748,12 @@ function SessionSharePanel({ threadId, onClose }: { threadId: string; onClose():
         )}
 
         <div className="flex items-center gap-2">
-          <Button
-            className="flex-1"
-            disabled={!share.ready}
-            onClick={() => openUrl(share.publicUrl)}
-            type="button"
-          >
-            Open viewer
-            <Icon name="ExternalLink" />
-          </Button>
+          {share.ready && (
+            <Button className="flex-1" onClick={() => openUrl(share.publicUrl)} type="button">
+              Open viewer
+              <Icon name="ExternalLink" />
+            </Button>
+          )}
           {share.access === "password" && (
             <Button disabled={busy} onClick={() => void rotate()} type="button" variant="outline">
               <Icon name="RotateCcw" />
@@ -836,11 +822,8 @@ function SessionSharePanel({ threadId, onClose }: { threadId: string; onClose():
   }
 
   const missingPinpointTarget = mode === "review" && !targetUrl;
-  const availability = configuration.waysIn[configuration.customHostname.trim() ? "custom" : "quick"];
-  const sharingUnavailable =
-    !mode ||
-    !availability.available ||
-    missingPinpointTarget;
+  const { unavailableReason } = configuration;
+  const sharingUnavailable = !mode || unavailableReason !== null || missingPinpointTarget;
 
   return (
     <form
@@ -880,15 +863,14 @@ function SessionSharePanel({ threadId, onClose }: { threadId: string; onClose():
         />
       </div>
 
-      {!availability.available && (
+      {unavailableReason !== null ? (
         <Warning>
           <p>
-            Cloudflare is not available. {availability.reason}{" "}
+            Sharing is not available. {unavailableReason}{" "}
             <SetupLink onNavigate={onClose} />
           </p>
         </Warning>
-      )}
-      {availability.available && (
+      ) : (
         <p className="text-xs text-muted-foreground">
           You approve the public link in the thread composer before it opens.
         </p>
@@ -984,14 +966,11 @@ function SessionShareOverlay() {
 }
 
 /**
- * The owner's answer before a public way in opens. It renders in the thread
+ * The owner's answer before a public link opens. It renders in the thread
  * composer from bb.ui.requestInput. No answer in 5 minutes means no.
  */
 function PublicShareConfirm({ interaction, submit }: PluginPendingInteractionProps) {
   const [sending, setSending] = useState(false);
-  const payload = interaction.payload;
-  const raw = payload && typeof payload === "object" && !Array.isArray(payload) ? payload.tunnelMode : null;
-  const tunnelMode = typeof raw === "string" && raw in WAY_IN_NAMES ? raw as TunnelMode : null;
   function answer(approve: boolean) {
     if (sending) return;
     setSending(true);
@@ -1005,7 +984,7 @@ function PublicShareConfirm({ interaction, submit }: PluginPendingInteractionPro
     <div className="space-y-2 p-3 text-sm">
       <p className="font-medium text-foreground">{interaction.title}</p>
       <p className="text-muted-foreground">
-        Session Share wants to open a public link to this thread through {tunnelMode ? WAY_IN_NAMES[tunnelMode] : "a public way in"}.
+        Session Share wants to open a public link to this thread through your Cloudflare custom hostname.
         Anyone with a guest link can reach it.
       </p>
       <p className="text-xs text-muted-foreground">No answer in 5 minutes means no.</p>

@@ -94,9 +94,12 @@ async function answerConfirm<T>(instance: FakePluginHost, run: Promise<T>, answe
   return run;
 }
 
+/** The custom hostname and token every share needs. Tests may override them. */
+const SHARING_SETTINGS = { customHostname: "share.example.test", tunnelToken: "test-token" };
+
 /** A fake host whose owner approves every public start. */
-function createFakePluginHost(...args: Parameters<typeof createRawFakePluginHost>): FakePluginHost {
-  return ownerApproves(createRawFakePluginHost(...args));
+function createFakePluginHost(options: Parameters<typeof createRawFakePluginHost>[0] = {}): FakePluginHost {
+  return ownerApproves(createRawFakePluginHost({ ...options, settings: { ...SHARING_SETTINGS, ...options.settings } }));
 }
 
 function ownerApproves(instance: FakePluginHost): FakePluginHost {
@@ -138,11 +141,10 @@ function ownerApproves(instance: FakePluginHost): FakePluginHost {
   return instance;
 }
 
-/** The quick way in's own listener: the address the last tunnel started with. */
-function quickPort(): number {
-  const options = (tunnel.start.mock.lastCall as unknown[] | undefined)?.[0] as { localUrl?: string } | undefined;
-  if (!options?.localUrl) throw new Error("No tunnel started yet.");
-  return Number(new URL(options.localUrl).port);
+/** The tunnel listener is the viewer port of the last host made. */
+let lastViewerPort = 0;
+function tunnelPort(): number {
+  return lastViewerPort;
 }
 
 describe("persistent session shares", () => {
@@ -186,7 +188,6 @@ describe("persistent session shares", () => {
         threadId: "thr_durable",
         durationMinutes: 0,
         mode: "view",
-        tunnelMode: "custom",
       })) as {
         share: {
           id: string;
@@ -289,7 +290,7 @@ describe("persistent session shares", () => {
       const result = await instance.harness.behavior.callRpc("status", { threadId: "thr_standalone" });
       service.controller.abort();
       await service.done;
-      expect(result).toMatchObject({ share: null, cloudflaredAvailable: true, pinpointTargetUrl: null });
+      expect(result).toMatchObject({ share: null, unavailableReason: null, pinpointTargetUrl: null });
       expect(instance.harness.inspection.sdk.callsTo("plugins.callRpc")).toEqual([]);
     } finally {
       await instance.harness.lifecycle.dispose();
@@ -308,7 +309,7 @@ describe("persistent session shares", () => {
     });
     try {
       await plugin(instance.bb);
-      await instance.harness.behavior.callRpc("start", { threadId: "thr_long", durationMinutes: 525_600, mode: "view", tunnelMode: "quick" });
+      await instance.harness.behavior.callRpc("start", { threadId: "thr_long", durationMinutes: 525_600, mode: "view" });
       await vi.advanceTimersByTimeAsync(2_147_483_647 + 1);
       expect(await instance.harness.behavior.callRpc("share", { threadId: "thr_long" })).toMatchObject({ share: { threadId: "thr_long" } });
       await vi.advanceTimersByTimeAsync(525_600 * 60_000 - 2_147_483_647);
@@ -320,11 +321,12 @@ describe("persistent session shares", () => {
   });
 
   type HostOptions = NonNullable<Parameters<typeof createFakePluginHost>[0]>;
-  function quickHost(
+  function shareHost(
     port: number,
     sdk: HostOptions["sdk"] = {},
     extra: Pick<HostOptions, "experimental_callHostRpc" | "appUrl"> = {},
   ) {
+    lastViewerPort = port;
     return createFakePluginHost({
       pluginId: "session-share",
       ...extra,
@@ -346,9 +348,9 @@ describe("persistent session shares", () => {
     link: string;
   };
 
-  async function start(instance: FakePluginHost, threadId: string, tunnelMode: "quick" | "custom" = "quick") {
+  async function start(instance: FakePluginHost, threadId: string) {
     return ((await instance.harness.behavior.callRpc("start", {
-      threadId, durationMinutes: 60, mode: "view", tunnelMode,
+      threadId, durationMinutes: 60, mode: "view",
     })) as { share: StartedShare }).share;
   }
 
@@ -388,7 +390,7 @@ describe("persistent session shares", () => {
   async function startPassword(
     instance: FakePluginHost,
     threadId: string,
-    options: { mode?: "view" | "review"; tunnelMode?: "quick" | "custom"; previewUrl?: string | null } = {},
+    options: { mode?: "view" | "review"; previewUrl?: string | null } = {},
   ): Promise<StartedShare & { accessCode: string }> {
     const mode = options.mode ?? "view";
     const accessCode = `legacy-code-${randomInt(1000, 10_000)}`;
@@ -399,7 +401,7 @@ describe("persistent session shares", () => {
       threadId,
       title: `Session ${threadId}`,
       mode,
-      tunnelMode: options.tunnelMode ?? "quick",
+      tunnelMode: "custom",
       publicUrl: `https://share.example.test/s/${id}/`,
       accessCredentials: await hashAccessCode(accessCode),
       previewUrl: options.previewUrl ?? (mode === "review" ? "http://preview.example.test/" : null),
@@ -420,7 +422,7 @@ describe("persistent session shares", () => {
     // The newest realtime connection callback, so a test can drop realtime.
     let connection: ((event: { state: string; reconnected: boolean; reconnectDelayMs: number }) => void) | null = null;
     const timeline = { rows: [] as Array<Record<string, unknown>>, maxSeq: 0, hold: null as Promise<void> | null };
-    const instance = quickHost(port, {
+    const instance = shareHost(port, {
       subscribe: (input: { event: string; callback: (event: never) => void }) => {
         subscriptions.open += 1;
         if (input.event === "realtime:connection") connection = input.callback as typeof connection;
@@ -560,7 +562,7 @@ describe("persistent session shares", () => {
   });
 
   it("shows the access code once, never lists it, and rotates it", async () => {
-    const instance = quickHost(await availablePort());
+    const instance = shareHost(await availablePort());
     try {
       await plugin(instance.bb);
       // Only an old password share has a code. A new share has none.
@@ -605,7 +607,7 @@ describe("persistent session shares", () => {
 
   it("finishes the last revoke within one second with 20 guest sessions and a slow tunnel stop", async () => {
     let hang = false;
-    const instance = quickHost(await availablePort(), {
+    const instance = shareHost(await availablePort(), {
       threads: {
         get: async ({ threadId }) => makeThreadResponse({ id: threadId, environmentId: null }),
         timeline: () => hang ? new Promise<never>(() => undefined) : Promise.resolve({ rows: [] } as never),
@@ -642,14 +644,14 @@ describe("persistent session shares", () => {
 
   it("records a lockout and tells the owner by realtime", async () => {
     const viewerPort = await availablePort();
-    const instance = quickHost(viewerPort);
+    const instance = shareHost(viewerPort);
     try {
       await plugin(instance.bb);
       const share = await startPassword(instance, "thr_locked");
       // The tunnel listener is the viewer port. It trusts cf-connecting-ip.
       const attempts = Array.from({ length: 30 }, (_, index) => new Promise<number>((resolve, reject) => {
         const outgoing = httpRequest({
-          host: "127.0.0.1", port: quickPort(), method: "POST", path: `/s/${share.id}/api/unlock`,
+          host: "127.0.0.1", port: tunnelPort(), method: "POST", path: `/s/${share.id}/api/unlock`,
           headers: {
             host: "share.example.test",
             origin: "https://share.example.test",
@@ -680,7 +682,7 @@ describe("persistent session shares", () => {
   it("stops the guest server when the tunnel does not start", async () => {
     tunnel.start.mockClear();
     const viewerPort = await availablePort();
-    const instance = quickHost(viewerPort);
+    const instance = shareHost(viewerPort);
     try {
       await plugin(instance.bb);
       tunnel.start.mockRejectedValueOnce(new Error("cloudflared exited"));
@@ -699,7 +701,7 @@ describe("persistent session shares", () => {
     tunnel.start.mockClear();
     tunnel.stop.mockClear();
     const viewerPort = await availablePort();
-    const instance = quickHost(viewerPort);
+    const instance = shareHost(viewerPort);
     try {
       await plugin(instance.bb);
       const database = instance.bb.storage.database() as unknown as { exec(sql: string): void };
@@ -715,7 +717,7 @@ describe("persistent session shares", () => {
   });
 
   it("keeps the old code working when a rotate cannot be saved", async () => {
-    const instance = quickHost(await availablePort());
+    const instance = shareHost(await availablePort());
     try {
       await plugin(instance.bb);
       const share = await startPassword(instance, "thr_rotate");
@@ -728,21 +730,25 @@ describe("persistent session shares", () => {
     }
   });
 
-  it("cuts guest access within one second while another start waits for a slow teardown", async () => {
+  it("cuts guest access within one second while another start holds the owner queue", async () => {
     const instance = createFakePluginHost({
       pluginId: "session-share",
-      settings: { viewerPort: String(await availablePort()), customHostname: "share.example.test", tunnelToken: "test-token" },
-      sdk: { threads: { get: async ({ threadId }) => makeThreadResponse({ id: threadId, environmentId: null }), timeline: async () => ({ rows: [] }) as never } },
+      settings: { viewerPort: String(await availablePort()), ...SHARING_SETTINGS },
+      sdk: {
+        threads: {
+          get: async ({ threadId }) => {
+            // This start holds the owner queue for 3 s.
+            if (threadId === "thr_next") await new Promise((resolve) => setTimeout(resolve, 3_000));
+            return makeThreadResponse({ id: threadId, environmentId: null });
+          },
+          timeline: async () => ({ rows: [] }) as never,
+        },
+      },
     });
     try {
       await plugin(instance.bb);
       const kept = await start(instance, "thr_kept");
-      const custom = await start(instance, "thr_custom", "custom");
       const { cookie } = await inviteCookie(instance, kept);
-      // The custom tunnel is the last of its mode, so its stop takes 3 s.
-      tunnel.stop.mockImplementationOnce(() => new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 3_000)));
-      await instance.harness.behavior.callRpc("revoke", { shareId: custom.id });
-      // This start waits for the slow stop before it touches the port.
       const waiting = start(instance, "thr_next");
       await new Promise((resolve) => setTimeout(resolve, 200));
 
@@ -774,7 +780,7 @@ describe("persistent session shares", () => {
   async function reviewHost(callRpc: (method: string, input: PinpointInput) => Promise<unknown>, options: ReviewHostOptions = {}) {
     const calls: PinpointCall[] = [];
     let issued = 0;
-    const instance = quickHost(options.port ?? await availablePort(), {
+    const instance = shareHost(options.port ?? await availablePort(), {
       threads: {
         get: async ({ threadId }) => makeThreadResponse({ id: threadId, environmentId: "env_review" }),
         timeline: async () => ({ rows: [] }) as never,
@@ -813,7 +819,7 @@ describe("persistent session shares", () => {
 
   async function startReview(instance: FakePluginHost, threadId = "thr_review", role: GuestRole = "reviewer") {
     const share = ((await instance.harness.behavior.callRpc("start", {
-      threadId, durationMinutes: 60, mode: "review", tunnelMode: "quick",
+      threadId, durationMinutes: 60, mode: "review",
     })) as { share: StartedShare }).share;
     const added = await invite(instance, share, role);
     return { share, guest: added.guest, ...(await joinGuest(share, added.secret)) };
@@ -843,7 +849,7 @@ describe("persistent session shares", () => {
   async function lockShare(instance: FakePluginHost, share: StartedShare) {
     const attempts = Array.from({ length: 30 }, (_, index) => new Promise<number>((resolve, reject) => {
       const outgoing = httpRequest({
-        host: "127.0.0.1", port: quickPort(), method: "POST", path: `/s/${share.id}/api/unlock`,
+        host: "127.0.0.1", port: tunnelPort(), method: "POST", path: `/s/${share.id}/api/unlock`,
         headers: {
           host: "share.example.test",
           origin: "https://share.example.test",
@@ -988,7 +994,7 @@ describe("persistent session shares", () => {
     const instance = await reviewHost(async (method) => (method === "liveTarget" ? { url: "http://preview.example.test/" } : { ok: true }), { port });
     try {
       await plugin(instance.bb);
-      await instance.harness.behavior.callRpc("start", { threadId: "thr_review", durationMinutes: 1, mode: "review", tunnelMode: "quick" });
+      await instance.harness.behavior.callRpc("start", { threadId: "thr_review", durationMinutes: 1, mode: "review" });
       const reviewRef = callsOf(instance.pinpoint, "issueGuestPass")[0]!.reviewRef!;
       expect(callsOf(instance.pinpoint, "revokeGuestPass")).toEqual([]);
       await vi.advanceTimersByTimeAsync(60_001);
@@ -1061,7 +1067,7 @@ describe("persistent session shares", () => {
   });
 
   it("never asks Pinpoint for a pass for a view share", async () => {
-    const instance = quickHost(await availablePort());
+    const instance = shareHost(await availablePort());
     try {
       await plugin(instance.bb);
       const share = await start(instance, "thr_view");
@@ -2042,20 +2048,20 @@ describe("persistent session shares", () => {
     await service.done;
   }
 
-  it("upgrade from 0.7.0: stops Tailscale shares and their guests, and still restores a quick share", async () => {
+  it("upgrade to 0.10.0: revokes Tailscale and quick shares with their guests, and restores a custom share", async () => {
     tunnel.start.mockClear();
-    const instance = quickHost(await availablePort());
+    const instance = shareHost(await availablePort());
     try {
-      // A 0.7.0 store: one share per removed way in, a tailnet guest by login
-      // with a session, and a quick share.
+      // An old store: one share per removed way in, a tailnet guest by login
+      // with a session, and a custom share.
       const database = instance.bb.storage.database() as unknown as Database.Database;
       instance.bb.storage.migrate(database as never, [...SHARE_MIGRATIONS]);
       const store = createShareStore(database as never);
       const startedAt = Date.now();
       const accessCredentials = await hashAccessCode("unused-code");
-      for (const id of ["funnel_old", "serve_old", "quick_kept"]) {
+      for (const id of ["funnel_old", "serve_old", "quick_old", "custom_kept"]) {
         store.save({
-          id: `share_${id}`, threadId: `thr_${id}`, title: `Session ${id}`, mode: "view", tunnelMode: "quick",
+          id: `share_${id}`, threadId: `thr_${id}`, title: `Session ${id}`, mode: "view", tunnelMode: "custom",
           publicUrl: `https://share.example.test/s/share_${id}/`, accessCredentials, previewUrl: null,
           startedAt, expiresAt: startedAt + 3_600_000, reviewRef: "",
         });
@@ -2063,39 +2069,48 @@ describe("persistent session shares", () => {
       database.exec(`
         UPDATE persistent_shares SET tunnel_mode = 'funnel' WHERE id = 'share_funnel_old';
         UPDATE persistent_shares SET tunnel_mode = 'serve' WHERE id = 'share_serve_old';
+        UPDATE persistent_shares SET tunnel_mode = 'quick' WHERE id = 'share_quick_old';
         INSERT INTO share_guests (id, share_id, name, role, invite_hash, created_at, login)
           VALUES ('guest_tailnet', 'share_serve_old', 'Tailnet guest', 'viewer', randomblob(32), ${startedAt}, 'guest@example.com');
         INSERT INTO guest_sessions (token_hash, proxy_hash, share_id, guest_id, participant_ref, created_at, expires_at, listener)
           VALUES (randomblob(32), randomblob(32), 'share_serve_old', 'guest_tailnet', 'participant_tailnet', ${startedAt}, ${startedAt + 3_600_000}, 'serve')`);
 
+      const warn = vi.spyOn(instance.bb.log, "warn");
       await plugin(instance.bb);
       // Before the restore runs, no RPC shows a share of a removed way in.
       const listed = (await instance.harness.behavior.callRpc("list", null)) as { shares: Array<{ id: string }> };
-      expect(listed.shares.map((share) => share.id)).toEqual(["share_quick_kept"]);
+      expect(listed.shares.map((share) => share.id)).toEqual(["share_custom_kept"]);
+      expect(await instance.harness.behavior.callRpc("share", { threadId: "thr_quick_old" })).toEqual({ share: null });
       expect(await instance.harness.behavior.callRpc("share", { threadId: "thr_serve_old" })).toEqual({ share: null });
 
       await runRestoreOnce(instance);
       const restored = (await instance.harness.behavior.callRpc("list", null)) as { shares: Array<{ id: string; ready: boolean }> };
-      expect(restored.shares).toEqual([expect.objectContaining({ id: "share_quick_kept", ready: true })]);
+      expect(restored.shares).toEqual([expect.objectContaining({ id: "share_custom_kept", ready: true })]);
       for (const id of ["funnel_old", "serve_old"]) {
         expect(await auditOf(instance, `thr_${id}`)).toContainEqual(
           expect.objectContaining({ shareId: `share_${id}`, event: "share_stopped", reason: "Tailscale way in removed" }),
         );
       }
-      // The rows, the tailnet guest and its session are gone. Only Cloudflare quick ran.
+      expect(await auditOf(instance, "thr_quick_old")).toContainEqual(
+        expect.objectContaining({ shareId: "share_quick_old", event: "share_stopped", reason: "Cloudflare quick tunnel removed" }),
+      );
+      expect(warn).toHaveBeenCalledWith(
+        expect.stringContaining("revoking shared session share_quick_old: its Cloudflare quick tunnel was removed"),
+      );
+      // The rows, the tailnet guest and its session are gone. Only the custom tunnel ran.
       await vi.waitFor(() => {
-        expect(database.prepare("SELECT id FROM persistent_shares").all()).toEqual([{ id: "share_quick_kept" }]);
+        expect(database.prepare("SELECT id FROM persistent_shares").all()).toEqual([{ id: "share_custom_kept" }]);
         expect(database.prepare("SELECT count(*) AS count FROM share_guests").get()).toEqual({ count: 0 });
         expect(database.prepare("SELECT count(*) AS count FROM guest_sessions").get()).toEqual({ count: 0 });
       });
-      expect(tunnel.start.mock.calls.map((call) => (call as unknown as [{ mode: string }])[0].mode)).toEqual(["quick"]);
+      expect(tunnel.start.mock.calls.map((call) => (call as unknown as [{ customHostname: string }])[0].customHostname)).toEqual(["share.example.test"]);
     } finally {
       await instance.harness.lifecycle.dispose();
     }
   });
 
   it("closes access and keeps a saved revoke when the row delete fails", async () => {
-    let instance = quickHost(await availablePort());
+    let instance = shareHost(await availablePort());
     try {
       await plugin(instance.bb);
       const share = await start(instance, "thr_delete_fails");
@@ -2134,7 +2149,7 @@ describe("persistent session shares", () => {
   }, 15_000);
 
   it("stops a live share by thread even when data.db reads fail", async () => {
-    const instance = quickHost(await availablePort());
+    const instance = shareHost(await availablePort());
     try {
       await plugin(instance.bb);
       const share = await start(instance, "thr_read_fails");
@@ -2152,7 +2167,7 @@ describe("persistent session shares", () => {
   });
 
   it("warns that access can come back when both the row delete and the marker write fail", async () => {
-    const instance = quickHost(await availablePort());
+    const instance = shareHost(await availablePort());
     const faults = kvFaults(instance);
     try {
       await plugin(instance.bb);
@@ -2224,7 +2239,7 @@ describe("persistent session shares", () => {
   }, 15_000);
 
   it("keeps stored shares closed until the revoke markers can be read", async () => {
-    let instance = quickHost(await availablePort());
+    let instance = shareHost(await availablePort());
     try {
       await plugin(instance.bb);
       const revoked = await start(instance, "thr_markers_revoked");
@@ -2266,7 +2281,7 @@ describe("persistent session shares", () => {
   it("expires a share without throwing from the timer when the row delete fails", async () => {
     const port = await availablePort();
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
-    let instance = quickHost(port);
+    let instance = shareHost(port);
     try {
       await plugin(instance.bb);
       const share = await start(instance, "thr_expiry_delete_fails");
@@ -2294,7 +2309,7 @@ describe("persistent session shares", () => {
   it("does not open a tunnel for a share revoked while it restores", async () => {
     let threadGate: Promise<void> | null = null;
     let threadLookupStarted: (() => void) | null = null;
-    let instance = quickHost(await availablePort(), {
+    let instance = shareHost(await availablePort(), {
       threads: {
         get: async ({ threadId }) => {
           threadLookupStarted?.();
@@ -2331,7 +2346,7 @@ describe("persistent session shares", () => {
   }, 15_000);
 
   it("retries the old-code scrub during the runtime until the database is free", async () => {
-    const instance = quickHost(await availablePort());
+    const instance = shareHost(await availablePort());
     let other: Database.Database | null = null;
     try {
       // Apply the migrations first. They leave the scrub marker pending.
@@ -2355,7 +2370,7 @@ describe("persistent session shares", () => {
   }, 15_000);
 
   it("applies the live-share cap to restored shares", async () => {
-    let instance = quickHost(await availablePort());
+    let instance = shareHost(await availablePort());
     try {
       await plugin(instance.bb);
       for (let index = 0; index < 100; index += 1) await start(instance, `thr_restore_${index}`);
@@ -2388,7 +2403,7 @@ describe("persistent session shares", () => {
   }, 60_000);
 
   it("caps the number of live shares", async () => {
-    const instance = quickHost(await availablePort());
+    const instance = shareHost(await availablePort());
     try {
       await plugin(instance.bb);
       for (let index = 0; index < 100; index += 1) await start(instance, `thr_cap_${index}`);
@@ -2402,7 +2417,7 @@ describe("persistent session shares", () => {
   }, 30_000);
 
   it("adds named guests by RPC and CLI with a one-time invite link that is never listed", async () => {
-    const instance = quickHost(await availablePort());
+    const instance = shareHost(await availablePort());
     try {
       await plugin(instance.bb);
       const share = await start(instance, "thr_guests");
@@ -2453,7 +2468,7 @@ describe("persistent session shares", () => {
   });
 
   it("refuses the removed guest --login flag and creates no invite", async () => {
-    const instance = quickHost(await availablePort());
+    const instance = shareHost(await availablePort());
     try {
       await plugin(instance.bb);
       const share = await start(instance, "thr_login");
@@ -2468,7 +2483,7 @@ describe("persistent session shares", () => {
   });
 
   it("accepts each invite once", async () => {
-    const instance = quickHost(await availablePort());
+    const instance = shareHost(await availablePort());
     try {
       await plugin(instance.bb);
       const share = await start(instance, "thr_once");
@@ -2486,7 +2501,7 @@ describe("persistent session shares", () => {
   });
 
   it("keeps a redeemed guest signed in across a restart", async () => {
-    let instance = quickHost(await availablePort());
+    let instance = shareHost(await availablePort());
     try {
       await plugin(instance.bb);
       const share = await start(instance, "thr_restart");
@@ -2504,7 +2519,7 @@ describe("persistent session shares", () => {
   }, 15_000);
 
   it("keeps a stopped share and a revoked share closed after a restart", async () => {
-    let instance = quickHost(await availablePort());
+    let instance = shareHost(await availablePort());
     try {
       await plugin(instance.bb);
       const stopped = await start(instance, "thr_stopped");
@@ -2595,7 +2610,7 @@ describe("persistent session shares", () => {
   });
 
   it("refuses to rotate an invite share", async () => {
-    const instance = quickHost(await availablePort());
+    const instance = shareHost(await availablePort());
     try {
       await plugin(instance.bb);
       const share = await start(instance, "thr_invite_rotate");
@@ -2612,7 +2627,7 @@ describe("persistent session shares", () => {
   });
 
   it("opens an old password share with its code after a restart", async () => {
-    let instance = quickHost(await availablePort());
+    let instance = shareHost(await availablePort());
     try {
       await plugin(instance.bb);
       const share = await startPassword(instance, "thr_legacy");
@@ -2645,7 +2660,7 @@ describe("persistent session shares", () => {
     });
     try {
       await plugin(instance.bb);
-      const share = await start(instance, "thr_tunnel", "custom");
+      const share = await start(instance, "thr_tunnel");
       expect(tunnel.start).toHaveBeenCalledTimes(1);
       await instance.harness.behavior.callRpc("revoke", { shareId: share.id });
       expect(tunnel.stop).toHaveBeenCalledTimes(1);
@@ -2831,7 +2846,7 @@ describe("persistent session shares", () => {
   });
 
   it("removes a guest by name from the CLI after a restart", async () => {
-    let instance = quickHost(await availablePort());
+    let instance = shareHost(await availablePort());
     try {
       await plugin(instance.bb);
       const share = await start(instance, "thr_remove_restart");
@@ -2857,7 +2872,7 @@ describe("persistent session shares", () => {
   }, 15_000);
 
   it("keeps an audit log of each event, with no secrets, cookies or addresses", async () => {
-    const instance = quickHost(await availablePort());
+    const instance = shareHost(await availablePort());
     try {
       await plugin(instance.bb);
       const share = await start(instance, "thr_audit");
@@ -2905,7 +2920,7 @@ describe("persistent session shares", () => {
 
   it("audits a rotate and a lockout of an old password share without the code or addresses", async () => {
     const viewerPort = await availablePort();
-    const instance = quickHost(viewerPort);
+    const instance = shareHost(viewerPort);
     try {
       await plugin(instance.bb);
       const share = await startPassword(instance, "thr_audit_code");
@@ -2928,10 +2943,10 @@ describe("persistent session shares", () => {
   it("audits an expired share", async () => {
     const port = await availablePort();
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
-    const instance = quickHost(port);
+    const instance = shareHost(port);
     try {
       await plugin(instance.bb);
-      await instance.harness.behavior.callRpc("start", { threadId: "thr_audit_expiry", durationMinutes: 1, mode: "view", tunnelMode: "quick" });
+      await instance.harness.behavior.callRpc("start", { threadId: "thr_audit_expiry", durationMinutes: 1, mode: "view" });
       await vi.advanceTimersByTimeAsync(60_001);
       expect((await auditOf(instance, "thr_audit_expiry")).map((row) => row.event)).toEqual(["share_expired", "share_started"]);
     } finally {
@@ -2941,7 +2956,7 @@ describe("persistent session shares", () => {
   });
 
   it("shows who is watching now, forgets it after ten seconds, and stores none of it", async () => {
-    let instance = quickHost(await availablePort());
+    let instance = shareHost(await availablePort());
     try {
       await plugin(instance.bb);
       const share = await start(instance, "thr_watching");
@@ -2973,7 +2988,7 @@ describe("persistent session shares", () => {
   }, 15_000);
 
   it("counts code guests watching an old password share", async () => {
-    const instance = quickHost(await availablePort());
+    const instance = shareHost(await availablePort());
     try {
       await plugin(instance.bb);
       const share = await startPassword(instance, "thr_watching_code");

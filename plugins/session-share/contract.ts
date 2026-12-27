@@ -30,9 +30,13 @@ export const auditRowSchema = z
     reason: z.string(),
   })
   .strict();
-/** The way in: a Cloudflare quick tunnel or the owner's named tunnel. */
-export const tunnelModeSchema = z.enum(["quick", "custom"]);
-export const wayInAvailabilitySchema = z.object({ available: z.boolean(), reason: z.string().nullable() }).strict();
+/**
+ * The only way in: the owner's named Cloudflare tunnel on a custom hostname.
+ * Stored rows and guest sessions keep this value, so old links keep working.
+ */
+export const tunnelModeSchema = z.enum(["custom"]);
+/** The guest listener answers this path, so a check through the public URL proves it reached us. */
+export const HEALTH_PATH = "/.session-share/health";
 
 export const shareStatusSchema = z
   .object({
@@ -53,8 +57,6 @@ export const shareStatusSchema = z
     expiresAt: z.number().nullable(),
     /** Set while the link is locked after too many wrong codes. */
     lockedUntil: z.number().nullable(),
-    /** Quick tunnel only: set when a restart gave the share a new address. Links not yet sent must be resent. */
-    addressChanged: z.boolean().optional(),
   })
   .strict();
 
@@ -63,7 +65,6 @@ export const shareStatusSchema = z
  * `error` is set when the owner approved but the share did not start.
  */
 const pendingStartSchema = z.object({
-  tunnelMode: tunnelModeSchema,
   expiresAt: z.number(),
   error: z.string().nullable(),
 });
@@ -73,13 +74,8 @@ export const rpcContract = defineRpcContract({
     input: z.object({ threadId: z.string() }).strict(),
     output: z.object({
       share: shareStatusSchema.nullable(),
-      customHostname: z.string(),
-      customConfigured: z.boolean(),
-      cloudflaredAvailable: z.boolean(),
-      waysIn: z.object({
-        quick: wayInAvailabilitySchema,
-        custom: wayInAvailabilitySchema,
-      }),
+      /** Null when sharing can start. Otherwise what is missing; the setup page explains it. */
+      unavailableReason: z.string().nullable(),
       pinpointTargetUrl: z.string().nullable(),
       pending: pendingStartSchema.nullable(),
     }),
@@ -98,11 +94,10 @@ export const rpcContract = defineRpcContract({
         threadId: z.string(),
         durationMinutes: z.number().int().min(0).max(525_600),
         mode: shareModeSchema,
-        tunnelMode: tunnelModeSchema,
       })
       .strict(),
     /**
-     * Every way in is public, so start returns at once with `pending`. The share
+     * Sharing is public, so start returns at once with `pending`. The share
      * opens later, only if the owner approves in the thread and nobody cancelled.
      */
     output: z.object({ share: shareStatusSchema.nullable(), pending: pendingStartSchema.nullable() }),
@@ -171,5 +166,4 @@ export type TunnelMode = z.infer<typeof tunnelModeSchema>;
 export type ShareStatus = z.infer<typeof shareStatusSchema>;
 export type ShareGuestStatus = z.infer<typeof shareGuestSchema>;
 export type PendingStart = z.infer<typeof pendingStartSchema>;
-export type WayInAvailability = z.infer<typeof wayInAvailabilitySchema>;
 export type AuditRowStatus = z.infer<typeof auditRowSchema>;

@@ -1,53 +1,48 @@
 import { writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
-import { cloudflaredEnvironment, parseQuickTunnelUrl, startCloudflareTunnel } from "./tunnel.js";
+import { afterEach, describe, expect, it } from "vitest";
+import { cloudflaredEnvironment, startCloudflareTunnel } from "./tunnel.js";
 
-describe("parseQuickTunnelUrl", () => {
-  it("extracts the published trycloudflare URL from mixed logs", () => {
-    expect(
-      parseQuickTunnelUrl(
-        "2026-08-22 INF Requesting new quick Tunnel\nhttps://paper-sun-42.trycloudflare.com ready",
-      ),
-    ).toBe("https://paper-sun-42.trycloudflare.com");
-  });
+const executables: string[] = [];
 
-  it("does not accept unrelated public URLs", () => {
-    expect(parseQuickTunnelUrl("dashboard https://example.com/tunnel")).toBeNull();
-  });
+/** A fake cloudflared that connects, then runs until it is stopped. */
+async function fakeCloudflared(lines: string[]): Promise<string> {
+  const executable = join(tmpdir(), `bb-session-share-cloudflared-${process.pid}-${Date.now()}-${executables.length}`);
+  executables.push(executable);
+  await writeFile(executable, ["#!/usr/bin/env node", ...lines].join("\n"), { mode: 0o700 });
+  return executable;
+}
+
+const connectsAndWaits = [
+  "process.stderr.write('Registered tunnel connection\\n', () => {",
+  "  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);",
+  "});",
+];
+
+afterEach(async () => {
+  await Promise.all(executables.splice(0).map((path) => rm(path, { force: true })));
 });
 
 describe("startCloudflareTunnel", () => {
   it("recognizes a named tunnel connection and redacts its token from logs", async () => {
-    const executable = join(
-      tmpdir(),
-      `bb-session-share-cloudflared-${process.pid}-${Date.now()}`,
-    );
-    await writeFile(
-      executable,
-      [
-        "#!/usr/bin/env node",
-        "process.stderr.write(JSON.stringify({args:process.argv.slice(2),tokenPresent:process.env.TUNNEL_TOKEN==='secret-tunnel-token',envKeys:Object.keys(process.env).sort()}) + '\\n');",
-        "process.stderr.write(process.env.TUNNEL_TOKEN.slice(0,8), () => {",
-        "  process.stderr.write(process.env.TUNNEL_TOKEN.slice(8)+'\\nRegistered tunnel connection\\n');",
-        "  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);",
-        "});",
-      ].join("\n"),
-      { mode: 0o700 },
-    );
+    const executable = await fakeCloudflared([
+      "process.stderr.write(JSON.stringify({args:process.argv.slice(2),tokenPresent:process.env.TUNNEL_TOKEN==='secret-tunnel-token',envKeys:Object.keys(process.env).sort()}) + '\\n');",
+      "process.stderr.write(process.env.TUNNEL_TOKEN.slice(0,8), () => {",
+      "  process.stderr.write(process.env.TUNNEL_TOKEN.slice(8)+'\\nRegistered tunnel connection\\n');",
+      "  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);",
+      "});",
+    ]);
     const logs: string[] = [];
     process.env.SESSION_SHARE_UNRELATED_SECRET = "must-not-leak";
 
     try {
       const tunnel = await startCloudflareTunnel({
         cloudflaredPath: executable,
-        localUrl: "http://127.0.0.1:43127",
-        mode: "custom",
         customHostname: "review.example.com",
         tunnelToken: "secret-tunnel-token",
         log: (message) => logs.push(message),
-        checkReachability: async () => undefined,
+        checkReachability: async () => true,
       });
       await tunnel.reachable;
       expect(tunnel.publicUrl).toBe("https://review.example.com");
@@ -63,24 +58,69 @@ describe("startCloudflareTunnel", () => {
       await tunnel.closed;
     } finally {
       delete process.env.SESSION_SHARE_UNRELATED_SECRET;
-      await rm(executable, { force: true });
     }
   });
-  it("gives quick tunnels no token and no unrelated variables", () => {
+
+  it("gives cloudflared the configured token and no unrelated variables", () => {
     expect(
       cloudflaredEnvironment(
-        { mode: "quick", tunnelToken: "secret-tunnel-token" },
+        { tunnelToken: "secret-tunnel-token" },
         { PATH: "/bin", HOME: "/home/a", OPENAI_API_KEY: "sk-test", TUNNEL_TOKEN: "stale" },
       ),
-    ).toEqual({ PATH: "/bin", HOME: "/home/a" });
+    ).toEqual({ PATH: "/bin", HOME: "/home/a", TUNNEL_TOKEN: "secret-tunnel-token" });
   });
+
+  it("keeps the tunnel and its URL through slow and failed checks, then becomes reachable", async () => {
+    const executable = await fakeCloudflared(connectsAndWaits);
+    const checked: string[] = [];
+    const tunnel = await startCloudflareTunnel({
+      cloudflaredPath: executable,
+      customHostname: "review.example.com",
+      tunnelToken: "token",
+      log: () => undefined,
+      checkReachability: async (url) => {
+        checked.push(url);
+        // First try is slow and fails, second fails fast, third answers.
+        if (checked.length === 1) await new Promise((resolve) => setTimeout(resolve, 300));
+        return checked.length >= 3;
+      },
+    });
+    let exited = false;
+    void tunnel.closed.then(() => { exited = true; });
+    try {
+      await tunnel.reachable;
+      expect(checked).toEqual(Array(3).fill("https://review.example.com"));
+      expect(exited).toBe(false);
+      expect(tunnel.publicUrl).toBe("https://review.example.com");
+    } finally {
+      await tunnel.stop();
+    }
+  }, 15_000);
+
+  it("stops checking and rejects reachable only when cloudflared exits", async () => {
+    const executable = await fakeCloudflared(connectsAndWaits);
+    let checks = 0;
+    const tunnel = await startCloudflareTunnel({
+      cloudflaredPath: executable,
+      customHostname: "review.example.com",
+      tunnelToken: "token",
+      log: () => undefined,
+      checkReachability: async () => { checks += 1; return false; },
+    });
+    const outcome = tunnel.reachable.then(() => "reachable", (error: Error) => error.message);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    await tunnel.stop();
+    expect(await outcome).toBe("cloudflared exited before the public URL answered");
+    expect(checks).toBe(1);
+  });
+
   it("rejects a missing executable without hanging during cleanup", async () => {
     await expect(startCloudflareTunnel({
       cloudflaredPath: join(tmpdir(), "session-share-executable-does-not-exist"),
-      localUrl: "http://127.0.0.1:43127",
-      mode: "quick",
+      customHostname: "review.example.com",
+      tunnelToken: "token",
       log: () => undefined,
-      checkReachability: async () => undefined,
+      checkReachability: async () => true,
     })).rejects.toThrow("cloudflared was not found");
   });
 });

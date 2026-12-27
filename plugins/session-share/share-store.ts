@@ -269,9 +269,6 @@ export function createShareStore(database: Database.Database) {
   const selectByThread = database.prepare(`
     SELECT * FROM persistent_shares WHERE thread_id = ?
   `);
-  const updatePublicUrl = database.prepare(`
-    UPDATE persistent_shares SET public_url = ? WHERE id = ?
-  `);
   const updateCredentials = database.prepare(`
     UPDATE persistent_shares
     SET access_code = '', access_code_salt = ?, access_code_hash = ?
@@ -400,9 +397,6 @@ export function createShareStore(database: Database.Database) {
     getByThread(threadId: string): PersistentShare | null {
       const row = selectByThread.get(threadId) as PersistentShareRow | undefined;
       return row ? fromRow(row) : null;
-    },
-    updatePublicUrl(id: string, publicUrl: string): void {
-      updatePublicUrl.run(publicUrl, id);
     },
     /** New code, and every guest of the old code signed out, in one step. */
     updateCredentials(id: string, credentials: GuestAccessCredentials): void {

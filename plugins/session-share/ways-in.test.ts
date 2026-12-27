@@ -37,13 +37,14 @@ vi.mock("./share-store.js", async (importOriginal) => {
   };
 });
 
-import plugin, { PUBLIC_CONFIRM_RENDERER, REVOKE_NOT_SAVED_WARNING } from "./server.js";
+import plugin, { CLI_READY_WAIT_MS, PUBLIC_CONFIRM_RENDERER, REVOKE_NOT_SAVED_WARNING, SETUP_MISSING_ERROR } from "./server.js";
 
 afterEach(() => {
   vi.useRealTimers();
   tunnel.start.mockClear();
   tunnel.stop.mockClear();
   storeFaults.failDelete = false;
+  threadHolds.clear();
 });
 
 async function freePort(): Promise<number> {
@@ -54,26 +55,33 @@ async function freePort(): Promise<number> {
   return port;
 }
 
-async function host(settings: Record<string, string> = {}) {
+/** A thread lookup waits on its hold. startShare looks up the thread inside the owner queue. */
+const threadHolds = new Map<string, Promise<void>>();
+
+const SHARING = { customHostname: "share.example.com", tunnelToken: "test-token" };
+
+async function host(settings: Record<string, string> = SHARING) {
   return createFakePluginHost({
     pluginId: "session-share",
     settings: { viewerPort: String(await freePort()), ...settings },
     sdk: {
       threads: {
-        get: async ({ threadId }) => makeThreadResponse({ id: threadId, title: `Session ${threadId}`, environmentId: null }),
+        get: async ({ threadId }) => {
+          await threadHolds.get(threadId);
+          return makeThreadResponse({ id: threadId, title: `Session ${threadId}`, environmentId: null });
+        },
         timeline: async () => ({ rows: [] }) as never,
       },
     },
   });
 }
 
-type Share = { id: string; publicUrl: string; localUrl: string; tunnelMode: string; addressChanged?: boolean };
-type WayIn = "quick" | "custom";
+type Share = { id: string; publicUrl: string; localUrl: string; ready: boolean };
 
-type Pending = { tunnelMode: string; expiresAt: number; error: string | null };
+type Pending = { expiresAt: number; error: string | null };
 
-function startRpc(instance: FakePluginHost, threadId: string, tunnelMode: WayIn) {
-  return instance.harness.behavior.callRpc("start", { threadId, durationMinutes: 60, mode: "view", tunnelMode }) as
+function startRpc(instance: FakePluginHost, threadId: string) {
+  return instance.harness.behavior.callRpc("start", { threadId, durationMinutes: 60, mode: "view" }) as
     Promise<{ share: Share | null; pending: Pending | null }>;
 }
 
@@ -86,12 +94,13 @@ async function confirmForm(instance: FakePluginHost) {
 }
 
 async function threadState(instance: FakePluginHost, threadId: string) {
-  return await instance.harness.behavior.callRpc("status", { threadId }) as { share: Share | null; pending: Pending | null };
+  return await instance.harness.behavior.callRpc("status", { threadId }) as
+    { share: Share | null; pending: Pending | null; unavailableReason: string | null };
 }
 
-/** Start a public way in and approve it, as the owner would in the composer. */
-async function approvedStart(instance: FakePluginHost, threadId: string, tunnelMode: WayIn): Promise<Share> {
-  expect((await startRpc(instance, threadId, tunnelMode)).share).toBeNull();
+/** Start a share and approve it, as the owner would in the composer. */
+async function approvedStart(instance: FakePluginHost, threadId: string): Promise<Share> {
+  expect((await startRpc(instance, threadId)).share).toBeNull();
   instance.harness.behavior.submitInteraction((await confirmForm(instance)).id, { approve: true });
   let share: Share | null = null;
   await vi.waitFor(async () => {
@@ -124,13 +133,13 @@ describe("public confirm", () => {
       await plugin(instance.bb);
       const before = Date.now();
       // BB Connect ends an RPC with no answer after 30 s, so start must not wait.
-      const started = await startRpc(instance, "thr_confirm", "quick");
+      const started = await startRpc(instance, "thr_confirm");
       expect(started.share).toBeNull();
-      expect(started.pending).toMatchObject({ tunnelMode: "quick", error: null });
+      expect(started.pending).toMatchObject({ error: null });
       expect(started.pending!.expiresAt).toBeGreaterThanOrEqual(before + 5 * 60_000);
-      expect((await threadState(instance, "thr_confirm")).pending).toMatchObject({ tunnelMode: "quick" });
+      expect((await threadState(instance, "thr_confirm")).pending).not.toBeNull();
       const form = await confirmForm(instance);
-      expect(form).toMatchObject({ threadId: "thr_confirm", timeoutMs: 5 * 60_000, payload: { tunnelMode: "quick" } });
+      expect(form).toMatchObject({ threadId: "thr_confirm", timeoutMs: 5 * 60_000, payload: {} });
       // Nothing opens while the owner has not answered.
       expect(tunnel.start).not.toHaveBeenCalled();
       expect(await instance.harness.behavior.callRpc("list", null)).toEqual({ shares: [] });
@@ -154,11 +163,9 @@ describe("public confirm", () => {
     const instance = await host();
     try {
       await plugin(instance.bb);
-      for (const tunnelMode of ["quick", "custom"] as const) {
-        await startRpc(instance, `thr_${tunnelMode}`, tunnelMode);
-        instance.harness.behavior.submitInteraction((await confirmForm(instance)).id, answer as never);
-        await vi.waitFor(async () => expect((await threadState(instance, `thr_${tunnelMode}`)).pending).toBeNull());
-      }
+      await startRpc(instance, "thr_answer");
+      instance.harness.behavior.submitInteraction((await confirmForm(instance)).id, answer as never);
+      await vi.waitFor(async () => expect((await threadState(instance, "thr_answer")).pending).toBeNull());
       expect(tunnel.start).not.toHaveBeenCalled();
       expect(await instance.harness.behavior.callRpc("list", null)).toEqual({ shares: [] });
     } finally {
@@ -170,12 +177,12 @@ describe("public confirm", () => {
     const instance = await host();
     try {
       await plugin(instance.bb);
-      await startRpc(instance, "thr_cancel", "custom");
+      await startRpc(instance, "thr_cancel");
       instance.harness.behavior.cancelInteraction((await confirmForm(instance)).id);
       await vi.waitFor(async () => expect((await threadState(instance, "thr_cancel")).pending).toBeNull());
 
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-      const expired = instance.harness.behavior.runCli(["start", "thr_expire", "--tunnel", "quick"], {} as never);
+      const expired = instance.harness.behavior.runCli(["start", "thr_expire"], {} as never);
       await confirmForm(instance);
       await vi.advanceTimersByTimeAsync(5 * 60_000);
       expect(await expired).toMatchObject({ exitCode: 1, stderr: expect.stringMatching(/did not approve/) });
@@ -192,7 +199,7 @@ describe("public confirm", () => {
     try {
       await plugin(instance.bb);
       // The real host's form: Cancel aborts it.
-      await startRpc(instance, "thr_dialog", "quick");
+      await startRpc(instance, "thr_dialog");
       await confirmForm(instance);
       expect(await instance.harness.behavior.callRpc("cancelStart", { threadId: "thr_dialog" })).toEqual({ cancelled: true });
       expect(instance.harness.inspection.pendingInteractions).toEqual([]);
@@ -201,7 +208,7 @@ describe("public confirm", () => {
 
       // An approve that was already on its way when Cancel came.
       const approve = lateConfirm(instance);
-      await startRpc(instance, "thr_late", "quick");
+      await startRpc(instance, "thr_late");
       await instance.harness.behavior.callRpc("cancelStart", { threadId: "thr_late" });
       approve();
       await settle();
@@ -217,16 +224,17 @@ describe("public confirm", () => {
     try {
       await plugin(instance.bb);
       const approveFirst = lateConfirm(instance);
-      await startRpc(instance, "thr_twice", "quick");
+      const first = (await startRpc(instance, "thr_twice")).pending!;
       const approveSecond = lateConfirm(instance);
-      expect((await startRpc(instance, "thr_twice", "custom")).pending).toMatchObject({ tunnelMode: "custom" });
+      const second = (await startRpc(instance, "thr_twice")).pending!;
+      expect(second.expiresAt).toBeGreaterThanOrEqual(first.expiresAt);
       approveFirst();
       await settle();
       expect(tunnel.start).not.toHaveBeenCalled();
-      expect((await threadState(instance, "thr_twice")).pending).toMatchObject({ tunnelMode: "custom" });
+      expect((await threadState(instance, "thr_twice")).pending).not.toBeNull();
       approveSecond();
-      // The custom way in has no hostname here, so it fails; the dialog shows why.
-      await vi.waitFor(async () => expect((await threadState(instance, "thr_twice")).pending?.error).toBeTruthy());
+      await vi.waitFor(async () => expect((await threadState(instance, "thr_twice")).share).not.toBeNull());
+      expect(tunnel.start).toHaveBeenCalledTimes(1);
     } finally {
       await instance.harness.lifecycle.dispose();
     }
@@ -238,7 +246,7 @@ describe("public confirm", () => {
       await plugin(instance.bb);
       const approve = lateConfirm(instance);
       const caller = new AbortController();
-      const run = instance.harness.behavior.runCli(["start", "thr_cli", "--tunnel", "quick"], { signal: caller.signal } as never);
+      const run = instance.harness.behavior.runCli(["start", "thr_cli"], { signal: caller.signal } as never);
       caller.abort();
       approve();
       expect(await run).toMatchObject({ exitCode: 1, stderr: expect.stringMatching(/did not approve|cancelled/) });
@@ -255,7 +263,7 @@ describe("public confirm", () => {
     try {
       await plugin(instance.bb);
       const approve = lateConfirm(instance);
-      await startRpc(instance, "thr_restart", "quick");
+      await startRpc(instance, "thr_restart");
       instance = await instance.harness.lifecycle.reload(plugin);
       approve();
       await settle();
@@ -268,35 +276,57 @@ describe("public confirm", () => {
   });
 });
 
-describe("ways in", () => {
-  it("shows each Cloudflare way in as not available, with a reason, when cloudflared is missing", async () => {
-    const missing = mkdtempSync(join(tmpdir(), "no-cloudflared-"));
-    const instance = await host({ cloudflaredPath: join(missing, "cloudflared") });
+describe("setup", () => {
+  it.each([
+    ["no hostname or token", {}],
+    ["no token", { customHostname: "share.example.com" }],
+    ["no hostname", { tunnelToken: "test-token" }],
+  ])("with %s, sharing is not available and start fails fast with the setup page", async (_label, settings) => {
+    const instance = await host(settings);
     try {
       await plugin(instance.bb);
-      const { waysIn } = (await instance.harness.behavior.callRpc("status", { threadId: "thr_status" })) as {
-        waysIn: Record<string, { available: boolean; reason: string | null }>;
-      };
-      expect(waysIn).toEqual({
-        quick: { available: false, reason: "cloudflared is not installed." },
-        custom: { available: false, reason: "cloudflared is not installed." },
-      });
+      expect((await threadState(instance, "thr_setup")).unavailableReason).toMatch(/custom tunnel hostname and a Cloudflare tunnel token/);
+      const status = await instance.harness.behavior.runCli(["status", "thr_setup"], {} as never) as { stdout: string };
+      expect(status.stdout).toContain("Sharing: not available.");
+      expect(status.stdout).toContain("/settings/plugins/session-share");
+
+      expect(SETUP_MISSING_ERROR).toContain("/settings/plugins/session-share");
+      await expect(startRpc(instance, "thr_setup")).rejects.toThrow(SETUP_MISSING_ERROR);
+      expect(await instance.harness.behavior.runCli(["start", "thr_setup"], {} as never))
+        .toMatchObject({ exitCode: 1, stderr: SETUP_MISSING_ERROR });
+      // No confirm, no listener, no tunnel, no share.
+      expect(instance.harness.inspection.pendingInteractions).toEqual([]);
+      expect(tunnel.start).not.toHaveBeenCalled();
+      expect(await instance.harness.behavior.callRpc("list", null)).toEqual({ shares: [] });
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
+  it("says sharing is not available when cloudflared is missing", async () => {
+    const missing = mkdtempSync(join(tmpdir(), "no-cloudflared-"));
+    const instance = await host({ ...SHARING, cloudflaredPath: join(missing, "cloudflared") });
+    try {
+      await plugin(instance.bb);
+      expect((await threadState(instance, "thr_status")).unavailableReason).toBe("cloudflared is not installed.");
       const cli = await instance.harness.behavior.runCli(["status", "thr_status"], {} as never) as { stdout: string };
-      expect(cli.stdout).toContain("quick: not available. cloudflared is not installed.");
+      expect(cli.stdout).toContain("Sharing: not available. cloudflared is not installed.");
     } finally {
       await instance.harness.lifecycle.dispose();
       rmSync(missing, { recursive: true, force: true });
     }
   });
 
-  it("refuses a removed way in from the CLI and the RPC, and asks nothing", async () => {
+  it("refuses a way in from the CLI and the RPC, and asks nothing", async () => {
     const instance = await host();
     try {
       await plugin(instance.bb);
-      for (const removed of ["funnel", "serve"]) {
+      for (const removed of ["quick", "custom", "funnel", "serve"]) {
         expect(await instance.harness.behavior.runCli(["start", "thr_removed", "--tunnel", removed], {} as never))
-          .toMatchObject({ exitCode: 2, stderr: "--tunnel must be quick or custom.\n" });
-        await expect(startRpc(instance, "thr_removed", removed as WayIn)).rejects.toThrow();
+          .toMatchObject({ exitCode: 2, stderr: expect.stringContaining("--tunnel was removed in 0.10.0") });
+        await expect(instance.harness.behavior.callRpc("start", {
+          threadId: "thr_removed", durationMinutes: 60, mode: "view", tunnelMode: removed,
+        })).rejects.toThrow();
       }
       expect(instance.harness.inspection.pendingInteractions).toEqual([]);
       expect(tunnel.start).not.toHaveBeenCalled();
@@ -316,7 +346,7 @@ describe("ways in", () => {
     }) as typeof kv.set;
     try {
       await plugin(instance.bb);
-      const share = await approvedStart(instance, "thr_unsaved", "quick");
+      const share = await approvedStart(instance, "thr_unsaved");
       storeFaults.failDelete = true;
       failSet = true;
       const { warning } = await instance.harness.behavior.callRpc("revoke", { shareId: share.id }) as { warning?: string };
@@ -330,8 +360,8 @@ describe("ways in", () => {
 
 describe("cancel during start", () => {
   /** The CLI start, approved by the owner. The test aborts `caller` at one step. */
-  async function cliStart(instance: FakePluginHost, threadId: string, tunnelMode: WayIn, caller: AbortController) {
-    const run = instance.harness.behavior.runCli(["start", threadId, "--tunnel", tunnelMode], { signal: caller.signal } as never) as
+  async function cliStart(instance: FakePluginHost, threadId: string, caller: AbortController) {
+    const run = instance.harness.behavior.runCli(["start", threadId], { signal: caller.signal } as never) as
       Promise<{ exitCode: number; stderr?: string }>;
     instance.harness.behavior.submitInteraction((await confirmForm(instance)).id, { approve: true });
     return await run;
@@ -339,18 +369,18 @@ describe("cancel during start", () => {
 
   it("while the listener opens: no listener, no tunnel, no share, non-zero exit", async () => {
     const viewerPort = await freePort();
-    const instance = await host({ viewerPort: String(viewerPort) });
+    const instance = await host({ ...SHARING, viewerPort: String(viewerPort) });
     const original = NetServer.prototype.listen;
     try {
       await plugin(instance.bb);
       const caller = new AbortController();
-      // Abort during the first listen: the viewer listener for the quick way in.
+      // Abort during the first listen: the viewer listener for the way in.
       NetServer.prototype.listen = function (this: NetServer, ...args: unknown[]) {
         NetServer.prototype.listen = original;
         caller.abort();
         return (original as (...a: unknown[]) => NetServer).apply(this, args);
       } as typeof original;
-      expect(await cliStart(instance, "thr_listen", "quick", caller)).toMatchObject(cancelled);
+      expect(await cliStart(instance, "thr_listen", caller)).toMatchObject(cancelled);
       expect(tunnel.start).not.toHaveBeenCalled();
       await expect(fetch(`http://127.0.0.1:${viewerPort}/`)).rejects.toThrow();
       expect(await instance.harness.behavior.callRpc("list", null)).toEqual({ shares: [] });
@@ -362,7 +392,7 @@ describe("cancel during start", () => {
 
   it("while the tunnel spawns: the tunnel and listener stop, no share, non-zero exit", async () => {
     const viewerPort = await freePort();
-    const instance = await host({ viewerPort: String(viewerPort) });
+    const instance = await host({ ...SHARING, viewerPort: String(viewerPort) });
     try {
       await plugin(instance.bb);
       const caller = new AbortController();
@@ -370,7 +400,7 @@ describe("cancel during start", () => {
         caller.abort();
         return tunnel.handle("https://first.example.test");
       });
-      expect(await cliStart(instance, "thr_spawn", "quick", caller)).toMatchObject(cancelled);
+      expect(await cliStart(instance, "thr_spawn", caller)).toMatchObject(cancelled);
       expect(tunnel.start).toHaveBeenCalledTimes(1);
       expect(tunnel.stop).toHaveBeenCalledTimes(1);
       await expect(fetch(`http://127.0.0.1:${viewerPort}/`)).rejects.toThrow();
@@ -381,21 +411,18 @@ describe("cancel during start", () => {
   });
 
   it("a replacement start cancelled while queued leaves the current share live", async () => {
-    const instance = await host({ customHostname: "share.example.com", tunnelToken: "test-token" });
+    const instance = await host();
     try {
       await plugin(instance.bb);
-      const kept = await approvedStart(instance, "thr_keep", "quick");
+      const kept = await approvedStart(instance, "thr_keep");
       // Another owner action holds the queue while the replacement waits.
       const hold = Promise.withResolvers<void>();
-      tunnel.start.mockImplementationOnce(async () => {
-        await hold.promise;
-        return tunnel.handle("https://share.example.com");
-      });
-      await startRpc(instance, "thr_block", "custom");
+      threadHolds.set("thr_block", hold.promise);
+      await startRpc(instance, "thr_block");
       instance.harness.behavior.submitInteraction((await confirmForm(instance)).id, { approve: true });
-      await vi.waitFor(() => expect(tunnel.start).toHaveBeenCalledTimes(2));
+      await settle();
       const caller = new AbortController();
-      const run = instance.harness.behavior.runCli(["start", "thr_keep", "--tunnel", "quick"], { signal: caller.signal } as never);
+      const run = instance.harness.behavior.runCli(["start", "thr_keep"], { signal: caller.signal } as never);
       instance.harness.behavior.submitInteraction((await confirmForm(instance)).id, { approve: true });
       await settle();
       caller.abort();
@@ -412,22 +439,23 @@ describe("cancel during start", () => {
 
 
 describe("a newer start or stop supersedes a pending public start", () => {
-  it("Quick pending, then a custom start: approving the Quick request opens nothing", async () => {
+  it("a start pending, then a new start: approving the first request opens nothing", async () => {
     const instance = await host();
     try {
       await plugin(instance.bb);
-      await startRpc(instance, "thr_super", "quick");
+      await startRpc(instance, "thr_super");
       const form = await confirmForm(instance);
-      expect((await startRpc(instance, "thr_super", "custom")).pending).toMatchObject({ tunnelMode: "custom" });
+      expect((await startRpc(instance, "thr_super")).pending).toMatchObject({ error: null });
       // The superseded form is closed. The owner sees it expired.
       expect(instance.harness.inspection.pendingInteractions.map((item) => item.id)).not.toContain(form.id);
       expect(() => instance.harness.behavior.submitInteraction(form.id, { approve: true })).toThrow();
       await instance.harness.behavior.callRpc("cancelStart", { threadId: "thr_super" });
       // An approve that was already on its way opens nothing either.
       const approve = lateConfirm(instance);
-      await startRpc(instance, "thr_super2", "quick");
+      await startRpc(instance, "thr_super2");
       await instance.harness.behavior.callRpc("cancelStart", { threadId: "thr_super2" });
-      await startRpc(instance, "thr_super2", "custom");
+      lateConfirm(instance);
+      await startRpc(instance, "thr_super2");
       approve();
       await settle();
       expect(tunnel.start).not.toHaveBeenCalled();
@@ -438,13 +466,13 @@ describe("a newer start or stop supersedes a pending public start", () => {
     }
   });
 
-  it("Quick pending, then Stop: approving the Quick request opens nothing", async () => {
+  it("a start pending, then Stop: approving the request opens nothing", async () => {
     const instance = await host();
     try {
       await plugin(instance.bb);
       const approve = lateConfirm(instance);
-      await startRpc(instance, "thr_stop_pending", "quick");
-      expect((await threadState(instance, "thr_stop_pending")).pending).toMatchObject({ tunnelMode: "quick" });
+      await startRpc(instance, "thr_stop_pending");
+      expect((await threadState(instance, "thr_stop_pending")).pending).not.toBeNull();
       expect(await instance.harness.behavior.callRpc("stop", { threadId: "thr_stop_pending" })).toEqual({ stopped: false });
       expect((await threadState(instance, "thr_stop_pending")).pending).toBeNull();
       approve();
@@ -460,7 +488,7 @@ describe("a newer start or stop supersedes a pending public start", () => {
     const instance = await host();
     try {
       await plugin(instance.bb);
-      const run = instance.harness.behavior.runCli(["start", "thr_cli_super", "--tunnel", "quick"], {} as never);
+      const run = instance.harness.behavior.runCli(["start", "thr_cli_super"], {} as never);
       await confirmForm(instance);
       await instance.harness.behavior.runCli(["stop", "thr_cli_super"], {} as never);
       expect(await run).toMatchObject(cancelled);
@@ -472,29 +500,74 @@ describe("a newer start or stop supersedes a pending public start", () => {
   });
 });
 
-describe("quick tunnel address change", () => {
-  it("tells the owner the new address after a restart, and to resend unsent links", async () => {
-    let instance = await host();
+describe("Ready", () => {
+  /** A tunnel whose public URL does not answer until the test says so. */
+  function slowTunnel() {
+    const answer = Promise.withResolvers<void>();
+    tunnel.start.mockImplementationOnce(async () => ({ ...tunnel.handle("https://share.example.com"), reachable: answer.promise }));
+    return answer.resolve;
+  }
+
+  it("the CLI prints the link once the share is Ready", async () => {
+    const instance = await host();
     try {
       await plugin(instance.bb);
-      const share = await approvedStart(instance, "thr_moved", "quick");
-      expect(share.addressChanged).toBeUndefined();
-
-      tunnel.start.mockResolvedValueOnce(tunnel.handle("https://second.example.test"));
-      instance = await instance.harness.lifecycle.reload(plugin);
-      const service = instance.harness.behavior.runService("restore-shares");
-      await vi.waitFor(async () => {
-        const status = (await instance.harness.behavior.callRpc("status", { threadId: "thr_moved" })) as { share: Share | null };
-        expect(status.share).toMatchObject({ publicUrl: `https://second.example.test/s/${share.id}/`, addressChanged: true });
-      });
-      // A restore is not a new public start, so it asks nothing.
-      expect(instance.harness.inspection.pendingInteractions).toEqual([]);
-      const cli = await instance.harness.behavior.runCli(["status", "thr_moved"], {} as never) as { stdout: string };
-      expect(cli.stdout).toContain("https://second.example.test");
-      expect(cli.stdout).toContain("resend them");
-      service.controller.abort();
-      await service.done;
+      const run = instance.harness.behavior.runCli(["start", "thr_cli_ready"], {} as never) as Promise<{ exitCode: number; stdout: string }>;
+      instance.harness.behavior.submitInteraction((await confirmForm(instance)).id, { approve: true });
+      const result = await run;
+      expect(result.exitCode).toBe(0);
+      expect(result.stdout).toMatch(/URL: {2}https:\/\/first\.example\.test\/s\/share_/);
+      expect(result.stdout).toContain("Ready");
     } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
+  it("a slow check shows no link, keeps the tunnel and the URL, and becomes Ready when the host answers", async () => {
+    const instance = await host();
+    const answer = slowTunnel();
+    try {
+      await plugin(instance.bb);
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const run = instance.harness.behavior.runCli(["start", "thr_slow"], {} as never) as
+        Promise<{ exitCode: number; stdout: string; stderr: string }>;
+      instance.harness.behavior.submitInteraction((await confirmForm(instance)).id, { approve: true });
+      await vi.waitFor(async () => expect((await threadState(instance, "thr_slow")).share).not.toBeNull());
+      const preparing = (await threadState(instance, "thr_slow")).share!;
+      expect(preparing.ready).toBe(false);
+
+      // While preparing: no link in the CLI, and no guest invite link.
+      const status = await instance.harness.behavior.runCli(["status", "thr_slow"], {} as never) as { stdout: string };
+      expect(status.stdout).not.toContain("share.example.com");
+      expect(status.stdout).toContain("URL:  shown once the share is Ready.");
+      await expect(instance.harness.behavior.callRpc("addGuest", { shareId: preparing.id, name: "Ann", role: "viewer" }))
+        .rejects.toThrow(/still preparing/);
+      expect(await instance.harness.behavior.runCli(["guest", "thr_slow", "--name", "Ann"], {} as never))
+        .toMatchObject({ exitCode: 1, stderr: expect.stringMatching(/still preparing/) });
+
+      // The CLI gives up waiting with a clear message, and prints no link.
+      await vi.advanceTimersByTimeAsync(CLI_READY_WAIT_MS + 1_000);
+      const result = await run;
+      expect(result.exitCode).toBe(1);
+      expect(result.stderr).toMatch(/did not answer within 90 seconds/);
+      expect(result.stdout).not.toContain("share.example.com");
+
+      // A slow check never stops the tunnel or changes the URL.
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      expect(tunnel.stop).not.toHaveBeenCalled();
+      expect(tunnel.start).toHaveBeenCalledTimes(1);
+      expect((await threadState(instance, "thr_slow")).share).toMatchObject({ publicUrl: preparing.publicUrl, ready: false });
+
+      // The host answers: the same URL becomes Ready.
+      answer();
+      await vi.waitFor(async () => expect((await threadState(instance, "thr_slow")).share).toMatchObject({
+        publicUrl: preparing.publicUrl, ready: true,
+      }));
+      const ready = await instance.harness.behavior.runCli(["status", "thr_slow"], {} as never) as { stdout: string };
+      expect(ready.stdout).toContain(preparing.publicUrl);
+      expect(tunnel.start).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
       await instance.harness.lifecycle.dispose();
     }
   });
