@@ -66,7 +66,7 @@ const SHARE_PATH_PATTERN = /^\/s\/([^/]+)(?:\/(.*))?$/;
 
 export interface GuestMessage {
   id: string;
-  /** `tool` rows exist only on `tools` and `changes` shares. */
+  /** Plain user and agent messages only. */
   role: "user" | "assistant";
   /** The shared text, after card and secret removal. */
   text: string;

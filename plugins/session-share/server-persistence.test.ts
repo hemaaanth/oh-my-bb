@@ -412,7 +412,7 @@ describe("persistent session shares", () => {
   }
 
   function conversationRow(id: string, text: string, seq: number) {
-    return { kind: "conversation", id, role: "user", text, createdAt: 1, sourceSeqStart: seq, sourceSeqEnd: seq };
+    return { kind: "conversation", id, role: "user", initiator: "user", systemMessageKind: "unlabeled", text, createdAt: 1, sourceSeqStart: seq, sourceSeqEnd: seq };
   }
 
   it("reads BB as often for 5 cold page loads as for 1", async () => {
@@ -2792,6 +2792,7 @@ describe("persistent session shares", () => {
       const threadChanged: Array<(event: { id: string; changes: string[] }) => void> = [];
       // While set, timeline reads wait for it.
       let hold: Promise<void> | null = null;
+      let status = "idle";
       const instance = createFakePluginHost({
         pluginId: "session-share",
         settings: { viewerPort: String(port) },
@@ -2802,7 +2803,7 @@ describe("persistent session shares", () => {
             return () => threadChanged.splice(threadChanged.indexOf(input.callback), 1);
           }) as never,
           threads: {
-            get: async ({ threadId }) => makeThreadResponse({ id: threadId, title: `Session ${threadId}`, environmentId: review ? "env_review" : null }),
+            get: async ({ threadId }) => makeThreadResponse({ id: threadId, title: `Session ${threadId}`, environmentId: review ? "env_review" : null, status: status as never }),
             timeline: async () => {
               await hold;
               return { rows, maxSeq: 5 } as never;
@@ -2828,6 +2829,7 @@ describe("persistent session shares", () => {
         attachmentRead,
         setRows: (next: (current: unknown[]) => unknown[]) => { rows = next(rows); },
         setHold: (next: Promise<void> | null) => { hold = next; },
+        setStatus: (next: string) => { status = next; },
         changed: (threadId: string, changes: string[]) => { for (const callback of [...threadChanged]) callback({ id: threadId, changes }); },
       };
     }
@@ -3172,6 +3174,98 @@ describe("persistent session shares", () => {
           expect(bad.stderr).toBe("--detail was removed in 0.13.0. Guests see messages only.\n");
         }
         expect(await instance.harness.behavior.callRpc("share", { threadId: "thr_cli_detail" })).toEqual({ share: null });
+      } finally {
+        await instance.harness.lifecycle.dispose();
+      }
+    });
+
+    it("refuses --detail before it looks for a thread", async () => {
+      const { instance } = sharedHost(await availablePort());
+      try {
+        await plugin(instance.bb);
+        for (const args of [["--detail=tools"], ["--detail", "tools"]]) {
+          // No thread id and no thread context.
+          const bad = await instance.harness.behavior.runCli(["start", ...args], {} as never);
+          expect(bad.exitCode, args.join(" ")).toBe(2);
+          expect(bad.stderr).toBe("--detail was removed in 0.13.0. Guests see messages only.\n");
+        }
+      } finally {
+        await instance.harness.lifecycle.dispose();
+      }
+    });
+
+    it("sends only plain user and agent messages: no tool results or notices, on the first load, the live stream or the image index", async () => {
+      const attachmentRead = vi.fn(async (_input: { projectId: string; path: string }) => ({ bytes: PNG, mimeType: "image/png", sizeBytes: PNG.length }));
+      const { instance, setRows, changed } = sharedHost(await availablePort(), attachmentRead);
+      // BB puts these in user rows too. None is a plain user message.
+      const notice = (id: string, initiator: string, systemMessageKind: string, seq: number) => ({
+        ...conversationRow(id, `NOTICE_${id} ${githubToken()}`, seq),
+        initiator, systemMessageKind,
+        attachments: { localImagePaths: [`/attachments/${id}.png`], imageUrls: [`data:image/png;base64,${PNG.toString("base64")}`] },
+      });
+      const notices = [
+        notice("tr1", "system", "tool-result-delivered", 6),
+        notice("tr2", "agent", "tool-result-delivered", 7),
+        notice("cc1", "system", "child-completed", 8),
+        notice("st1", "system", "unlabeled", 9),
+        notice("ag1", "agent", "unlabeled", 10),
+      ];
+      const absent = (body: string) => {
+        for (const item of notices) expect(body, item.id).not.toContain(`NOTICE_${item.id}`);
+        expect(body).not.toContain(githubToken());
+      };
+      try {
+        await plugin(instance.bb);
+        setRows((rows) => [...rows, ...notices]);
+        const share = await startAt(instance, "thr_allow_list");
+        const { cookie } = await inviteCookie(instance, share, "viewer");
+        const state = await guestState(share, cookie);
+        expect(state.messages.map((message) => message.id)).toEqual(["u1", "a1"]);
+        absent(JSON.stringify(state));
+        absent(await streamText(share, cookie));
+        for (const item of notices) {
+          expect((await fetch(`${share.localUrl}api/image?m=${item.id}&i=0`, { headers: { cookie } })).status, item.id).toBe(404);
+        }
+
+        // A new tool result arrives live. It is not sent either.
+        const live = notice("tr3", "system", "tool-result-delivered", 11);
+        notices.push(live);
+        setRows((rows) => [...rows, live, conversationRow("u2", "Thanks.", 12)]);
+        changed("thr_allow_list", ["history-rewritten"]);
+        const stream = await streamText(share, cookie);
+        expect(stream).toContain("u2");
+        absent(stream);
+        expect((await guestState(share, cookie)).messages.map((message) => message.id)).toEqual(["u1", "a1", "u2"]);
+        expect((await fetch(`${share.localUrl}api/image?m=tr3&i=0`, { headers: { cookie } })).status).toBe(404);
+        for (const call of attachmentRead.mock.calls) expect(call[0].path).toBe("/attachments/shot.png");
+      } finally {
+        await instance.harness.lifecycle.dispose();
+      }
+    });
+
+    it("shows complete words only for the newest reply while the thread runs", async () => {
+      const { instance, setRows, setStatus, changed } = sharedHost(await availablePort());
+      const token = githubToken();
+      try {
+        await plugin(instance.bb);
+        // The reply stops inside a token. Its first part alone is too short to match.
+        setRows((rows) => [...rows, { kind: "conversation", id: "a2", role: "assistant", text: `Your token is ${token.slice(0, 10)}`, createdAt: 6, sourceSeqStart: 6, sourceSeqEnd: 6 }]);
+        setStatus("active");
+        const share = await startAt(instance, "thr_partial");
+        const { cookie } = await inviteCookie(instance, share, "viewer");
+        for (const body of [JSON.stringify(await guestState(share, cookie)), await streamText(share, cookie)]) {
+          expect(body).toContain("Your token is");
+          expect(body).not.toContain(token.slice(0, 10));
+        }
+
+        // The thread is idle. The whole reply is sent, with the secret removed.
+        setRows((rows) => rows.map((row) => (row as { id: string }).id === "a2" ? { ...(row as object), text: `Your token is ${token} ok` } : row));
+        setStatus("idle");
+        changed("thr_partial", ["history-rewritten"]);
+        await streamText(share, cookie);
+        const done = (await guestState(share, cookie)).messages.find((message) => message.id === "a2")!;
+        expect(done.text).toContain("ok");
+        expect(done.text).not.toContain(token.slice(0, 10));
       } finally {
         await instance.harness.lifecycle.dispose();
       }

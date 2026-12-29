@@ -88,6 +88,8 @@ const pinpointGuestPassOutputSchema = z.object({ reviewRef: z.string(), pass: z.
 const pinpointOkOutputSchema = z.object({ ok: z.literal(true) });
 export const PUBLIC_CONFIRM_RENDERER = "public-share-confirm";
 const PUBLIC_CONFIRM_TIMEOUT_MS = 5 * 60_000;
+/** Thread statuses in which the newest agent reply may still be streaming. */
+const RUNNING_STATUSES = new Set(["pending", "starting", "active", "stopping"]);
 /** How long `bb session-share start` waits for the link to answer before it gives up printing it. */
 export const CLI_READY_WAIT_MS = 90_000;
 const START_CANCELLED = "The start was cancelled.";
@@ -733,8 +735,8 @@ export default async function plugin(bb: BbPluginApi) {
 
   /**
    * The thread's rows and status, as guests of one share may see them. Two
-   * BB reads. Guests get conversation rows only, whatever they ask: no tool
-   * call, tool output or diff ever leaves this function.
+   * BB reads. Guests get plain user and agent messages only, whatever they
+   * ask: no tool call, tool output, tool result or diff leaves this function.
    * Every text has cards and secrets removed before it leaves this function.
    */
   async function conversation(
@@ -755,14 +757,20 @@ export default async function plugin(bb: BbPluginApi) {
     // A turn row holds its rows as children. Shared rows are top level only.
     const rows = timeline.rows.flatMap((row) => row.kind === "turn" ? (row.children ?? []) : [row]);
     const images = new Map<string, ImageSource[]>();
-    const messages = await Promise.all(rows.flatMap((row) => row.kind === "conversation" ? [row] : []).map(async (row) => {
+    // While the thread runs, its newest row may be an agent reply that is
+    // still streaming. It shows complete words only, like a draft.
+    const newest = rows.at(-1);
+    const streaming = RUNNING_STATUSES.has(thread.status) ? newest : undefined;
+    const messages = await Promise.all(rows.flatMap((row) => guestMessageRow(row) ? [row] : []).map(async (row) => {
+      // Images are indexed only for rows a guest may see.
       const sources = imageSources(row.attachments);
       if (sources.length) images.set(row.id, sources);
+      const text = row === streaming ? completeWords(row.text) : row.text;
       return {
         id: row.id,
         role: row.role,
-        text: shareText(row.text),
-        html: await view.renderMessage(row.id, row.text),
+        text: shareText(text),
+        html: await view.renderMessage(row.id, text),
         createdAt: row.createdAt,
         ...(sources.length ? { images: sources.length } : {}),
         sourceSeqStart: row.sourceSeqStart,
@@ -773,6 +781,19 @@ export default async function plugin(bb: BbPluginApi) {
     // that started before the follower dropped its copy decides nothing.
     if (view.imageEpoch === epoch) view.images = images;
     return { messages, maxSeq: timeline.maxSeq, status: thread.status };
+  }
+
+  /**
+   * A row a guest may see: an agent message, or a message the user typed.
+   * BB also puts detached tool results, child outcomes, ownership notices,
+   * steer input and messages from other threads in user rows. Those carry
+   * another initiator or a system message kind, so they never pass.
+   */
+  function guestMessageRow<T extends { kind: string }>(row: T): row is Extract<T, { kind: "conversation" }> {
+    if (row.kind !== "conversation") return false;
+    const message = row as unknown as { role?: unknown; initiator?: unknown; systemMessageKind?: unknown };
+    if (message.role === "assistant") return true;
+    return message.role === "user" && message.initiator === "user" && message.systemMessageKind === "unlabeled";
   }
 
   /** Guests get the same message fields from the stream and from api/state. */
@@ -2109,6 +2130,8 @@ export default async function plugin(bb: BbPluginApi) {
           return { exitCode: 0, stdout: help };
         }
         if (command === "start") {
+          // A removed flag fails first, with or without a thread.
+          if (Object.keys(flags).some((flag) => flag === "detail" || flag.startsWith("detail="))) return { exitCode: 2, stderr: "--detail was removed in 0.13.0. Guests see messages only.\n" };
           const threadId = positionals[0] ?? ctx.threadId;
           if (!threadId) {
             return { exitCode: 1, stderr: "No thread id. Pass one: bb session-share start <thread-id>." };
@@ -2120,7 +2143,6 @@ export default async function plugin(bb: BbPluginApi) {
               : Math.min(525_600, Math.max(15, parsedMinutes))
             : 60;
           const mode: ShareMode = flags.mode === "review" ? "review" : "view";
-          if (Object.keys(flags).some((flag) => flag === "detail" || flag.startsWith("detail="))) return { exitCode: 2, stderr: "--detail was removed in 0.13.0. Guests see messages only.\n" };
           if ("tunnel" in flags) return { exitCode: 2, stderr: "--tunnel was removed in 0.10.0. Sharing uses your custom hostname only.\n" };
           await assertSetup();
           // The CLI may wait: its timeout is far longer than the confirm.
