@@ -441,6 +441,9 @@ describe("guest page layout", () => {
       expect(guestPill.getAttribute("title")).toBe("You are viewing as Pat");
       const expiryPill = meta.querySelector("#expiry-pill")!;
       expect(expiryPill.classList.contains("pill")).toBe(true);
+      // The time never shrinks. Only the name pill gives way on a narrow screen.
+      expect(expiryPill.classList.contains("time-pill")).toBe(true);
+      expect(document.querySelector("style")!.textContent).toContain(".time-pill{flex:none}");
       expect(expiryPill.querySelector("#expiry")!.textContent).toBe("59m left");
       expect(expiryPill.getAttribute("title")).toMatch(/^Ends /);
       // Each pill has a small icon that screen readers skip. No middle dot.
