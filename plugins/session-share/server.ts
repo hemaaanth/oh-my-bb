@@ -758,11 +758,10 @@ export default async function plugin(bb: BbPluginApi) {
     const rows = timeline.rows.flatMap((row) => row.kind === "turn" ? (row.children ?? []) : [row]);
     const shown = rows.flatMap((row) => guestMessageRow(row) ? [row] : []);
     const images = new Map<string, ImageSource[]>();
-    // While the thread runs, the newest agent reply of the current turn may
-    // still be streaming, whatever rows follow it. It shows complete words
+    // While the thread runs, the newest agent reply may still be streaming,
+    // whatever rows follow it, even a steer message. It shows complete words
     // only, like a draft. A user message is never trimmed.
-    const newest = shown.at(-1);
-    const streaming = RUNNING_STATUSES.has(thread.status) && newest?.role === "assistant" ? newest : undefined;
+    const streaming = RUNNING_STATUSES.has(thread.status) ? shown.findLast((row) => row.role === "assistant") : undefined;
     const messages = await Promise.all(shown.map(async (row) => {
       // Images are indexed only for rows a guest may see.
       const sources = imageSources(row.attachments);

@@ -3266,11 +3266,18 @@ describe("persistent session shares", () => {
           expect(body).not.toContain(token.slice(0, 10));
         }
 
-        // A one-word user prompt is the newest message. It shows in full.
+        // The owner steers while the reply streams. The one-word steer shows
+        // in full, and the earlier reply is still trimmed.
         setRows((rows) => [...rows, conversationRow("u2", "Continue", 9)]);
         changed("thr_partial", ["history-rewritten"]);
-        await streamText(share, cookie);
-        expect(await shownText(share, cookie, "u2")).toBe("Continue");
+        const steered = await streamText(share, cookie);
+        expect(steered).toContain("u2");
+        const state = await guestState(share, cookie);
+        expect(state.messages.find((message) => message.id === "u2")?.text).toBe("Continue");
+        for (const body of [JSON.stringify(state), steered]) {
+          expect(body).toContain("Your token is");
+          expect(body).not.toContain(token.slice(0, 10));
+        }
 
         // The thread is idle. The whole reply is sent, with the secret removed.
         setRows((rows) => rows.filter((row) => (row as { id: string }).id !== "u2")
