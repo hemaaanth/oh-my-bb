@@ -253,6 +253,7 @@ describe("guest page live updates", () => {
       const live = opened[0]!;
       live.onopen!();
       live.emit("snapshot", "a.1", { messages: [], drafts: [], status: "active", maxSeq: 3 });
+      expect(document.getElementById("working")!.classList.contains("on")).toBe(true);
       live.emit("draft", "a.2", { id: "m1", html: "<p>Hel</p>" });
       expect(document.getElementById("draft-m1")!.textContent).toContain("Hel");
       live.emit("draft", "a.3", { id: "m1", html: "<p>Hello there</p>" });
@@ -266,6 +267,7 @@ describe("guest page live updates", () => {
       });
       expect(document.getElementById("draft-m1")).toBeNull();
       expect(document.getElementById("message-row1")!.textContent).toContain("Hello there.");
+      expect(document.getElementById("working")!.classList.contains("on")).toBe(false);
     } finally {
       dom.window.close();
     }
@@ -424,7 +426,7 @@ function openWithState(state: Record<string, unknown>, review = false) {
 }
 
 describe("guest page layout", () => {
-  it("puts the guest's name and a short expiry on the right of one top bar, with no pill", async () => {
+  it("puts a guest pill and a time pill on the right of one top bar", async () => {
     const expiresAt = Date.now() + 59 * 60_000 - 1_000;
     const { dom } = openWithState({ share: { title: "Fix login", mode: "view", expiresAt, threadId: "thr_x" } });
     try {
@@ -432,14 +434,35 @@ describe("guest page layout", () => {
       const document = dom.window.document;
       const bar = document.querySelector("header.topbar")!;
       expect(bar.querySelector("#title")!.textContent).toBe("Fix login");
-      expect(bar.querySelector("#active-dot")!.classList.contains("hidden")).toBe(false);
+      // No dot before the title. An active thread shows Working… below the last message.
+      expect(document.getElementById("active-dot")).toBeNull();
+      expect(bar.querySelector(".session-title")!.firstElementChild!.id).toBe("title");
+      const working = document.getElementById("working")!;
+      expect(working.classList.contains("on")).toBe(true);
+      expect(working.textContent).toBe("Working…");
+      expect(working.getAttribute("role")).toBe("status");
+      expect(working.getAttribute("aria-live")).toBe("polite");
+      expect(working.previousElementSibling!.id).toBe("timeline");
+      expect(working.parentElement!.id).toBe("layout");
       const meta = bar.querySelector(".meta")!;
-      expect(meta.querySelector("#guest-name")!.textContent).toBe("Pat");
-      expect(meta.querySelector("#guest-name")!.getAttribute("title")).toBe("Signed in as Pat (viewer)");
-      expect(meta.querySelector("#meta-sep")!.classList.contains("hidden")).toBe(false);
-      const expiry = meta.querySelector("#expiry")!;
-      expect(expiry.textContent).toBe("59m");
-      expect(expiry.getAttribute("title")).toMatch(/^Ends /);
+      const guestPill = meta.querySelector("#guest-pill")!;
+      expect(guestPill.classList.contains("pill")).toBe(true);
+      expect(guestPill.classList.contains("hidden")).toBe(false);
+      expect(guestPill.querySelector("#guest-name")!.textContent).toBe("Pat");
+      expect(guestPill.getAttribute("title")).toBe("You are viewing as Pat");
+      const expiryPill = meta.querySelector("#expiry-pill")!;
+      expect(expiryPill.classList.contains("pill")).toBe(true);
+      // The time never shrinks. Only the name pill gives way on a narrow screen.
+      expect(expiryPill.classList.contains("time-pill")).toBe(true);
+      expect(document.querySelector("style")!.textContent).toContain(".time-pill{flex:none}");
+      expect(expiryPill.querySelector("#expiry")!.textContent).toBe("59m left");
+      expect(expiryPill.getAttribute("title")).toMatch(/^Ends /);
+      // Each pill has a small icon that screen readers skip. No middle dot.
+      for (const pill of [guestPill, expiryPill]) expect(pill.querySelector("svg[aria-hidden=true]")).not.toBeNull();
+      expect(bar.textContent).not.toContain("\u00b7");
+      expect(document.getElementById("meta-sep")).toBeNull();
+      // The gutter is kept on both sides, so the column stays centred with a classic scrollbar.
+      expect(document.querySelector("style")!.textContent).toContain("scrollbar-gutter:stable both-edges");
       // The old pill at the bottom left is gone.
       expect(document.querySelector("body > #guest-name, .guest-name:not(.meta *)")).toBeNull();
       // The guest page says nothing about secret removal. The owner's dialog does.
@@ -450,13 +473,40 @@ describe("guest page layout", () => {
     }
   });
 
-  it("says until revoked for a share with no end", async () => {
+  it("hides Working… while the thread is idle, without taking its line away", async () => {
+    const { dom } = openWithState({ thread: { status: "idle" } });
+    try {
+      await settle();
+      const document = dom.window.document;
+      expect(document.getElementById("working")!.classList.contains("on")).toBe(false);
+      const css = document.querySelector("style")!.textContent!;
+      // Hidden by visibility, so showing or hiding it never moves the scroll position.
+      expect(css).toContain(".working{width:max-content;margin:4px 0 0;color:var(--muted);font-size:13px;line-height:20px;visibility:hidden}");
+      expect(css).toMatch(/prefers-reduced-motion:reduce\)\{[^@]*\.working\.on\{animation:none/);
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  it("says No end time for a share with no end", async () => {
     const { dom } = openWithState({});
     try {
       await settle();
-      const expiry = dom.window.document.getElementById("expiry")!;
-      expect(expiry.textContent).toBe("until revoked");
-      expect(expiry.getAttribute("title")).toBe("Shared until revoked");
+      expect(dom.window.document.getElementById("expiry")!.textContent).toBe("No end time");
+      expect(dom.window.document.getElementById("expiry-pill")!.getAttribute("title")).toBe("Shared until revoked");
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  it("hides the guest pill when the guest has no name", async () => {
+    const { dom } = openWithState({ guest: null });
+    try {
+      await settle();
+      const document = dom.window.document;
+      expect(document.getElementById("guest-pill")!.classList.contains("hidden")).toBe(true);
+      expect(document.getElementById("guest-pill")!.hasAttribute("title") && document.getElementById("guest-pill")!.getAttribute("title")).toBeFalsy();
+      expect(document.getElementById("expiry-pill")!.classList.contains("hidden")).toBe(false);
     } finally {
       dom.window.close();
     }
