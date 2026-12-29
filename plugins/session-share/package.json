@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-session-share",
-  "version": "0.13.1",
+  "version": "0.13.2",
   "type": "module",
   "description": "Share temporary BB session viewers, messages only, with named guests by one-time invite links through Cloudflare Tunnel.",
   "license": "MIT",

@@ -567,4 +567,33 @@ describe("guest page layout", () => {
       dom.window.close();
     }
   });
+
+  it("floats a small Latest button over the conversation, outside the scroller", async () => {
+    const { dom } = openWithState({});
+    try {
+      await settle();
+      const document = dom.window.document;
+      const button = document.getElementById("new-activity")!;
+      expect(button.tagName).toBe("BUTTON");
+      expect(button.getAttribute("aria-label")).toBe("Jump to latest");
+      expect(button.textContent).toBe("Latest");
+      expect(button.querySelector("svg[aria-hidden=true]")).not.toBeNull();
+      expect(button.hasAttribute("style")).toBe(false);
+      // A sibling of the scroller in the pane, so it never adds height to the conversation.
+      expect(button.parentElement!.classList.contains("conversation-pane")).toBe(true);
+      expect(button.previousElementSibling!.id).toBe("conversation");
+      const css = document.querySelector("style")!.textContent!;
+      expect(css).toContain(".conversation-pane{position:relative;");
+      expect(css).toMatch(/\.new-activity\{position:absolute;bottom:[^}]*left:50%;[^}]*translate:-50% 0;/);
+      expect(css).not.toMatch(/\.new-activity\{[^}]*(flex:none|margin:)/);
+      // Hidden until there is something new below.
+      expect(button.classList.contains("hidden")).toBe(true);
+      // Clicking still scrolls to the end and hides it.
+      button.classList.remove("hidden");
+      button.click();
+      expect(button.classList.contains("hidden")).toBe(true);
+    } finally {
+      dom.window.close();
+    }
+  });
 });
