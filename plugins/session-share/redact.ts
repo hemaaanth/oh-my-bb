@@ -29,8 +29,19 @@ const WHOLE_MATCH: readonly RegExp[] = [
   /\bnpm_[A-Za-z0-9]{20,}/g,
 ];
 
+/** A command-line flag that takes a secret: `--token`, `--password`, `--api-key`. Not `--max-tokens`. */
+const SECRET_FLAG = String.raw`(?<![\w-])--?[A-Za-z0-9_-]*(?:secret|token|passw(?:or)?d|pwd|api[_-]?key|apikey|access[_-]?key|private[_-]?key|credentials?|session[_-]?key|signing[_-]?key)[A-Za-z0-9_-]*(?<![Tt]okens)`;
+
 /** Patterns that keep a name and replace only the secret part (group 2). */
 const KEEP_NAME: readonly RegExp[] = [
+  // Quoted values, whole, with spaces and punctuation: `KEY="a b,c!"`, `password: 'x y'`.
+  new RegExp(String.raw`(\b${SECRET_NAME}["']?\s*[:=]\s*")([^"\n]+)(?=")`, "gi"),
+  new RegExp(String.raw`(\b${SECRET_NAME}["']?\s*[:=]\s*')([^'\n]+)(?=')`, "gi"),
+  new RegExp(String.raw`(\b${SECRET_NAME}["']?\s*[:=]\s*\x60)([^\x60\n]+)(?=\x60)`, "gi"),
+  // Flag values: `--token X`, `--password "a b"`, `--api-key=X`.
+  new RegExp(String.raw`(${SECRET_FLAG}(?:\s+|=)")([^"\n]+)(?=")`, "gi"),
+  new RegExp(String.raw`(${SECRET_FLAG}(?:\s+|=)')([^'\n]+)(?=')`, "gi"),
+  new RegExp(String.raw`(${SECRET_FLAG}(?:\s+|=))([^\s"'\-][^\s"']*)`, "gi"),
   // Authorization headers: `Authorization: Bearer abc`, `-H "Authorization: token abc"`.
   /\b((?:proxy-)?authorization["']?\s*[:=]\s*["']?(?:bearer|basic|token|bot|digest)?\s*)([^\s"',;]{4,})/gi,
   // A bare bearer token anywhere.
@@ -41,15 +52,46 @@ const KEEP_NAME: readonly RegExp[] = [
   /(\b[a-z][a-z0-9+.-]*:\/\/[^\s:/@]+:)([^\s@/]+)(?=@)/gi,
 ];
 
+/** MySQL and MariaDB take a password as `-p X` or `-pX`. Other commands use `-p` for other things. */
+const MYSQL_LINE = /\b(?:mysql\w*|mariadb\w*)\b[^\n]*/g;
+const MYSQL_PASSWORD = /(\s-p\s*)([^\s\-][^\s]*)/g;
+
+/**
+ * One line of a key body: 40 or more base64 characters and nothing else.
+ * A diff marker may come first. Hex-only lines, such as commit ids, are not one.
+ */
+const BASE64_LINE = /^([+\- ]?\s*)([A-Za-z0-9+/]{40,}={0,2})\s*$/;
+
+function keyBodyLine(line: string): boolean {
+  const match = BASE64_LINE.exec(line);
+  return match !== null && !/^[0-9a-f]+$/i.test(match[2]!);
+}
+
+/** Two or more key body lines in a row are a key without its header. Each becomes REDACTED. */
+function maskKeyBodies(text: string): string {
+  const lines = text.split("\n");
+  for (let start = 0; start < lines.length;) {
+    let end = start;
+    while (end < lines.length && keyBodyLine(lines[end]!)) end += 1;
+    if (end - start >= 2) {
+      for (let index = start; index < end; index += 1) lines[index] = `${BASE64_LINE.exec(lines[index]!)![1]}${REDACTED}`;
+    }
+    start = Math.max(end, start + 1);
+  }
+  return lines.join("\n");
+}
+
 /** Remove known secret shapes from text. Safe to run twice. */
 export function redactSecrets(text: string): string {
   if (!text) return text;
-  let result = text;
+  let result = maskKeyBodies(text);
   for (const pattern of WHOLE_MATCH) result = result.replace(pattern, REDACTED);
   for (const pattern of KEEP_NAME) {
     result = result.replace(pattern, (match, name: string, secret: string) =>
       secret === REDACTED || secret.startsWith("[redacted") ? match : `${name}${REDACTED}`);
   }
+  result = result.replace(MYSQL_LINE, (line) => line.replace(MYSQL_PASSWORD, (match, flag: string, secret: string) =>
+    secret.startsWith("[redacted") ? match : `${flag}${REDACTED}`));
   return result;
 }
 
@@ -60,5 +102,14 @@ export function redactSecrets(text: string): string {
  */
 export function completeWords(text: string): string {
   const match = /\s(?=\S*$)/.exec(text);
-  return match ? text.slice(0, match.index + 1) : "";
+  const done = match ? text.slice(0, match.index + 1) : "";
+  // A key body arrives a line at a time, and one line alone is not masked.
+  // So one key body line at the end waits for the next line.
+  const lines = done.split("\n");
+  let last = lines.length - 1;
+  while (last >= 0 && !lines[last]!.trim()) last -= 1;
+  if (last >= 0 && keyBodyLine(lines[last]!) && !(last > 0 && keyBodyLine(lines[last - 1]!))) {
+    return lines.slice(0, last).join("\n") + (last > 0 ? "\n" : "");
+  }
+  return done;
 }

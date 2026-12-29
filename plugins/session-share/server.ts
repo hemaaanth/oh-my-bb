@@ -56,6 +56,8 @@ interface ShareView {
   renderMessage(messageId: string, markdown: string): Promise<string>;
   /** Image sources of the newest read, by message id. Guests never see them. */
   images: Map<string, ImageSource[]>;
+  /** Bumped when the follower drops its copy. A read from before it keeps no images. */
+  imageEpoch: number;
 }
 
 interface ActiveShare {
@@ -744,6 +746,7 @@ export default async function plugin(bb: BbPluginApi) {
     view: ShareView,
     signal: AbortSignal,
   ): Promise<FollowedConversation> {
+    const epoch = view.imageEpoch;
     const [thread, timeline] = await Promise.all([
       bb.sdk.threads.get({ threadId, signal }),
       bb.sdk.threads.timeline({
@@ -775,8 +778,9 @@ export default async function plugin(bb: BbPluginApi) {
       const shared = sharedWorkRow(row as WorkRow, view.level);
       return shared ? { id: row.id, role: "tool", text: shared.text, html: shared.html, createdAt: row.createdAt, ...seq } : null;
     }))).filter((message) => message !== null);
-    // Only the newest read decides which images a guest may fetch.
-    view.images = images;
+    // Only the newest read decides which images a guest may fetch. A read
+    // that started before the follower dropped its copy decides nothing.
+    if (view.imageEpoch === epoch) view.images = images;
     return { messages, maxSeq: timeline.maxSeq, status: thread.status };
   }
 
@@ -821,6 +825,11 @@ export default async function plugin(bb: BbPluginApi) {
       loadConversation: (signal) => conversation(threadId, view, signal),
       // A draft shows only complete words, so a half-streamed secret never leaves.
       render: (id, markdown) => view.renderMessage(id, completeWords(markdown)),
+      // Removed rows must not keep their images. They come back with the next read.
+      dropped: () => {
+        view.imageEpoch += 1;
+        view.images = new Map();
+      },
     }, {
       log: (message) => bb.log.warn(`${message} (thread ${threadId})`),
       workRows: view.level !== "messages",
@@ -1188,7 +1197,7 @@ export default async function plugin(bb: BbPluginApi) {
       threadId: share.threadId,
       title: share.title,
       mode: share.mode,
-      detailLevel: share.detailLevel,
+      detailLevel: share.detailLevel ?? "messages",
       tunnelMode: share.tunnelMode,
       publicUrl: "",
       localUrl: "",
@@ -1518,7 +1527,7 @@ export default async function plugin(bb: BbPluginApi) {
       };
       // Live updates for every share. A review share shows the conversation
       // beside the preview.
-      const view: ShareView = { level: input.detailLevel, renderMessage, images: new Map() };
+      const view: ShareView = { level: input.detailLevel, renderMessage, images: new Map(), imageEpoch: 0 };
       const follower = threadFollower(input.threadId, view);
       if (previewUrl && !restored) {
         // A new review gets its pass now, so a refused preview fails here, not for guests.
@@ -2231,6 +2240,13 @@ export default async function plugin(bb: BbPluginApi) {
         stopShare(persisted.id, "expired while runtime was stopped");
         continue;
       }
+      // A review share from before 0.12.0 showed only the preview. 0.12.0
+      // adds the conversation, so it ends and the owner picks a level anew.
+      if (persisted.detailLevel === null && persisted.mode === "review") {
+        bb.log.warn(`revoking shared session ${persisted.id}: review shares from before 0.12.0 end on upgrade`);
+        stopShare(persisted.id, "review share from before 0.12.0");
+        continue;
+      }
       if (shares.has(persisted.id)) continue;
       try {
         await startShare(
@@ -2238,7 +2254,8 @@ export default async function plugin(bb: BbPluginApi) {
             threadId: persisted.threadId,
             durationMinutes: 0,
             mode: persisted.mode,
-            detailLevel: persisted.detailLevel,
+            // An old view share showed messages only.
+            detailLevel: persisted.detailLevel ?? "messages",
           },
           persisted,
         );

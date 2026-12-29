@@ -2492,6 +2492,44 @@ describe("persistent session shares", () => {
     }
   });
 
+  it("upgrade to 0.12.0: ends an old review share, so it never shows the conversation, and restores an old view share at messages", async () => {
+    const previewUrl = "http://preview.example.test/";
+    const instance = await reviewHost(fullPinpoint(previewUrl));
+    const warn = vi.spyOn(instance.bb.log, "warn");
+    try {
+      await plugin(instance.bb);
+      const live = await start(instance, "thr_live_012");
+      const database = instance.bb.storage.database() as unknown as Database.Database;
+      const store = createShareStore(database as never);
+      const seed = (threadId: string, mode: "view" | "review") => {
+        const id = `share_${randomBytes(18).toString("base64url")}`;
+        store.save({
+          id, threadId, title: `Session ${threadId}`, mode, detailLevel: "messages", tunnelMode: "custom",
+          publicUrl: `https://share.example.test/s/${id}/`, passwordShare: false,
+          previewUrl: mode === "review" ? previewUrl : null,
+          startedAt: Date.now(), expiresAt: Date.now() + 3_600_000, reviewRef: mode === "review" ? `review_${id}` : "",
+        });
+        // A row saved before 0.12.0 has no detail level.
+        database.prepare("UPDATE persistent_shares SET detail_level = NULL WHERE id = ?").run(id);
+        return id;
+      };
+      const oldReview = seed("thr_old_review", "review");
+      const oldView = seed("thr_old_view", "view");
+
+      await runRestoreOnce(instance);
+      expect(warn).toHaveBeenCalledWith(`revoking shared session ${oldReview}: review shares from before 0.12.0 end on upgrade`);
+      expect(storedIds(instance).sort()).toEqual([live.id, oldView].sort());
+      const origin = new URL(live.localUrl).origin;
+      expect((await fetch(`${origin}/s/${oldReview}/`)).status).toBe(404);
+      expect((await fetch(`${origin}/s/${oldReview}/api/state`)).status).toBe(404);
+      expect(await instance.harness.behavior.callRpc("share", { threadId: "thr_old_review" })).toEqual({ share: null });
+      const { share: view } = (await instance.harness.behavior.callRpc("share", { threadId: "thr_old_view" })) as { share: { id: string; detailLevel: string } };
+      expect(view).toMatchObject({ id: oldView, detailLevel: "messages" });
+    } finally {
+      await instance.harness.lifecycle.dispose();
+    }
+  });
+
   it("stops the tunnel when no share is live", async () => {
     // Changed in 0.3.0: a custom tunnel used to keep running with no shares.
     tunnel.start.mockClear();
@@ -2715,32 +2753,59 @@ describe("persistent session shares", () => {
     const githubToken = () => "ghp_" + "a".repeat(36);
     const awsKey = () => "AKIA" + "B".repeat(16);
 
-    // A thread with a message, a command, an edit with a diff, and an image.
+    // Two lines of a private key body, with no key header.
+    const keyBody = ["MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQ", "C7VJTUt9Us8cKjMzEfYyjiWA4R4ypbHyHbTHcXyZ2z0tP5Rk1cQ"];
+
+    // A thread with a message, a command, an edit with a diff, an edit of a
+    // secret file, and an image.
     function detailHost(
       port: number,
       attachmentRead = vi.fn(async (_input: { projectId: string; path: string }) => ({ bytes: PNG, mimeType: "image/png", sizeBytes: PNG.length })),
       review = false,
     ) {
-      const rows = [
-        { ...conversationRow("u1", `Here is my key ${githubToken()}`, 1), attachments: { localImagePaths: ["/attachments/shot.png"], imageUrls: [`data:image/png;base64,${PNG.toString("base64")}`, "https://evil.example.test/x.png"] } },
-        { kind: "work", id: "w1", workKind: "command", command: `curl -H "Authorization: Bearer ${"t".repeat(30)}" api`, output: "TOP SECRET OUTPUT", status: "completed", createdAt: 2, sourceSeqStart: 2, sourceSeqEnd: 2 },
+      let rows: unknown[] = [
+        {
+          ...conversationRow("u1", `Here is my key ${githubToken()}\n\nDB_PASSWORD="hunter two, ok!"\n\n${keyBody.join("\n")}`, 1),
+          attachments: { localImagePaths: ["/attachments/shot.png"], imageUrls: [`data:image/png;base64,${PNG.toString("base64")}`, "https://evil.example.test/x.png"] },
+        },
+        {
+          kind: "work", id: "w1", workKind: "command", status: "completed", createdAt: 2, sourceSeqStart: 2, sourceSeqEnd: 2,
+          command: `curl -H "Authorization: Bearer ${"t".repeat(30)}" --token tok_flag_value_1 --password 'pass phrase x' api`, output: "TOP SECRET OUTPUT",
+        },
         {
           kind: "work", id: "w2", workKind: "file-change", status: "completed", createdAt: 3, sourceSeqStart: 3, sourceSeqEnd: 3,
           change: {
-            path: "/root/project/.env", diffStats: { added: 1, removed: 0 },
-            diff: `--- a/.env\n+++ b/.env\n@@ -0,0 +1 @@\n+AWS_ACCESS_KEY_ID=${awsKey()}\n`,
+            path: "/root/project/src/config.ts", diffStats: { added: 3, removed: 0 },
+            diff: `--- a/src/config.ts\n+++ b/src/config.ts\n@@ -0,0 +1,3 @@\n+AWS_ACCESS_KEY_ID=${awsKey()}\n+${keyBody[0]}\n+${keyBody[1]}\n`,
           },
         },
-        { kind: "conversation", id: "a1", role: "assistant", text: "Done.\n\n```openui-lang\nroot = Card([Text(\"private card\")])\n```", createdAt: 4, sourceSeqStart: 4, sourceSeqEnd: 4 },
+        {
+          kind: "work", id: "w3", workKind: "file-change", status: "completed", createdAt: 4, sourceSeqStart: 4, sourceSeqEnd: 4,
+          change: {
+            path: "/root/project/.env.local", diffStats: { added: 1, removed: 0 },
+            diff: "--- a/.env.local\n+++ b/.env.local\n@@ -0,0 +1 @@\n+FEATURE_FLAG=plain-env-value\n",
+          },
+        },
+        { kind: "conversation", id: "a1", role: "assistant", text: "Done.\n\n```openui-lang\nroot = Card([Text(\"private card\")])\n```", createdAt: 5, sourceSeqStart: 5, sourceSeqEnd: 5 },
       ];
+      const threadChanged: Array<(event: { id: string; changes: string[] }) => void> = [];
+      // While set, timeline reads wait for it.
+      let hold: Promise<void> | null = null;
       const instance = createFakePluginHost({
         pluginId: "session-share",
         settings: { viewerPort: String(port) },
         sdk: {
-          subscribe: () => () => {},
+          subscribe: ((input: { event: string; callback: (event: { id: string; changes: string[] }) => void }) => {
+            if (input.event !== "thread:changed") return () => {};
+            threadChanged.push(input.callback);
+            return () => threadChanged.splice(threadChanged.indexOf(input.callback), 1);
+          }) as never,
           threads: {
             get: async ({ threadId }) => makeThreadResponse({ id: threadId, title: `Session ${threadId}`, environmentId: review ? "env_review" : null }),
-            timeline: async () => ({ rows, maxSeq: 4 }) as never,
+            timeline: async () => {
+              await hold;
+              return { rows, maxSeq: 5 } as never;
+            },
             events: { list: async () => [] as never },
           },
           projects: { attachments: { read: attachmentRead } } as never,
@@ -2757,8 +2822,19 @@ describe("persistent session shares", () => {
           } : {}),
         },
       });
-      return { instance, attachmentRead };
+      return {
+        instance,
+        attachmentRead,
+        setRows: (next: (current: unknown[]) => unknown[]) => { rows = next(rows); },
+        setHold: (next: Promise<void> | null) => { hold = next; },
+        changed: (threadId: string, changes: string[]) => { for (const callback of [...threadChanged]) callback({ id: threadId, changes }); },
+      };
     }
+
+    // Every secret value in the thread, and the secret file's plain value.
+    const secrets = () => [
+      githubToken(), awsKey(), "t".repeat(30), "hunter two", "tok_flag_value_1", "pass phrase x", ...keyBody, "plain-env-value",
+    ];
 
     async function startAt(instance: FakePluginHost, threadId: string, detailLevel?: string, mode = "view") {
       return ((await instance.harness.behavior.callRpc("start", {
@@ -2821,9 +2897,13 @@ describe("persistent session shares", () => {
           expect(body).not.toContain("curl");
           expect(body).not.toContain(".env");
           expect(body).not.toContain("diff");
+          // A quoted value and a key body with no header are masked in messages too.
+          for (const secret of [githubToken(), "hunter two", ...keyBody]) expect(body).not.toContain(secret);
+          expect(body).toContain("DB_PASSWORD");
         }
         const stream = await streamText(share, cookie, "?detail=changes");
         expect(stream).toContain("u1");
+        for (const secret of [githubToken(), "hunter two", ...keyBody]) expect(stream).not.toContain(secret);
         expect(stream).not.toContain("tool-row");
         expect(stream).not.toContain("curl");
         expect(stream).not.toContain(".env");
@@ -2839,7 +2919,7 @@ describe("persistent session shares", () => {
         const share = await startAt(instance, "thr_tools", "tools");
         const { cookie } = await inviteCookie(instance, share, "viewer");
         const state = await guestState(share, cookie, "?detail=changes");
-        expect(state.messages.map((message) => message.role)).toEqual(["user", "tool", "tool", "assistant"]);
+        expect(state.messages.map((message) => message.role)).toEqual(["user", "tool", "tool", "tool", "assistant"]);
         const body = JSON.stringify(state);
         expect(body).toContain("tool-row");
         expect(body).toContain("curl");
@@ -2863,13 +2943,17 @@ describe("persistent session shares", () => {
         expect(body).toContain("AWS_ACCESS_KEY_ID");
         expect(body).toContain("[redacted]");
         expect(body).not.toContain("TOP SECRET");
-        for (const secret of [githubToken(), awsKey(), "t".repeat(30)]) expect(body).not.toContain(secret);
+        for (const secret of secrets()) expect(body).not.toContain(secret);
         // The card is a placeholder. Its content is never sent.
         expect(body).toContain("Not shared");
         expect(body).not.toContain("private card");
+        // A secret file keeps its row, but its diff is never sent.
+        expect(body).toContain(".env.local");
+        expect(body).toContain("Diff not shared");
         const stream = await streamText(share, cookie);
         expect(stream).toContain("[redacted]");
-        for (const secret of [githubToken(), awsKey(), "t".repeat(30)]) expect(stream).not.toContain(secret);
+        expect(stream).toContain("Diff not shared");
+        for (const secret of secrets()) expect(stream).not.toContain(secret);
         expect(stream).not.toContain("private card");
       } finally {
         await instance.harness.lifecycle.dispose();
@@ -2884,7 +2968,7 @@ describe("persistent session shares", () => {
         const { cookie } = await inviteCookie(instance, share, "reviewer");
         const state = await guestState(share, cookie) as Awaited<ReturnType<typeof guestState>> & { share: { mode: string } };
         expect(state.share).toMatchObject({ mode: "review", detailLevel: "tools" });
-        expect(state.messages.map((message) => message.role)).toEqual(["user", "tool", "tool", "assistant"]);
+        expect(state.messages.map((message) => message.role)).toEqual(["user", "tool", "tool", "tool", "assistant"]);
       } finally {
         await instance.harness.lifecycle.dispose();
       }
@@ -2978,6 +3062,33 @@ describe("persistent session shares", () => {
       } finally {
         await instance.harness.lifecycle.dispose();
         vi.useRealTimers();
+      }
+    });
+
+    it("stops serving an image as soon as the follower drops its copy", async () => {
+      const { instance, setRows, setHold, changed } = detailHost(await availablePort());
+      try {
+        await plugin(instance.bb);
+        const share = await startAt(instance, "thr_image_drop");
+        const { cookie } = await inviteCookie(instance, share, "viewer");
+        await guestState(share, cookie);
+        const image = () => fetch(`${share.localUrl}api/image?m=u1&i=1`, { headers: { cookie } });
+        expect((await image()).status).toBe(200);
+
+        // The message is removed. The next read waits, so only the drop can stop the image.
+        let release!: () => void;
+        setHold(new Promise<void>((resolve) => { release = resolve; }));
+        setRows((rows) => rows.filter((row) => (row as { id: string }).id !== "u1"));
+        changed("thr_image_drop", ["history-rewritten"]);
+        expect((await image()).status).toBe(404);
+
+        release();
+        setHold(null);
+        const state = await guestState(share, cookie);
+        expect(state.messages.map((message) => message.id)).not.toContain("u1");
+        expect((await image()).status).toBe(404);
+      } finally {
+        await instance.harness.lifecycle.dispose();
       }
     });
 

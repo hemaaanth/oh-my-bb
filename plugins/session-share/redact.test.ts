@@ -51,6 +51,45 @@ describe("redactSecrets", () => {
     expect(redactSecrets("postgres://app:s3cretpass@db.internal:5432/app")).toBe(`postgres://app:${REDACTED}@db.internal:5432/app`);
   });
 
+  it("removes whole quoted values, with spaces and punctuation", () => {
+    const result = redactSecrets(`DB_PASSWORD="hunter two, ok!"\nAPI_KEY='a b;c'\nclientSecret: \x60x y\x60\nNAME="Pat Lee"`);
+    expect(result).toBe(`DB_PASSWORD="${REDACTED}"\nAPI_KEY='${REDACTED}'\nclientSecret: \x60${REDACTED}\x60\nNAME="Pat Lee"`);
+  });
+
+  it("removes secret flag values in command lines", () => {
+    const value = fake("v", 10, "q");
+    for (const [command, kept] of [
+      [`gh auth login --token ${value}`, "--token "],
+      [`app --password "pass phrase ${value}"`, '--password "'],
+      [`app --password '${value} x'`, "--password '"],
+      [`curl --api-key ${value} api`, "--api-key "],
+      [`curl --api-key=${value}`, "--api-key="],
+      [`deploy --client-secret ${value}`, "--client-secret "],
+      [`mysql -u root -p ${value} -h db`, "-p "],
+      [`mysqldump -p${value} shop`, "-p"],
+      [`curl --header "Authorization: Bearer ${value}" api`, "Bearer "],
+      [`curl -H 'Authorization: token ${value}' api`, "token "],
+    ]) {
+      const result = redactSecrets(command);
+      expect(result, command).not.toContain(value);
+      expect(result, command).toContain(`${kept}${REDACTED}`);
+    }
+    // Other flags and other commands' -p stay as they are.
+    for (const plain of ["mkdir -p src/app", "ssh -p 2222 host", "llm --max-tokens 4096", "git commit --author Pat", "mysql -u root -p -h db"]) {
+      expect(redactSecrets(plain)).toBe(plain);
+    }
+  });
+
+  it("removes a key body without its header, and keeps commit ids and single lines", () => {
+    const body = ["MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7", "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAAB+/x="];
+    expect(redactSecrets(`Here:\n${body.join("\n")}\nDone.`)).toBe(`Here:\n${REDACTED}\n${REDACTED}\nDone.`);
+    // In a diff, the marker stays.
+    expect(redactSecrets(`@@ -0,0 +1,2 @@\n+${body[0]}\n+${body[1]}`)).toBe(`@@ -0,0 +1,2 @@\n+${REDACTED}\n+${REDACTED}`);
+    const ids = `${"a1b2c3d4".repeat(5)}\n${"0f9e8d7c".repeat(5)}`;
+    expect(redactSecrets(ids)).toBe(ids);
+    expect(redactSecrets(`one line ${body[0]}\n${body[0]}`)).toContain(body[0]);
+  });
+
   it("leaves ordinary text alone and is safe to run twice", () => {
     const plain = "The token count went up. Run npm test, then read password.md.";
     expect(redactSecrets(plain)).toBe(plain);
@@ -75,5 +114,14 @@ describe("completeWords", () => {
       expect(shown).not.toMatch(/z{4}/);
       expect(shown).not.toMatch(/p{4}/);
     }
+  });
+
+  it("never shows a key body line while the key streams", () => {
+    const line = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7";
+    const text = `Key:\n${line}\n${line.replace("M", "N")}\n${line.replace("M", "O")}\nend `;
+    for (let end = 1; end <= text.length; end += 1) {
+      expect(redactSecrets(completeWords(text.slice(0, end)))).not.toMatch(/IIEvQIBAD/);
+    }
+    expect(redactSecrets(completeWords(text))).toBe(`Key:\n${REDACTED}\n${REDACTED}\n${REDACTED}\nend `);
   });
 });

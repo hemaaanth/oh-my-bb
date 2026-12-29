@@ -55,6 +55,29 @@ describe("cards and secrets in shared messages", () => {
     expect(rendered).toContain("[redacted]");
   });
 
+  it("shows Pages app and TSX fences as Not shared, in the text and the HTML", () => {
+    for (const lang of ["app", "pages-app", "pages-tsx", "tsx-app", "react-app", "openui", "openui-lang", "ui"]) {
+      const message = `Look:\n\n\x60\x60\x60${lang}\n<h1>private app ${lang}</h1>\n\x60\x60\x60\n\nEnd.`;
+      const text = shareText(message);
+      expect(text, lang).not.toContain("private app");
+      expect(text, lang).toContain("Not shared");
+      expect(text, lang).not.toContain("bb-not-shared");
+      const html = renderSharedMarkdown(message);
+      expect(html, lang).not.toContain("private app");
+      expect(html, lang).toContain('<div class="not-shared">Not shared</div>');
+    }
+  });
+
+  it("removes image markup, its URL, data URI and alt text, from the text and the HTML", () => {
+    const message = "See ![private alt](https://intranet.example.test/a.png) and ![data alt](data:image/png;base64,iVBORw0KGgo=) " +
+      "and ![ref alt][logo] and <img src=\"https://intranet.example.test/b.png\" alt=\"html alt\"> done.\n\nStreaming ![half](https://intranet.example.test/c";
+    for (const out of [shareText(message), renderSharedMarkdown(message)]) {
+      for (const leak of ["intranet", "private alt", "data alt", "ref alt", "html alt", "iVBOR", "half", "<img"]) expect(out).not.toContain(leak);
+      expect(out).toContain("See");
+      expect(out).toContain("done.");
+    }
+  });
+
   it("sends no images, even from markdown", () => {
     expect(renderSharedMarkdown("![x](https://example.test/a.png) <img src=x onerror=alert(1)>")).not.toContain("<img");
   });

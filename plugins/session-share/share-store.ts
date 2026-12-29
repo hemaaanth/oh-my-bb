@@ -113,9 +113,10 @@ export const SHARE_MIGRATIONS = [
   `DROP TABLE share_audit;
   DROP TABLE session_share_scrub;
   DELETE FROM guest_sessions WHERE guest_id IS NULL`,
-  // 0.12.0 detail level. Older shares showed messages only.
-  `ALTER TABLE persistent_shares ADD COLUMN detail_level TEXT NOT NULL DEFAULT 'messages'
-    CHECK (detail_level IN ('messages', 'tools', 'changes'))`,
+  // 0.12.0 detail level. A row saved before it reads as NULL: an old view
+  // share showed messages only, and an old review share showed only the preview.
+  `ALTER TABLE persistent_shares ADD COLUMN detail_level TEXT
+    CHECK (detail_level IS NULL OR detail_level IN ('messages', 'tools', 'changes'))`,
 ] as const;
 
 const MAX_ATTEMPT_ROWS = 10_000;
@@ -137,7 +138,8 @@ export interface PersistentShare {
   threadId: string;
   title: string;
   mode: ShareMode;
-  detailLevel: DetailLevel;
+  /** Null for a share saved before 0.12.0. */
+  detailLevel: DetailLevel | null;
   tunnelMode: TunnelMode;
   publicUrl: string;
   /** An old share with an access code. 0.11.0 revokes these on load. */
@@ -161,7 +163,7 @@ interface PersistentShareRow {
   thread_id: string;
   title: string;
   mode: ShareMode;
-  detail_level: DetailLevel;
+  detail_level: DetailLevel | null;
   tunnel_mode: TunnelMode;
   public_url: string;
   access_code_hash: Buffer;

@@ -178,6 +178,20 @@ function diffHtml(diff: string): string {
 }
 
 /**
+ * A file whose diff never goes to a guest: `.env*`, key and certificate
+ * stores, SSH keys and anything under `.ssh/`. The file row still shows.
+ */
+export function sensitivePath(path: string | null | undefined): boolean {
+  if (!path) return false;
+  const parts = path.toLowerCase().split(/[\\/]/).filter(Boolean);
+  const name = parts.at(-1) ?? "";
+  return parts.slice(0, -1).includes(".ssh")
+    || name.startsWith(".env")
+    || /\.(?:pem|key|p12|pfx|keystore)$/.test(name)
+    || /^id_(?:rsa|ed25519|ecdsa)/.test(name);
+}
+
+/**
  * The guest copy of one work row, or null when the share does not show it.
  * A `messages` share never gets one.
  */
@@ -198,7 +212,9 @@ export function sharedWorkRow(row: WorkRow, level: DetailLevel): SharedWorkRow |
   const iconName = ICON_BY_KIND[row.workKind] ?? "tool";
   let html = `<div class="tool-row${pending}">${icon(iconName)}<span class="tool-label">${escapeHtml(name)}</span>${what ? `<span class="tool-target" title="${escapeHtml(what)}">${escapeHtml(what)}</span>` : ""}${stats}</div>`;
   if (level === "changes" && row.workKind === "file-change" && row.change?.diff) {
-    html += diffHtml(row.change.diff);
+    html += sensitivePath(row.change.path) || sensitivePath(row.change.movePath)
+      ? `<div class="not-shared">Diff not shared</div>`
+      : diffHtml(row.change.diff);
   }
   return { text: what ? `${name} ${what}` : name, html };
 }

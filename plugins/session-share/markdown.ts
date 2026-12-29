@@ -5,8 +5,17 @@ import { redactSecrets } from "./redact.js";
 /** A fence language that stands for a card the share does not send. */
 const NOT_SHARED_LANG = "bb-not-shared";
 const NOT_SHARED_FENCE = `\`\`\`${NOT_SHARED_LANG}\n\`\`\``;
-/** OpenUI cards. Their program is never sent. */
-const CARD_LANG = /^(?:openui(?:-[\w-]+)?|genui)$/i;
+/**
+ * Card fences. Their program is never sent. OpenUI and GenUI cards, and the
+ * Pages app fences (`app`, `pages-app`, `pages-tsx`, `tsx-app`, `react-app`).
+ * The list follows Pages' render/spec-baked.ts. It is copied, not imported.
+ */
+const CARD_LANG = /^(?:openui(?:-[\w-]+)?|genui|ui|app|pages-app|pages-tsx|tsx-app|react-app)$/i;
+/** What a guest's plain text shows for a card. */
+const NOT_SHARED_TEXT = "Not shared";
+/** Markdown and HTML images. Images reach guests only through the image route. */
+// An image a draft has not closed yet goes to the end of its line.
+const IMAGE_MARKUP = /!\[[^\]\n]*\](?:\([^)\n]*(?:\)|(?=\n)|$)|\[[^\]\n]*\])|<img\b[^>]*>?/gi;
 /** A BB directive line, such as `::page{id="…"}`. BB Pages and other embeds. */
 const DIRECTIVE = /^\s{0,3}::[a-z][\w-]*(?:\{.*\})?\s*$/i;
 const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})\s*([^\s`]*)/;
@@ -15,7 +24,7 @@ const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})\s*([^\s`]*)/;
  * Replace OpenUI fences and BB directive lines with one "Not shared" fence.
  * A card fence that never closes, as in a draft, drops everything after it.
  */
-export function removeCards(markdown: string): string {
+export function removeCards(markdown: string, placeholder = NOT_SHARED_FENCE): string {
   const out: string[] = [];
   let fence: { marker: string; card: boolean } | null = null;
   for (const line of markdown.split("\n")) {
@@ -30,17 +39,27 @@ export function removeCards(markdown: string): string {
     if (open) {
       const card = CARD_LANG.test(open[2]);
       fence = { marker: open[1], card };
-      out.push(card ? NOT_SHARED_FENCE : line);
+      out.push(card ? placeholder : line);
       continue;
     }
-    out.push(DIRECTIVE.test(line) ? NOT_SHARED_FENCE : line);
+    out.push(DIRECTIVE.test(line) ? placeholder : line);
   }
   return out.join("\n");
 }
 
-/** The text a guest may get: no cards and no known secret shapes. */
+/** Remove image markup: its URL, data: URI and alt text. */
+export function removeImages(markdown: string): string {
+  return markdown.replace(IMAGE_MARKUP, "");
+}
+
+/** The text a guest may get: no cards, no images and no known secret shapes. */
 export function shareText(markdown: string): string {
-  return redactSecrets(removeCards(markdown));
+  return redactSecrets(removeImages(removeCards(markdown, NOT_SHARED_TEXT)));
+}
+
+/** The markdown a guest's HTML is built from. Cards stay as a placeholder fence. */
+function shareMarkdown(markdown: string): string {
+  return redactSecrets(removeImages(removeCards(markdown)));
 }
 
 const renderer = new Renderer();
@@ -56,7 +75,7 @@ renderer.code = (token) =>
 /** Render message markdown for guests. Cards and secrets are removed first. */
 export function renderSharedMarkdown(markdown: string): string {
   return sanitizeHtml(
-    marked.parse(shareText(markdown), {
+    marked.parse(shareMarkdown(markdown), {
       async: false,
       breaks: true,
       gfm: true,

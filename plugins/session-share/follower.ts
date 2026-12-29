@@ -60,6 +60,8 @@ interface FollowerSource {
   recentEvents(signal: AbortSignal): Promise<FollowedEvent[]>;
   loadConversation(signal: AbortSignal): Promise<FollowedConversation>;
   render(id: string, markdown: string): Promise<string> | string;
+  /** The follower dropped its copy. Anything kept from the old copy goes too. */
+  dropped?(): void;
 }
 
 interface StreamDraft {
@@ -473,6 +475,7 @@ export function createFollower(
   function dropCopy() {
     generation += 1;
     snapshot = null;
+    source.dropped?.();
     cursor = 0;
     drafts.clear();
     failures = 0;

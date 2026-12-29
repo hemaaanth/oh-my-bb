@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { compactDiff, MAX_DIFF_LINES, MAX_TARGET_CHARS, sharedWorkRow, type WorkRow } from "./shared-rows.js";
+import { compactDiff, MAX_DIFF_LINES, MAX_TARGET_CHARS, sensitivePath, sharedWorkRow, type WorkRow } from "./shared-rows.js";
 
 const row = (fields: Partial<WorkRow>): WorkRow => ({ id: "w1", kind: "work", workKind: "command", createdAt: 1, ...fields });
 const edit = row({
@@ -68,9 +68,31 @@ describe("sharedWorkRow", () => {
     const token = "ghp_" + "d".repeat(36);
     const command = sharedWorkRow(row({ command: `curl -H "Authorization: Bearer ${token}" https://api.example.test` }), "tools")!;
     expect(command.html).not.toContain(token);
-    const env = sharedWorkRow(row({ ...edit, change: { path: ".env", diff: "@@ -0,0 +1 @@\n+OPENAI_API_KEY=" + "sk-proj-" + "e".repeat(40) } }), "changes")!;
+    const env = sharedWorkRow(row({ ...edit, change: { path: "src/config.ts", diff: "@@ -0,0 +1 @@\n+OPENAI_API_KEY=" + "sk-proj-" + "e".repeat(40) } }), "changes")!;
     expect(env.html).not.toContain("e".repeat(40));
     expect(env.html).toContain("[redacted]");
+  });
+
+  it("withholds the whole diff of a secret file and keeps its row", () => {
+    for (const path of ["/p/.env", "/p/.env.local", "/p/certs/server.pem", "/p/tls.key", "/p/a.p12", "/p/b.pfx", "/p/app.keystore",
+      "/home/u/.ssh/config", "/p/id_rsa", "/p/id_ed25519.pub", "/p/id_ecdsa"]) {
+      expect(sensitivePath(path), path).toBe(true);
+      const shared = sharedWorkRow(row({ workKind: "file-change", change: { path, diff: "@@ -0,0 +1 @@\n+VALUE=plain-text-here\n", diffStats: { added: 1, removed: 0 } } }), "changes")!;
+      expect(shared.html, path).toContain("Diff not shared");
+      expect(shared.html, path).toContain("tool-row");
+      expect(shared.html, path).not.toContain("plain-text-here");
+    }
+    // A rename into a secret path is withheld too.
+    const moved = sharedWorkRow(row({ workKind: "file-change", change: { path: "/p/notes.txt", movePath: "/p/.env", diff: "+X=plain-text-here" } }), "changes")!;
+    expect(moved.html).not.toContain("plain-text-here");
+    for (const path of ["/p/src/env.ts", "/p/keys.ts", "/p/docs/ssh.md", "/p/environment.md"]) expect(sensitivePath(path), path).toBe(false);
+  });
+
+  it("masks a key body in a diff hunk that has no key header", () => {
+    const body = ["MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7", "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAAB"];
+    const shared = sharedWorkRow(row({ workKind: "file-change", change: { path: "/p/src/fixture.ts", diff: `@@ -1,0 +1,4 @@\n+const key = \x60\n+${body[0]}\n+${body[1]}\n+\x60;\n` } }), "changes")!;
+    expect(shared.html).toContain("[redacted]");
+    for (const line of body) expect(shared.html).not.toContain(line.slice(0, 20));
   });
 
   it("escapes HTML in names and targets", () => {

@@ -130,7 +130,7 @@ describe("persistent share store", () => {
     expect(database.prepare("SELECT guest_id FROM guest_sessions").all()).toEqual([{ guest_id: "guest-a" }]);
   });
 
-  it("0.12.0 keeps older shares at messages and saves each share's detail level", () => {
+  it("0.12.0 leaves older shares without a detail level and saves each share's level", () => {
     const database = new Database(":memory:");
     databases.push(database);
     for (const migration of SHARE_MIGRATIONS.slice(0, -1)) database.exec(migration);
@@ -139,7 +139,8 @@ describe("persistent share store", () => {
     ) VALUES ('share_old', 'thr_old', 'Old', 'view', 'custom', 'https://x.test/s/share_old/', '', ?, ?, 100)`).run(Buffer.alloc(0), Buffer.alloc(0));
     database.exec(SHARE_MIGRATIONS.at(-1)!);
     const store = createShareStore(database);
-    expect(store.get("share_old")?.detailLevel).toBe("messages");
+    // The plugin ends an old review share and restores an old view share at messages.
+    expect(store.get("share_old")?.detailLevel).toBeNull();
     store.save(persistentShare({ detailLevel: "changes" }));
     expect(store.get("share_one")?.detailLevel).toBe("changes");
     store.save(persistentShare({ detailLevel: "tools" }));
