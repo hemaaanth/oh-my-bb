@@ -60,21 +60,26 @@ import plugin, {
 } from "./server.js";
 import { createShareStore, SHARE_MIGRATIONS } from "./share-store.js";
 
+// Ports come from below the kernel's ephemeral range (32768+ on Linux). A port taken
+// with listen(0) and then freed can go to the next listen(0), such as a guest
+// server's local listener, before the test binds it. Each port is given out once.
+const givenPorts = new Set<number>();
 async function availablePort(): Promise<number> {
-  const server = createServer();
-  const { promise, resolve, reject } = Promise.withResolvers<void>();
-  server.once("listening", resolve);
-  server.once("error", reject);
-  server.listen(0, "127.0.0.1");
-  await promise;
-  const address = server.address();
-  if (!address || typeof address === "string") {
-    server.close();
-    throw new Error("Could not reserve a test port");
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    const port = 20_000 + Math.floor(Math.random() * 12_000);
+    if (givenPorts.has(port)) continue;
+    const server = createServer();
+    const bound = await new Promise<boolean>((done) => {
+      server.once("listening", () => done(true));
+      server.once("error", () => done(false));
+      server.listen(port, "127.0.0.1");
+    });
+    if (!bound) continue;
+    await new Promise<void>((closed) => server.close(() => closed()));
+    givenPorts.add(port);
+    return port;
   }
-  const port = address.port;
-  await new Promise<void>((closed) => server.close(() => closed()));
-  return port;
+  throw new Error("Could not reserve a test port");
 }
 
 /** Answer `start`'s public confirm as the owner would. `answer: null` leaves it open. */
@@ -370,7 +375,7 @@ describe("persistent session shares", () => {
     const id = `share_${randomBytes(18).toString("base64url")}`;
     const database = instance.bb.storage.database() as unknown as Database.Database;
     createShareStore(database as never).save({
-      id, threadId, title: `Session ${threadId}`, mode: "view", tunnelMode: "custom",
+      id, threadId, title: `Session ${threadId}`, mode: "view", detailLevel: "messages", tunnelMode: "custom",
       publicUrl: `https://share.example.test/s/${id}/`, passwordShare: false, previewUrl: null,
       startedAt: Date.now(), expiresAt: Date.now() + 3_600_000, reviewRef: "",
     });
@@ -537,7 +542,7 @@ describe("persistent session shares", () => {
       await plugin(instance.bb);
       const id = `share_${randomBytes(18).toString("base64url")}`;
       createShareStore(instance.bb.storage.database() as never).save({
-        id, threadId: "thr_preparing", title: "Session thr_preparing", mode: "view", tunnelMode: "custom",
+        id, threadId: "thr_preparing", title: "Session thr_preparing", mode: "view", detailLevel: "messages", tunnelMode: "custom",
         publicUrl: `https://share.example.test/s/${id}/`, passwordShare: false,
         previewUrl: null, startedAt: Date.now(), expiresAt: Date.now() + 3_600_000, reviewRef: "",
       });
@@ -1937,7 +1942,7 @@ describe("persistent session shares", () => {
       const startedAt = Date.now();
       for (const id of ["funnel_old", "serve_old", "quick_old", "custom_kept"]) {
         store.save({
-          id: `share_${id}`, threadId: `thr_${id}`, title: `Session ${id}`, mode: "view", tunnelMode: "custom",
+          id: `share_${id}`, threadId: `thr_${id}`, title: `Session ${id}`, mode: "view", detailLevel: "messages", tunnelMode: "custom",
           publicUrl: `https://share.example.test/s/share_${id}/`, passwordShare: false, previewUrl: null,
           startedAt, expiresAt: startedAt + 3_600_000, reviewRef: "",
         });
@@ -2704,4 +2709,288 @@ describe("persistent session shares", () => {
       await instance.harness.lifecycle.dispose();
     }
   }, 15_000);
+
+  describe("detail level, secrets and images", () => {
+    const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13]);
+    const githubToken = () => "ghp_" + "a".repeat(36);
+    const awsKey = () => "AKIA" + "B".repeat(16);
+
+    // A thread with a message, a command, an edit with a diff, and an image.
+    function detailHost(
+      port: number,
+      attachmentRead = vi.fn(async (_input: { projectId: string; path: string }) => ({ bytes: PNG, mimeType: "image/png", sizeBytes: PNG.length })),
+      review = false,
+    ) {
+      const rows = [
+        { ...conversationRow("u1", `Here is my key ${githubToken()}`, 1), attachments: { localImagePaths: ["/attachments/shot.png"], imageUrls: [`data:image/png;base64,${PNG.toString("base64")}`, "https://evil.example.test/x.png"] } },
+        { kind: "work", id: "w1", workKind: "command", command: `curl -H "Authorization: Bearer ${"t".repeat(30)}" api`, output: "TOP SECRET OUTPUT", status: "completed", createdAt: 2, sourceSeqStart: 2, sourceSeqEnd: 2 },
+        {
+          kind: "work", id: "w2", workKind: "file-change", status: "completed", createdAt: 3, sourceSeqStart: 3, sourceSeqEnd: 3,
+          change: {
+            path: "/root/project/.env", diffStats: { added: 1, removed: 0 },
+            diff: `--- a/.env\n+++ b/.env\n@@ -0,0 +1 @@\n+AWS_ACCESS_KEY_ID=${awsKey()}\n`,
+          },
+        },
+        { kind: "conversation", id: "a1", role: "assistant", text: "Done.\n\n```openui-lang\nroot = Card([Text(\"private card\")])\n```", createdAt: 4, sourceSeqStart: 4, sourceSeqEnd: 4 },
+      ];
+      const instance = createFakePluginHost({
+        pluginId: "session-share",
+        settings: { viewerPort: String(port) },
+        sdk: {
+          subscribe: () => () => {},
+          threads: {
+            get: async ({ threadId }) => makeThreadResponse({ id: threadId, title: `Session ${threadId}`, environmentId: review ? "env_review" : null }),
+            timeline: async () => ({ rows, maxSeq: 4 }) as never,
+            events: { list: async () => [] as never },
+          },
+          projects: { attachments: { read: attachmentRead } } as never,
+          ...(review ? {
+            environments: { get: async () => ({ hostId: "host_review" }) as never },
+            plugins: {
+              callRpc: (async ({ method, input }: { method: string; input: PinpointInput }) => {
+                if (method === "issueGuestPass") return { reviewRef: input.reviewRef, pass: "pass_1", expiresAt: Date.now() + 3_600_000 };
+                if (method === "liveTarget") return { url: "http://preview.example.test/" };
+                if (method === "listGuest") return { rows: [] };
+                return { ok: true };
+              }) as never,
+            },
+          } : {}),
+        },
+      });
+      return { instance, attachmentRead };
+    }
+
+    async function startAt(instance: FakePluginHost, threadId: string, detailLevel?: string, mode = "view") {
+      return ((await instance.harness.behavior.callRpc("start", {
+        threadId, durationMinutes: 60, mode, ...(detailLevel ? { detailLevel } : {}),
+      })) as { share: StartedShare & { detailLevel: string } }).share;
+    }
+
+    type StateMessage = { id: string; role: string; text: string; html: string; images?: number };
+    async function guestState(share: StartedShare, cookie: string, query = "") {
+      const response = await fetch(`${share.localUrl}api/state${query}`, { headers: { cookie } });
+      expect(response.status).toBe(200);
+      return await response.json() as { share: { detailLevel: string }; messages: StateMessage[] };
+    }
+
+    // Reads the stream for a short time and returns its raw text.
+    async function streamText(share: StartedShare, cookie: string, query = "") {
+      const controller = new AbortController();
+      const response = await fetch(`${share.localUrl}api/stream${query}`, { headers: { cookie }, signal: controller.signal });
+      expect(response.status).toBe(200);
+      const reader = response.body!.getReader();
+      const decoder = new TextDecoder();
+      let text = "";
+      const deadline = Date.now() + 1_500;
+      while (Date.now() < deadline && !text.includes("\n\n")) {
+        const next = await Promise.race([reader.read(), new Promise<null>((resolve) => setTimeout(() => resolve(null), 200))]);
+        if (next && !next.done) text += decoder.decode(next.value, { stream: true });
+        if (next?.done) break;
+      }
+      controller.abort();
+      return text;
+    }
+
+    it("starts as messages by default and shows the level in the status", async () => {
+      const { instance } = detailHost(await availablePort());
+      try {
+        await plugin(instance.bb);
+        const share = await startAt(instance, "thr_default_level");
+        expect(share.detailLevel).toBe("messages");
+        const changes = await startAt(instance, "thr_changes_level", "changes");
+        expect(changes.detailLevel).toBe("changes");
+        const status = await instance.harness.behavior.runCli(["status", "thr_changes_level"], {} as never);
+        expect(status.stdout).toMatch(/Changes|changes/);
+      } finally {
+        await instance.harness.lifecycle.dispose();
+      }
+    });
+
+    it("never sends tool or diff data on a messages share, even when the guest asks", async () => {
+      const { instance } = detailHost(await availablePort());
+      try {
+        await plugin(instance.bb);
+        const share = await startAt(instance, "thr_messages_only", "messages");
+        const { cookie } = await inviteCookie(instance, share, "viewer");
+        for (const query of ["", "?detail=tools", "?detail=changes&level=changes"]) {
+          const state = await guestState(share, cookie, query);
+          expect(state.share.detailLevel).toBe("messages");
+          expect(state.messages.map((message) => message.role)).toEqual(["user", "assistant"]);
+          const body = JSON.stringify(state);
+          expect(body).not.toContain("tool-row");
+          expect(body).not.toContain("curl");
+          expect(body).not.toContain(".env");
+          expect(body).not.toContain("diff");
+        }
+        const stream = await streamText(share, cookie, "?detail=changes");
+        expect(stream).toContain("u1");
+        expect(stream).not.toContain("tool-row");
+        expect(stream).not.toContain("curl");
+        expect(stream).not.toContain(".env");
+      } finally {
+        await instance.harness.lifecycle.dispose();
+      }
+    });
+
+    it("sends tool summaries without output or diffs on a tools share", async () => {
+      const { instance } = detailHost(await availablePort());
+      try {
+        await plugin(instance.bb);
+        const share = await startAt(instance, "thr_tools", "tools");
+        const { cookie } = await inviteCookie(instance, share, "viewer");
+        const state = await guestState(share, cookie, "?detail=changes");
+        expect(state.messages.map((message) => message.role)).toEqual(["user", "tool", "tool", "assistant"]);
+        const body = JSON.stringify(state);
+        expect(body).toContain("tool-row");
+        expect(body).toContain("curl");
+        expect(body).not.toContain('class=\\"diff\\"');
+        expect(body).not.toContain("TOP SECRET");
+        expect(body).not.toContain("AWS_ACCESS_KEY_ID=");
+      } finally {
+        await instance.harness.lifecycle.dispose();
+      }
+    });
+
+    it("sends compact diffs on a changes share, with secrets removed everywhere", async () => {
+      const { instance } = detailHost(await availablePort());
+      try {
+        await plugin(instance.bb);
+        const share = await startAt(instance, "thr_changes", "changes");
+        const { cookie } = await inviteCookie(instance, share, "viewer");
+        const state = await guestState(share, cookie);
+        const body = JSON.stringify(state);
+        expect(body).toContain('class=\\"diff\\"');
+        expect(body).toContain("AWS_ACCESS_KEY_ID");
+        expect(body).toContain("[redacted]");
+        expect(body).not.toContain("TOP SECRET");
+        for (const secret of [githubToken(), awsKey(), "t".repeat(30)]) expect(body).not.toContain(secret);
+        // The card is a placeholder. Its content is never sent.
+        expect(body).toContain("Not shared");
+        expect(body).not.toContain("private card");
+        const stream = await streamText(share, cookie);
+        expect(stream).toContain("[redacted]");
+        for (const secret of [githubToken(), awsKey(), "t".repeat(30)]) expect(stream).not.toContain(secret);
+        expect(stream).not.toContain("private card");
+      } finally {
+        await instance.harness.lifecycle.dispose();
+      }
+    });
+
+    it("keeps the conversation and the detail level in a review share's state", async () => {
+      const { instance } = detailHost(await availablePort(), undefined, true);
+      try {
+        await plugin(instance.bb);
+        const share = await startAt(instance, "thr_review_messages", "tools", "review");
+        const { cookie } = await inviteCookie(instance, share, "reviewer");
+        const state = await guestState(share, cookie) as Awaited<ReturnType<typeof guestState>> & { share: { mode: string } };
+        expect(state.share).toMatchObject({ mode: "review", detailLevel: "tools" });
+        expect(state.messages.map((message) => message.role)).toEqual(["user", "tool", "tool", "assistant"]);
+      } finally {
+        await instance.harness.lifecycle.dispose();
+      }
+    });
+
+    it("serves only the shared message's own images, through the guest session", async () => {
+      const { instance, attachmentRead } = detailHost(await availablePort());
+      try {
+        await plugin(instance.bb);
+        const share = await startAt(instance, "thr_images");
+        const { cookie } = await inviteCookie(instance, share, "viewer");
+        const state = await guestState(share, cookie);
+        // The remote URL is never offered. The attachment and the data URL are.
+        expect(state.messages.find((message) => message.id === "u1")!.images).toBe(2);
+        expect(JSON.stringify(state)).not.toContain("evil.example.test");
+
+        const image = (query: string, headers: Record<string, string> = { cookie }) => fetch(`${share.localUrl}api/image${query}`, { headers });
+        expect((await image("?m=u1&i=0", {})).status).toBe(401);
+        expect((await image("?m=u1&i=0", { cookie, origin: "https://evil.example.test" })).status).toBe(403);
+        expect((await image("?m=u1&i=0", { cookie, "sec-fetch-site": "cross-site" })).status).toBe(403);
+
+        const first = await image("?m=u1&i=0", { cookie, "sec-fetch-site": "same-origin" });
+        expect(first.status).toBe(200);
+        expect(first.headers.get("content-type")).toBe("image/png");
+        expect(first.headers.get("x-content-type-options")).toBe("nosniff");
+        expect(first.headers.get("cache-control")).toContain("no-store");
+        expect(first.headers.get("content-security-policy")).toContain("sandbox");
+        expect(first.headers.get("cross-origin-resource-policy")).toBe("same-origin");
+        expect(Buffer.from(await first.arrayBuffer())).toEqual(PNG);
+        expect(attachmentRead).toHaveBeenCalledTimes(1);
+        expect(attachmentRead.mock.calls[0]![0]).toMatchObject({ projectId: "project-1", path: "/attachments/shot.png" });
+
+        expect((await image("?m=u1&i=1")).status).toBe(200);
+        for (const query of ["?m=u1&i=2", "?m=u1&i=99", "?m=a1&i=0", "?m=w2&i=0", "?m=u1&i=-1", "?m=u1&i=0x", "?m=&i=0", "?path=/etc/passwd", `?m=${"u".repeat(201)}&i=0`]) {
+          expect((await image(query)).status, query).toBe(404);
+        }
+        // No guest input ever reaches the attachment read as a path.
+        expect(attachmentRead).toHaveBeenCalledTimes(1);
+      } finally {
+        await instance.harness.lifecycle.dispose();
+      }
+    });
+
+    it("refuses a non-image attachment", async () => {
+      const read = vi.fn(async () => ({ bytes: Buffer.from("<svg onload=alert(1)>"), mimeType: "image/png", sizeBytes: 21 }));
+      const { instance } = detailHost(await availablePort(), read);
+      try {
+        await plugin(instance.bb);
+        const share = await startAt(instance, "thr_not_image");
+        const { cookie } = await inviteCookie(instance, share, "viewer");
+        await guestState(share, cookie);
+        expect((await fetch(`${share.localUrl}api/image?m=u1&i=0`, { headers: { cookie } })).status).toBe(404);
+      } finally {
+        await instance.harness.lifecycle.dispose();
+      }
+    });
+
+    it("stops serving images after guest removal and revoke", async () => {
+      const { instance } = detailHost(await availablePort());
+      try {
+        await plugin(instance.bb);
+        const share = await startAt(instance, "thr_image_access");
+        const removed = await inviteCookie(instance, share, "viewer");
+        const kept = await inviteCookie(instance, share, "viewer");
+        await guestState(share, kept.cookie);
+        const image = (cookie: string) => fetch(`${share.localUrl}api/image?m=u1&i=1`, { headers: { cookie } });
+        expect((await image(removed.cookie)).status).toBe(200);
+        await instance.harness.behavior.callRpc("removeGuest", { shareId: share.id, guestId: removed.guest.id });
+        expect((await image(removed.cookie)).status).toBe(401);
+        expect((await image(kept.cookie)).status).toBe(200);
+        await instance.harness.behavior.callRpc("revoke", { shareId: share.id });
+        const after = await image(kept.cookie).catch(() => null);
+        expect(after === null || after.status !== 200).toBe(true);
+      } finally {
+        await instance.harness.lifecycle.dispose();
+      }
+    });
+
+    it("stops serving images when the share expires", async () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+      const { instance } = detailHost(await availablePort());
+      try {
+        await plugin(instance.bb);
+        const share = await startAt(instance, "thr_image_expiry");
+        const { cookie } = await inviteCookie(instance, share, "viewer");
+        await guestState(share, cookie);
+        expect((await fetch(`${share.localUrl}api/image?m=u1&i=1`, { headers: { cookie } })).status).toBe(200);
+        await vi.advanceTimersByTimeAsync(60 * 60_000 + 1_000);
+        const after = await fetch(`${share.localUrl}api/image?m=u1&i=1`, { headers: { cookie } }).catch(() => null);
+        expect(after === null || after.status !== 200).toBe(true);
+      } finally {
+        await instance.harness.lifecycle.dispose();
+        vi.useRealTimers();
+      }
+    });
+
+    it("rejects an unknown --detail value in the CLI", async () => {
+      const { instance } = detailHost(await availablePort());
+      try {
+        await plugin(instance.bb);
+        const bad = await instance.harness.behavior.runCli(["start", "thr_cli_detail", "--detail", "everything"], {} as never);
+        expect(bad.exitCode).toBe(2);
+        expect(bad.stderr).toContain("--detail must be messages, tools or changes.");
+      } finally {
+        await instance.harness.lifecycle.dispose();
+      }
+    });
+  });
 });

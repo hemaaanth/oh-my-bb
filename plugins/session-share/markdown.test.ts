@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { renderSharedMarkdown } from "./markdown.js";
+import { removeCards, renderSharedMarkdown, shareText } from "./markdown.js";
 
 describe("renderSharedMarkdown", () => {
   it("renders chat formatting while removing executable HTML", () => {
@@ -23,5 +23,39 @@ describe("renderSharedMarkdown", () => {
     );
     expect(rendered).toContain("<th>Provider</th>");
     expect(rendered).toContain("<td>Alchemy</td>");
+  });
+});
+
+describe("cards and secrets in shared messages", () => {
+  const card = 'Here is the plan.\n\n```openui-lang\nroot = Card([Text("private numbers 42")], "Budget")\n```\n\n::page{id="pg_secret" title="Roadmap"}\n\nDone.';
+
+  it("shows BB Pages and OpenUI cards as Not shared and never sends their content", () => {
+    const rendered = renderSharedMarkdown(card);
+    expect(rendered.match(/<div class="not-shared">Not shared<\/div>/g)).toHaveLength(2);
+    expect(rendered).not.toContain("private numbers");
+    expect(rendered).not.toContain("pg_secret");
+    expect(rendered).toContain("Here is the plan.");
+    expect(rendered).toContain("Done.");
+    expect(shareText(card)).not.toContain("private numbers");
+  });
+
+  it("keeps ordinary code fences and inline :: text", () => {
+    const text = "```ts\nconst a = 1;\n```\n\nUse a::b in Rust.";
+    expect(removeCards(text)).toBe(text);
+  });
+
+  it("removes a card fence that a draft has not closed yet", () => {
+    expect(renderSharedMarkdown("Start\n\n```openui-lang\nroot = Card([Text(\"half")).not.toContain("half");
+  });
+
+  it("removes secrets before rendering", () => {
+    const token = "ghp_" + "c".repeat(36);
+    const rendered = renderSharedMarkdown(`Set \`GITHUB_TOKEN=${token}\` then run it.`);
+    expect(rendered).not.toContain(token);
+    expect(rendered).toContain("[redacted]");
+  });
+
+  it("sends no images, even from markdown", () => {
+    expect(renderSharedMarkdown("![x](https://example.test/a.png) <img src=x onerror=alert(1)>")).not.toContain("<img");
   });
 });

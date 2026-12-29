@@ -1,6 +1,6 @@
 # Session Share
 
-Share temporary BB session viewers with named guests and one-time invite links through Cloudflare Tunnel.
+Share temporary BB session viewers with named guests, a chosen detail level and one-time invite links through Cloudflare Tunnel.
 
 ## Package-local development
 
@@ -36,7 +36,21 @@ Known limit: the named tunnel routes to a TCP port, not a Unix socket. A local p
 
 ## Sharing and lifecycle
 
-Open **Session Share** in a thread's **⋯ menu**. Choose Conversation or Pinpoint review and a duration, then **Start sharing**. The dialog defaults to three hours; the CLI retains its one-hour default. Every share uses your custom hostname. Without a hostname and token, the dialog and the CLI say sharing is not available and link to the setup guide. Active shares offer Add guest and Revoke. Add each guest by name and role. Viewer can only look. Reviewer can also capture, reply and delete their own held captures in Review mode; a View share offers Viewer only. Each guest gets a personal link, shown once. Copy it then and send it only to that person. The secret is 32 random bytes in the URL `#invite=` fragment, so it never reaches a server log. Only its SHA-256 hash is stored. Opening the link spends nothing. The guest page removes the secret from the address bar and shows a Join button. One click sends one same-origin POST that redeems the link and signs the guest in, so a link scanner that runs the page cannot use it up. A second redeem of the same link fails. The guest page shows the guest's name. At most 100 guests per share. Shares made before 0.5.0 used an access code. 0.11.0 revokes them on load, with a log line, and their links stop working.
+Open **Session Share** in a thread's **⋯ menu**. Choose Conversation or Pinpoint review, a detail level and a duration, then **Start sharing**. The dialog defaults to three hours; the CLI retains its one-hour default. Every share uses your custom hostname. Without a hostname and token, the dialog and the CLI say sharing is not available and link to the setup guide. Active shares offer Add guest and Revoke. Add each guest by name and role. Viewer can only look. Reviewer can also capture, reply and delete their own held captures in Review mode; a View share offers Viewer only. Each guest gets a personal link, shown once. Copy it then and send it only to that person. The secret is 32 random bytes in the URL `#invite=` fragment, so it never reaches a server log. Only its SHA-256 hash is stored. Opening the link spends nothing. The guest page removes the secret from the address bar and shows a Join button. One click sends one same-origin POST that redeems the link and signs the guest in, so a link scanner that runs the page cannot use it up. A second redeem of the same link fails. The guest page shows the guest's name, small and muted, at the right of the top bar, with the time left (such as `59m`; the exact end time is in its tooltip). At most 100 guests per share. Shares made before 0.5.0 used an access code. 0.11.0 revokes them on load, with a log line, and their links stop working.
+
+### Detail level and secrets
+
+Each share has one detail level, set at start and fixed for the life of the link. `status`, `list` and the dialog show it.
+
+- **Messages** (default): user and agent messages only.
+- **Tools**: also one row per tool call, with the tool name and a one-line target, such as the file or the command. Targets are capped at 160 characters and keep only the last two path segments. Tool output is never sent.
+- **Changes**: also a compact diff of each edit, built from the timeline's file-change rows. File headers are dropped. A diff shows at most 80 lines and 8,000 characters, then says how many lines are not shown.
+
+The server applies the level when it builds `api/state` and the live stream. A guest cannot ask for more: a `messages` share never sends a tool row or a diff, whatever the request says. The guest's role still decides what they may do.
+
+Every text that leaves the plugin goes through one redaction pass first: messages, drafts, titles, tool targets and diffs, for every level and for the live stream. It replaces GitHub, OpenAI, Anthropic, AWS, Slack, Stripe, Google and npm tokens, JWTs, bearer and `Authorization` values, private key blocks, URL passwords, and `.env` or config values whose name looks secret, with `[redacted]`. A draft shows only complete words, so a secret that is still streaming never shows in part. This is a safety net, not a guarantee. The guest page says so in one line, and the dialog says so for Tools and Changes.
+
+BB Pages directives and OpenUI cards show as a small "Not shared" box. Their content is never sent. Images in messages load from `GET api/image?m=<message>&i=<n>`. It needs the guest's session cookie, refuses another Origin or a cross-site fetch, and serves only an image of a message in the newest shared read: a project attachment or an inline data image. A guest names a message and a number, never a path. The bytes must be PNG, JPEG, GIF or WebP by content, at most 10 MB, and at most 8 per message. Remote image URLs and SVG are not served. Responses carry `nosniff`, `no-store`, a sandbox CSP and `cross-origin-resource-policy: same-origin`. Removal, revoke and expiry stop image reads like every other guest call.
 
 ### Remove a guest
 
@@ -44,7 +58,7 @@ The Guests list has a Remove button for each guest. Remove ends that guest's ses
 
 ### Live updates
 
-In Conversation mode the guest page shows the agent's reply while the agent writes it. When the agent finishes, the final message replaces the draft. A draft follows the timeline's rules: a nested or hidden message gets no draft. At most 4 drafts show at once, and a draft stops at 100,000 characters; the final message still arrives.
+The guest page shows the agent's reply while the agent writes it, in Conversation and in Review. When the agent finishes, the final message replaces the draft. A draft follows the timeline's rules: a nested or hidden message gets no draft. At most 4 drafts show at once, and a draft stops at 100,000 characters; the final message still arrives.
 
 Each shared thread has one follower in the plugin. It starts when the first guest opens the page or a live stream. It listens for BB's `thread:changed` signal, reads only the thread events after the last seq it saw, and sends the result to every guest of that share. Five guests cause the same BB reads as one. The follower runs one BB read at a time. A draft matches its message by provider thread and item id; a delta from a nested agent never streams. A reply that started before the follower's first read of the event tail has no draft. Its next delta reloads the timeline, at most once a second, so the guest sees the current partial text. A timeline row that a draft covers is hidden while the draft streams. When a draft first covers a row the guests already have, they get a new snapshot without that row, so the reply never shows twice.
 
@@ -56,7 +70,7 @@ Remove and Revoke (stop) close the matching streams at once. Every stream also c
 
 Each guest may hold 3 streams; the server holds at most 2,000. An event over 4 MB closes the stream instead. A guest who stops reading for 15 seconds, or has 8 MB queued, is dropped, and their page falls back to polling.
 
-Headers `cache-control: no-transform` and `x-accel-buffering: no`, plus a comment every 15 seconds, keep Cloudflare from buffering or closing the stream. If the stream fails, the page polls `api/state` every 2 seconds as before and tries the stream again with backoff: 2 seconds, doubling up to 30. Only a good event resets the backoff, not an open stream. After polling redraws the page, the page closes any stream that is still connecting and starts again from a full snapshot. Review mode keeps polling only.
+Headers `cache-control: no-transform` and `x-accel-buffering: no`, plus a comment every 15 seconds, keep Cloudflare from buffering or closing the stream. If the stream fails, the page polls `api/state` every 2 seconds as before and tries the stream again with backoff: 2 seconds, doubling up to 30. Only a good event resets the backoff, not an open stream. After polling redraws the page, the page closes any stream that is still connecting and starts again from a full snapshot. Review also polls for Pinpoint rows.
 
 Errors and copy notices use a fixed-height message area, so controls do not move when feedback appears. Longer messages remain scrollable without being truncated.
 
@@ -78,7 +92,7 @@ There is one way in: your named Cloudflare tunnel on your custom hostname. It is
 
 **Availability.** Status says whether sharing is available, and why not. It is not available when cloudflared is missing, or when the hostname or token is missing. The dialog's warning links to the setup guide. `start` then fails at once with the same reason and the setup guide link.
 
-**Changelog.** 0.11.0 removes access codes; stored password shares are revoked on load, with a log line. It also removes the activity log, who is watching, the link preview image, and the dialog's Public link and Open viewer. Guests join only through their personal invite links. 0.10.0 removes quick tunnels and hides the link until the share is Ready. 0.9.0 adds live updates: guests see the agent's reply while it is written, through one follower per shared thread. 0.8.0 removes the Tailscale Funnel and Tailnet ways in; stored shares that used them stop on upgrade, and their guests lose access.
+**Changelog.** 0.12.0 adds a detail level per share (Messages, Tools, Changes), server-side secret removal, guest images through the share's session, "Not shared" cards, and a new guest page: BB's thread layout with hem.so colours, a one-row top bar, and Review with the conversation beside the preview. 0.11.0 removes access codes; stored password shares are revoked on load, with a log line. It also removes the activity log, who is watching, the link preview image, and the dialog's Public link and Open viewer. Guests join only through their personal invite links. 0.10.0 removes quick tunnels and hides the link until the share is Ready. 0.9.0 adds live updates: guests see the agent's reply while it is written, through one follower per shared thread. 0.8.0 removes the Tailscale Funnel and Tailnet ways in; stored shares that used them stop on upgrade, and their guests lose access.
 
 ## Optional Pinpoint review
 
@@ -92,12 +106,12 @@ Guest Review supports captures, replies and deletion of the participant's own st
 
 Review and participant identifiers are separate server-owned pseudonyms, not access codes or URL tokens. Guest rows exclude private routing, actor and learning fields. Screenshot receipts stay server-side, bind one capture, participant and page, expire within 60 seconds and allow each screenshot kind once. Expired receipts and resource capabilities are invalidated when observed; a clock change or later heartbeat cannot revive them.
 
-Review deliberately uses the full browser viewport so the reviewed page retains its usable canvas. View uses a wider, at-most-1180px conversation frame for scrollable tables, while text paragraphs stay narrow. Native settings remain in the host's 760px outer frame, with 16px sides and 728px content at full width.
+The guest page follows BB's thread view, with colours and type from hem.so, in light and dark. It uses system fonts and loads no remote fonts or assets. The top bar is one row: the live dot and title on the left, the guest's name and time left on the right. The conversation column is at most 760px wide. In Review, wide screens (1024px and up) show the conversation beside the app preview, which keeps most of the width. Narrow screens show one pane at a time with a Conversation and Preview switch; the preview shows first. Native settings remain in the host's 760px outer frame, with 16px sides and 728px content at full width.
 
 ## CLI
 
 ```sh
-bb session-share start [<thread-id>] [--minutes N|0] [--mode view|review]
+bb session-share start [<thread-id>] [--minutes N|0] [--mode view|review] [--detail messages|tools|changes]
 bb session-share list
 bb session-share status [<thread-id>]
 bb session-share guest [<thread-id>] --name <name> [--role viewer|reviewer]
@@ -105,7 +119,7 @@ bb session-share guest remove [<thread-id>] <guest-id-or-name>
 bb session-share stop [<thread-id>]
 ```
 
-The thread defaults to the caller's current thread. Zero minutes means Until revoked. `start` waits until the share is Ready, then prints the share's status and no link or secret. Add guests to get links. If the link does not answer within 90 seconds, `start` exits non-zero; the share keeps checking, and `status` shows when it is Ready. `guest` prints one invite link once; the role defaults to `viewer`. `start` waits for the owner to approve in the composer. `guest remove` ends one guest's access; the name match ignores case. `status` lists guests and whether each joined. `list` and `status` never show a secret. Do not paste `guest` output into public logs or tickets. Starting a share creates an external tunnel and must be an intentional owner action. Known limit: an agent with CLI or plugin RPC access can answer or skip the composer confirm; closing that needs BB Core.
+The thread defaults to the caller's current thread. Zero minutes means Until revoked. `--detail` defaults to `messages`; another value exits 2. `start` waits until the share is Ready, then prints the share's status and no link or secret. Add guests to get links. If the link does not answer within 90 seconds, `start` exits non-zero; the share keeps checking, and `status` shows when it is Ready. `guest` prints one invite link once; the role defaults to `viewer`. `start` waits for the owner to approve in the composer. `guest remove` ends one guest's access; the name match ignores case. `status` lists guests and whether each joined. `list` and `status` never show a secret. Do not paste `guest` output into public logs or tickets. Starting a share creates an external tunnel and must be an intentional owner action. Known limit: an agent with CLI or plugin RPC access can answer or skip the composer confirm; closing that needs BB Core.
 
 ## Assets and licensing
 

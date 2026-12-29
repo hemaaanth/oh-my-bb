@@ -1,5 +1,5 @@
 import type Database from "better-sqlite3";
-import type { ShareMode, TunnelMode } from "./contract.js";
+import type { DetailLevel, ShareMode, TunnelMode } from "./contract.js";
 import type { GuestStore, StoredGuestSession } from "./guest-server.js";
 import type { GuestRole } from "./guest-role.js";
 
@@ -113,6 +113,9 @@ export const SHARE_MIGRATIONS = [
   `DROP TABLE share_audit;
   DROP TABLE session_share_scrub;
   DELETE FROM guest_sessions WHERE guest_id IS NULL`,
+  // 0.12.0 detail level. Older shares showed messages only.
+  `ALTER TABLE persistent_shares ADD COLUMN detail_level TEXT NOT NULL DEFAULT 'messages'
+    CHECK (detail_level IN ('messages', 'tools', 'changes'))`,
 ] as const;
 
 const MAX_ATTEMPT_ROWS = 10_000;
@@ -134,6 +137,7 @@ export interface PersistentShare {
   threadId: string;
   title: string;
   mode: ShareMode;
+  detailLevel: DetailLevel;
   tunnelMode: TunnelMode;
   publicUrl: string;
   /** An old share with an access code. 0.11.0 revokes these on load. */
@@ -157,6 +161,7 @@ interface PersistentShareRow {
   thread_id: string;
   title: string;
   mode: ShareMode;
+  detail_level: DetailLevel;
   tunnel_mode: TunnelMode;
   public_url: string;
   access_code_hash: Buffer;
@@ -172,6 +177,7 @@ function fromRow(row: PersistentShareRow): PersistentShare {
     threadId: row.thread_id,
     title: row.title,
     mode: row.mode,
+    detailLevel: row.detail_level,
     tunnelMode: row.tunnel_mode,
     publicUrl: row.public_url,
     passwordShare: row.access_code_hash.length > 0,
@@ -186,8 +192,8 @@ export function createShareStore(database: Database.Database) {
   const saveStatement = database.prepare(`
     INSERT INTO persistent_shares (
       id, thread_id, title, mode, tunnel_mode, public_url, access_code,
-      access_code_salt, access_code_hash, preview_url, started_at, expires_at, review_ref
-    ) VALUES (?, ?, ?, ?, ?, ?, '', x'', x'', ?, ?, ?, ?)
+      access_code_salt, access_code_hash, preview_url, started_at, expires_at, review_ref, detail_level
+    ) VALUES (?, ?, ?, ?, ?, ?, '', x'', x'', ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       thread_id = excluded.thread_id,
       title = excluded.title,
@@ -200,7 +206,8 @@ export function createShareStore(database: Database.Database) {
       preview_url = excluded.preview_url,
       started_at = excluded.started_at,
       expires_at = excluded.expires_at,
-      review_ref = excluded.review_ref
+      review_ref = excluded.review_ref,
+      detail_level = excluded.detail_level
   `);
   const selectAll = database.prepare(`
     SELECT * FROM persistent_shares ORDER BY started_at DESC
@@ -292,6 +299,7 @@ export function createShareStore(database: Database.Database) {
         share.startedAt,
         share.expiresAt,
         share.reviewRef,
+        share.detailLevel,
       );
     },
     list(): PersistentShare[] {
