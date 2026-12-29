@@ -253,6 +253,7 @@ describe("guest page live updates", () => {
       const live = opened[0]!;
       live.onopen!();
       live.emit("snapshot", "a.1", { messages: [], drafts: [], status: "active", maxSeq: 3 });
+      expect(document.getElementById("working")!.classList.contains("on")).toBe(true);
       live.emit("draft", "a.2", { id: "m1", html: "<p>Hel</p>" });
       expect(document.getElementById("draft-m1")!.textContent).toContain("Hel");
       live.emit("draft", "a.3", { id: "m1", html: "<p>Hello there</p>" });
@@ -266,6 +267,7 @@ describe("guest page live updates", () => {
       });
       expect(document.getElementById("draft-m1")).toBeNull();
       expect(document.getElementById("message-row1")!.textContent).toContain("Hello there.");
+      expect(document.getElementById("working")!.classList.contains("on")).toBe(false);
     } finally {
       dom.window.close();
     }
@@ -432,7 +434,16 @@ describe("guest page layout", () => {
       const document = dom.window.document;
       const bar = document.querySelector("header.topbar")!;
       expect(bar.querySelector("#title")!.textContent).toBe("Fix login");
-      expect(bar.querySelector("#active-dot")!.classList.contains("hidden")).toBe(false);
+      // No dot before the title. An active thread shows Working… below the last message.
+      expect(document.getElementById("active-dot")).toBeNull();
+      expect(bar.querySelector(".session-title")!.firstElementChild!.id).toBe("title");
+      const working = document.getElementById("working")!;
+      expect(working.classList.contains("on")).toBe(true);
+      expect(working.textContent).toBe("Working…");
+      expect(working.getAttribute("role")).toBe("status");
+      expect(working.getAttribute("aria-live")).toBe("polite");
+      expect(working.previousElementSibling!.id).toBe("timeline");
+      expect(working.parentElement!.id).toBe("layout");
       const meta = bar.querySelector(".meta")!;
       const guestPill = meta.querySelector("#guest-pill")!;
       expect(guestPill.classList.contains("pill")).toBe(true);
@@ -457,6 +468,21 @@ describe("guest page layout", () => {
       // The guest page says nothing about secret removal. The owner's dialog does.
       expect(document.querySelector(".safety")).toBeNull();
       expect(document.body.textContent).not.toMatch(/guarantee|Secrets are removed/);
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  it("hides Working… while the thread is idle, without taking its line away", async () => {
+    const { dom } = openWithState({ thread: { status: "idle" } });
+    try {
+      await settle();
+      const document = dom.window.document;
+      expect(document.getElementById("working")!.classList.contains("on")).toBe(false);
+      const css = document.querySelector("style")!.textContent!;
+      // Hidden by visibility, so showing or hiding it never moves the scroll position.
+      expect(css).toContain(".working{width:max-content;margin:4px 0 0;color:var(--muted);font-size:13px;line-height:20px;visibility:hidden}");
+      expect(css).toMatch(/prefers-reduced-motion:reduce\)\{[^@]*\.working\.on\{animation:none/);
     } finally {
       dom.window.close();
     }
