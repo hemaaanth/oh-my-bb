@@ -29,7 +29,7 @@ function persistentShare(
     threadId: "thr_one",
     title: "Shared thread",
     mode: "view",
-    detailLevel: "messages",
+    savedBefore012: false,
     tunnelMode: "custom",
     publicUrl: "https://share.example.test/s/share_one/",
     passwordShare: false,
@@ -130,7 +130,7 @@ describe("persistent share store", () => {
     expect(database.prepare("SELECT guest_id FROM guest_sessions").all()).toEqual([{ guest_id: "guest-a" }]);
   });
 
-  it("0.12.0 leaves older shares without a detail level and saves each share's level", () => {
+  it("0.12.0 leaves older shares without a detail level; 0.13.0 saves messages and ignores a stored level", () => {
     const database = new Database(":memory:");
     databases.push(database);
     for (const migration of SHARE_MIGRATIONS.slice(0, -1)) database.exec(migration);
@@ -140,11 +140,16 @@ describe("persistent share store", () => {
     database.exec(SHARE_MIGRATIONS.at(-1)!);
     const store = createShareStore(database);
     // The plugin ends an old review share and restores an old view share at messages.
-    expect(store.get("share_old")?.detailLevel).toBeNull();
-    store.save(persistentShare({ detailLevel: "changes" }));
-    expect(store.get("share_one")?.detailLevel).toBe("changes");
-    store.save(persistentShare({ detailLevel: "tools" }));
-    expect(store.get("share_one")?.detailLevel).toBe("tools");
+    expect(store.get("share_old")?.savedBefore012).toBe(true);
+    store.save(persistentShare());
+    expect(store.get("share_one")?.savedBefore012).toBe(false);
+    expect(database.prepare("SELECT detail_level FROM persistent_shares WHERE id = 'share_one'").get()).toEqual({ detail_level: "messages" });
+    // A row stored at 0.12.0 with a wider level reads like any other share.
+    for (const level of ["tools", "changes"]) {
+      database.prepare("UPDATE persistent_shares SET detail_level = ? WHERE id = 'share_one'").run(level);
+      expect(store.get("share_one")).toMatchObject({ savedBefore012: false, mode: "view" });
+      expect(store.get("share_one")).not.toHaveProperty("detailLevel");
+    }
     expect(() => database.prepare("UPDATE persistent_shares SET detail_level = 'everything'").run()).toThrow();
   });
 

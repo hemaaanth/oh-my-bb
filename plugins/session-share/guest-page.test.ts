@@ -442,7 +442,9 @@ describe("guest page layout", () => {
       expect(expiry.getAttribute("title")).toMatch(/^Ends /);
       // The old pill at the bottom left is gone.
       expect(document.querySelector("body > #guest-name, .guest-name:not(.meta *)")).toBeNull();
-      expect(document.querySelector(".safety")!.textContent).toBe("Secrets are removed automatically. This is a safety net, not a guarantee.");
+      // The guest page says nothing about secret removal. The owner's dialog does.
+      expect(document.querySelector(".safety")).toBeNull();
+      expect(document.body.textContent).not.toMatch(/guarantee|Secrets are removed/);
     } finally {
       dom.window.close();
     }
@@ -460,18 +462,16 @@ describe("guest page layout", () => {
     }
   });
 
-  it("shows tool rows, Not shared cards and images that load through the share", async () => {
+  it("shows Not shared cards and images that load through the share", async () => {
     const { dom } = openWithState({
       messages: [
         { id: "u1", role: "user", text: "Look", html: "<p>Look</p>", createdAt: 1, images: 2 },
-        { id: "w1", role: "tool", text: "Edited file a.ts", html: '<div class="tool-row"><span class="tool-label">Edited file</span></div>', createdAt: 2 },
         { id: "a1", role: "assistant", text: "Not shared", html: '<div class="not-shared">Not shared</div>', createdAt: 3 },
       ],
     });
     try {
       await settle();
       const document = dom.window.document;
-      expect(document.getElementById("message-w1")!.className).toBe("message tool");
       expect(document.querySelector("#message-a1 .not-shared")!.textContent).toBe("Not shared");
       const images = Array.from(document.querySelectorAll<HTMLImageElement>("#message-u1 .images img"));
       expect(images.map((img) => img.getAttribute("src"))).toEqual(["./api/image?m=u1&i=0", "./api/image?m=u1&i=1"]);

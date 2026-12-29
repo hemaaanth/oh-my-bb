@@ -1,6 +1,6 @@
 /**
  * Server-side secret removal for everything a guest receives: messages,
- * drafts, tool summaries and diffs. It is a safety net, not a guarantee.
+ * drafts and titles. It is a safety net, not a guarantee.
  * A secret in a form these patterns do not know still goes through.
  */
 

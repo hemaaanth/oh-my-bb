@@ -16,7 +16,7 @@ afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 function makeShare(overrides: Partial<ShareStatus> = {}): ShareStatus {
   return {
-    id: "share-1", threadId: "thread-1", title: "Shared review", mode: "view", detailLevel: "messages", tunnelMode: "custom",
+    id: "share-1", threadId: "thread-1", title: "Shared review", mode: "view", tunnelMode: "custom",
     publicUrl: "https://share.example.test/session", localUrl: "http://127.0.0.1:3000",
     previewUrl: null, ready: true, startedAt: Date.now(), expiresAt: null, ...overrides,
   };
@@ -100,25 +100,29 @@ describe("Session Share modal", () => {
     expect(slot.getByRole("textbox", { name: "Guest name" })).toBeTruthy();
   });
 
-  it("starts at the chosen detail level, notes the safety net, and shows the level in the status", async () => {
+  it("offers no detail level, notes that secret removal is not a guarantee, and shows no level in the status", async () => {
     let share: ShareStatus | null = null;
     const { app, slot } = await mount({
       status: () => ({ ...configuration, share }),
       reviewTarget: () => ({ url: null }),
-      start: (input) => ({ share: share = makeShare({ detailLevel: rpcContract.start.input.parse(input).detailLevel }) }),
+      start: (input) => {
+        rpcContract.start.input.parse(input);
+        return { share: share = makeShare() };
+      },
       guests: () => ({ guests: [] }),
     });
     await openSharing(app);
-    expect(slot.getByRole("button", { name: "Messages" }).getAttribute("aria-pressed")).toBe("true");
-    expect(slot.queryByText(/safety net, not a guarantee/)).toBeNull();
-    fireEvent.click(slot.getByRole("button", { name: "Changes" }));
-    expect(slot.getByText(/compact diffs.*safety net, not a guarantee/)).toBeTruthy();
-    fireEvent.click(slot.getByRole("button", { name: "Tools" }));
-    expect(slot.getByText(/No tool output.*safety net, not a guarantee/)).toBeTruthy();
+    for (const name of ["Messages", "Tools", "Changes"]) expect(slot.queryByRole("button", { name })).toBeNull();
+    expect(slot.queryByText("Detail")).toBeNull();
+    expect(slot.getByText("Guests see messages only. Secrets are removed automatically, but this is not a guarantee.")).toBeTruthy();
     fireEvent.click(slot.getByRole("button", { name: "Start sharing" }));
     await advance();
-    expect(slot.inspection.rpcCalls.find(call => call.method === "start")?.input).toMatchObject({ mode: "view", detailLevel: "tools" });
-    expect(slot.getByText(/^View · Tools · /)).toBeTruthy();
+    const input = slot.inspection.rpcCalls.find(call => call.method === "start")?.input as Record<string, unknown>;
+    expect(input).toMatchObject({ mode: "view" });
+    expect(input).not.toHaveProperty("detailLevel");
+    const status = slot.getByText(/^View · /);
+    expect(status.textContent).not.toMatch(/Messages|Tools|Changes/);
+    expect(status.textContent!.split(" · ")).toHaveLength(2);
   });
 
   it("blocks sharing and links the setup guide when the custom hostname or token is missing", async () => {

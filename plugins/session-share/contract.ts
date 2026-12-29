@@ -3,13 +3,6 @@ import { z } from "zod";
 
 export const shareModeSchema = z.enum(["view", "review"]);
 export const guestRoleSchema = z.enum(["viewer", "reviewer"]);
-/**
- * What guests see besides messages. Set at start and fixed for the share.
- * `messages`: user and agent messages. `tools`: plus one-line tool
- * summaries. `changes`: plus compact diffs of file edits.
- */
-export const detailLevelSchema = z.enum(["messages", "tools", "changes"]);
-export type DetailLevel = z.infer<typeof detailLevelSchema>;
 const shareGuestSchema = z
   .object({
     id: z.string(),
@@ -34,7 +27,6 @@ const shareStatusSchema = z
     threadId: z.string(),
     title: z.string(),
     mode: shareModeSchema,
-    detailLevel: detailLevelSchema,
     tunnelMode: tunnelModeSchema,
     publicUrl: z.string(),
     localUrl: z.string(),
@@ -79,7 +71,6 @@ export const rpcContract = defineRpcContract({
         threadId: z.string(),
         durationMinutes: z.number().int().min(0).max(525_600),
         mode: shareModeSchema,
-        detailLevel: detailLevelSchema.default("messages"),
       })
       .strict(),
     /**
