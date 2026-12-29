@@ -756,12 +756,14 @@ export default async function plugin(bb: BbPluginApi) {
     ]);
     // A turn row holds its rows as children. Shared rows are top level only.
     const rows = timeline.rows.flatMap((row) => row.kind === "turn" ? (row.children ?? []) : [row]);
+    const shown = rows.flatMap((row) => guestMessageRow(row) ? [row] : []);
     const images = new Map<string, ImageSource[]>();
-    // While the thread runs, its newest row may be an agent reply that is
-    // still streaming. It shows complete words only, like a draft.
-    const newest = rows.at(-1);
-    const streaming = RUNNING_STATUSES.has(thread.status) ? newest : undefined;
-    const messages = await Promise.all(rows.flatMap((row) => guestMessageRow(row) ? [row] : []).map(async (row) => {
+    // While the thread runs, the newest agent reply of the current turn may
+    // still be streaming, whatever rows follow it. It shows complete words
+    // only, like a draft. A user message is never trimmed.
+    const newest = shown.at(-1);
+    const streaming = RUNNING_STATUSES.has(thread.status) && newest?.role === "assistant" ? newest : undefined;
+    const messages = await Promise.all(shown.map(async (row) => {
       // Images are indexed only for rows a guest may see.
       const sources = imageSources(row.attachments);
       if (sources.length) images.set(row.id, sources);

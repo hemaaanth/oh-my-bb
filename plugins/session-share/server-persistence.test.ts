@@ -3243,13 +3243,21 @@ describe("persistent session shares", () => {
       }
     });
 
-    it("shows complete words only for the newest reply while the thread runs", async () => {
+    it("shows complete words only for the newest agent reply while the thread runs, whatever rows follow it", async () => {
       const { instance, setRows, setStatus, changed } = sharedHost(await availablePort());
       const token = githubToken();
+      const reply = (text: string) => ({ kind: "conversation", id: "a2", role: "assistant", text, createdAt: 6, sourceSeqStart: 6, sourceSeqEnd: 6 });
+      // Rows a guest never sees. They follow the reply while it streams.
+      const after = [
+        { ...conversationRow("tr1", "tool result", 7), initiator: "system", systemMessageKind: "tool-result-delivered" },
+        { kind: "work", id: "w9", workKind: "command", status: "in-progress", createdAt: 8, sourceSeqStart: 8, sourceSeqEnd: 8, command: "ls", output: "" },
+      ];
+      const shownText = async (share: StartedShare, cookie: string, id: string) =>
+        (await guestState(share, cookie)).messages.find((message) => message.id === id)?.text;
       try {
         await plugin(instance.bb);
         // The reply stops inside a token. Its first part alone is too short to match.
-        setRows((rows) => [...rows, { kind: "conversation", id: "a2", role: "assistant", text: `Your token is ${token.slice(0, 10)}`, createdAt: 6, sourceSeqStart: 6, sourceSeqEnd: 6 }]);
+        setRows((rows) => [...rows, reply(`Your token is ${token.slice(0, 10)}`), ...after]);
         setStatus("active");
         const share = await startAt(instance, "thr_partial");
         const { cookie } = await inviteCookie(instance, share, "viewer");
@@ -3258,14 +3266,27 @@ describe("persistent session shares", () => {
           expect(body).not.toContain(token.slice(0, 10));
         }
 
+        // A one-word user prompt is the newest message. It shows in full.
+        setRows((rows) => [...rows, conversationRow("u2", "Continue", 9)]);
+        changed("thr_partial", ["history-rewritten"]);
+        await streamText(share, cookie);
+        expect(await shownText(share, cookie, "u2")).toBe("Continue");
+
         // The thread is idle. The whole reply is sent, with the secret removed.
-        setRows((rows) => rows.map((row) => (row as { id: string }).id === "a2" ? { ...(row as object), text: `Your token is ${token} ok` } : row));
+        setRows((rows) => rows.filter((row) => (row as { id: string }).id !== "u2")
+          .map((row) => (row as { id: string }).id === "a2" ? reply(`Your token is ${token} ok`) : row));
         setStatus("idle");
         changed("thr_partial", ["history-rewritten"]);
         await streamText(share, cookie);
-        const done = (await guestState(share, cookie)).messages.find((message) => message.id === "a2")!;
-        expect(done.text).toContain("ok");
-        expect(done.text).not.toContain(token.slice(0, 10));
+        const done = await shownText(share, cookie, "a2");
+        expect(done).toContain("ok");
+        expect(done).toContain("[redacted]");
+        expect(done).not.toContain(token.slice(0, 10));
+        // Idle, a reply ending in a word with no space shows in full.
+        setRows((rows) => rows.map((row) => (row as { id: string }).id === "a2" ? reply("All done") : row));
+        changed("thr_partial", ["history-rewritten"]);
+        await streamText(share, cookie);
+        expect(await shownText(share, cookie, "a2")).toBe("All done");
       } finally {
         await instance.harness.lifecycle.dispose();
       }
