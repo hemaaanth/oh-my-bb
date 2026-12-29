@@ -36,7 +36,7 @@ export function SetupPage() {
           <Step label="3. Guests and roles">
             <p>A Viewer can watch. A Reviewer can also leave Pinpoint feedback. Review needs a compatible Pinpoint installation and a site open in that thread. Session Share never installs or enables Pinpoint. <UrlLink href="/settings/plugins/pinpoint" className="underline">Pinpoint settings</UrlLink></p>
             <p>An invite link is shown once and works once. The secret is after the # in the link, so it is not sent when the page loads. Guest sign-ins survive a restart and end with the share, at most 30 days later. Removing a guest ends their access at once.</p>
-            <p>Shares created before version 0.5.0 keep their access code until version 1.0.0. Use Rotate code if that code is lost or the link locks.</p>
+            <p>Shares created before version 0.5.0 used an access code. Version 0.11.0 revokes them. Start a new share and add guests.</p>
           </Step>
         </div>
       </div>

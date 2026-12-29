@@ -1,6 +1,6 @@
-import { randomBytes, randomInt } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { createServer, request as httpRequest } from "node:http";
+import { createServer } from "node:http";
 import {
   createFakePluginHost as createRawFakePluginHost,
   makeThreadResponse,
@@ -58,7 +58,6 @@ import plugin, {
   CUT_OFF_NOT_CONFIRMED_WARNING, MAX_PASS_REVOKES_IN_FLIGHT, MAX_PENDING_PASS_REVOKES, PASS_ISSUE_DEADLINE_MS, PASS_NOT_CONFIRMED_WARNING, PASS_REVOKE_MAX_AGE_MS, PASS_REVOKE_NOT_SAVED_WARNING,
   PINPOINT_PASS_TTL_MS, REVOKE_NOT_SAVED_WARNING,
 } from "./server.js";
-import { hashAccessCode } from "./guest-server.js";
 import { createShareStore, SHARE_MIGRATIONS } from "./share-store.js";
 
 async function availablePort(): Promise<number> {
@@ -141,12 +140,6 @@ function ownerApproves(instance: FakePluginHost): FakePluginHost {
   return instance;
 }
 
-/** The tunnel listener is the viewer port of the last host made. */
-let lastViewerPort = 0;
-function tunnelPort(): number {
-  return lastViewerPort;
-}
-
 describe("persistent session shares", () => {
   it("restores the same custom URL, path, guests, and invites after reload", async () => {
     const port = await availablePort();
@@ -193,13 +186,10 @@ describe("persistent session shares", () => {
           id: string;
           publicUrl: string;
           localUrl: string;
-          accessCode?: string;
           expiresAt: number | null;
         };
       };
       expect(share.expiresAt).toBeNull();
-      // A new share has no code. Guests join by personal invite links.
-      expect(share.accessCode).toBeUndefined();
       const signedIn = await invite(instance, share);
       const redeemed = await redeem(share, signedIn.secret);
       expect(redeemed.status).toBe(200);
@@ -237,11 +227,9 @@ describe("persistent session shares", () => {
         "list",
         null,
       )) as {
-        shares: Array<{ publicUrl: string; accessCode?: string }>;
+        shares: Array<{ publicUrl: string }>;
       };
       expect(restored.shares[0]).toMatchObject({ publicUrl: share.publicUrl });
-      // Only the salted hash is stored, so a restored share cannot show its code.
-      expect(restored.shares[0]?.accessCode).toBeUndefined();
       const restoredStatus = (await instance.harness.behavior.callRpc(
         "status",
         { threadId: "thr_durable" },
@@ -327,7 +315,6 @@ describe("persistent session shares", () => {
     sdk: HostOptions["sdk"] = {},
     extra: Pick<HostOptions, "experimental_callHostRpc" | "appUrl"> = {},
   ) {
-    lastViewerPort = port;
     return createFakePluginHost({
       pluginId: "session-share",
       ...extra,
@@ -342,7 +329,7 @@ describe("persistent session shares", () => {
     });
   }
 
-  type StartedShare = { id: string; localUrl: string; accessCode?: string; lockedUntil: number | null };
+  type StartedShare = { id: string; localUrl: string };
   type GuestRole = "viewer" | "reviewer";
   type AddedGuest = {
     guest: { id: string; name: string; role: GuestRole; createdAt: number; redeemedAt: number | null };
@@ -353,14 +340,6 @@ describe("persistent session shares", () => {
     return ((await instance.harness.behavior.callRpc("start", {
       threadId, durationMinutes: 60, mode: "view",
     })) as { share: StartedShare }).share;
-  }
-
-  function unlock(share: StartedShare, accessCode: string) {
-    return fetch(`${share.localUrl}api/unlock`, {
-      method: "POST",
-      headers: { "content-type": "application/json", origin: new URL(share.localUrl).origin },
-      body: JSON.stringify({ accessCode }),
-    });
   }
 
   // Adds a named guest. The one-time secret is the text after #invite=.
@@ -386,35 +365,17 @@ describe("persistent session shares", () => {
     return { ...added, cookie: response.headers.get("set-cookie")!.split(";", 1)[0]! };
   }
 
-  // An old password share. New shares never get a code, so an old share
-  // exists only as a stored row. Seed the row, then restore it.
-  async function startPassword(
-    instance: FakePluginHost,
-    threadId: string,
-    options: { mode?: "view" | "review"; previewUrl?: string | null } = {},
-  ): Promise<StartedShare & { accessCode: string }> {
-    const mode = options.mode ?? "view";
-    const accessCode = `legacy-code-${randomInt(1000, 10_000)}`;
+  // A share saved before 0.11.0 with an access code. Only its stored row has one.
+  async function seedPasswordShare(instance: FakePluginHost, threadId: string): Promise<string> {
     const id = `share_${randomBytes(18).toString("base64url")}`;
-    const startedAt = Date.now();
-    createShareStore(instance.bb.storage.database() as never).save({
-      id,
-      threadId,
-      title: `Session ${threadId}`,
-      mode,
-      tunnelMode: "custom",
-      publicUrl: `https://share.example.test/s/${id}/`,
-      accessCredentials: await hashAccessCode(accessCode),
-      previewUrl: options.previewUrl ?? (mode === "review" ? "http://preview.example.test/" : null),
-      startedAt,
-      expiresAt: startedAt + 3_600_000,
-      reviewRef: mode === "review" ? `review_${randomBytes(32).toString("hex")}` : "",
+    const database = instance.bb.storage.database() as unknown as Database.Database;
+    createShareStore(database as never).save({
+      id, threadId, title: `Session ${threadId}`, mode: "view", tunnelMode: "custom",
+      publicUrl: `https://share.example.test/s/${id}/`, passwordShare: false, previewUrl: null,
+      startedAt: Date.now(), expiresAt: Date.now() + 3_600_000, reviewRef: "",
     });
-    await runRestoreOnce(instance);
-    const { shares } = (await instance.harness.behavior.callRpc("list", null)) as { shares: Array<StartedShare & { ready: boolean }> };
-    const share = shares.find((candidate) => candidate.id === id);
-    expect(share).toMatchObject({ ready: true, access: "password" });
-    return { ...share!, accessCode };
+    database.prepare("UPDATE persistent_shares SET access_code_hash = randomblob(32) WHERE id = ?").run(id);
+    return id;
   }
 
   // A host whose thread can be followed live. It counts subscriptions.
@@ -562,50 +523,6 @@ describe("persistent session shares", () => {
     }
   });
 
-  it("shows the access code once, never lists it, and rotates it", async () => {
-    const instance = shareHost(await availablePort());
-    try {
-      await plugin(instance.bb);
-      // Only an old password share has a code. A new share has none.
-      expect((await start(instance, "thr_new")).accessCode).toBeUndefined();
-      const share = await startPassword(instance, "thr_code");
-      const firstCode = share.accessCode;
-      expect((await unlock(share, firstCode)).status).toBe(200);
-      const views = [
-        await instance.harness.behavior.callRpc("list", null),
-        await instance.harness.behavior.callRpc("status", { threadId: "thr_code" }),
-        await instance.harness.behavior.callRpc("share", { threadId: "thr_code" }),
-        await instance.harness.behavior.runCli(["list"], {} as never),
-        await instance.harness.behavior.runCli(["status", "thr_code"], {} as never),
-      ];
-      for (const view of views) expect(JSON.stringify(view)).not.toContain(firstCode);
-      expect(JSON.stringify(views[4])).toContain("Code: hidden");
-
-      const rotatedByRpc = (await instance.harness.behavior.callRpc("rotate", { shareId: share.id })) as { share: StartedShare };
-      const secondCode = rotatedByRpc.share.accessCode!;
-      expect(secondCode).toMatch(/^[a-z]+-[a-z]+-\d{4}$/);
-      expect(secondCode).not.toBe(firstCode);
-      expect((await unlock(share, firstCode)).status).toBe(401);
-      const guest = await unlock(share, secondCode);
-      expect(guest.status).toBe(200);
-      const cookie = guest.headers.get("set-cookie")!.split(";", 1)[0]!;
-
-      const cli = await instance.harness.behavior.runCli(["rotate", "thr_code"], {} as never);
-      expect(cli.exitCode).toBe(0);
-      const thirdCode = /Code: (\S+)/.exec(cli.stdout ?? "")?.[1];
-      expect(cli.stdout).toContain("shown once");
-      expect(thirdCode).toBeTruthy();
-      expect(thirdCode).not.toBe(secondCode);
-      // Rotating signs out guests who used the old code.
-      expect((await fetch(`${share.localUrl}api/state`, { headers: { cookie } })).status).toBe(401);
-      expect((await unlock(share, thirdCode!)).status).toBe(200);
-      expect(JSON.stringify(await instance.harness.behavior.callRpc("list", null))).not.toContain(thirdCode!);
-      await expect(instance.harness.behavior.callRpc("rotate", { shareId: "share_missing" })).rejects.toThrow(/not live/);
-    } finally {
-      await instance.harness.lifecycle.dispose();
-    }
-  });
-
   it("hides the link from every owner response and the log while the share is preparing", async () => {
     const instance = shareHost(await availablePort());
     // The public URL never answers in this test.
@@ -621,7 +538,7 @@ describe("persistent session shares", () => {
       const id = `share_${randomBytes(18).toString("base64url")}`;
       createShareStore(instance.bb.storage.database() as never).save({
         id, threadId: "thr_preparing", title: "Session thr_preparing", mode: "view", tunnelMode: "custom",
-        publicUrl: `https://share.example.test/s/${id}/`, accessCredentials: await hashAccessCode("legacy-code-1234"),
+        publicUrl: `https://share.example.test/s/${id}/`, passwordShare: false,
         previewUrl: null, startedAt: Date.now(), expiresAt: Date.now() + 3_600_000, reviewRef: "",
       });
       await runRestoreOnce(instance);
@@ -629,10 +546,8 @@ describe("persistent session shares", () => {
         await instance.harness.behavior.callRpc("status", { threadId: "thr_preparing" }),
         await instance.harness.behavior.callRpc("share", { threadId: "thr_preparing" }),
         await instance.harness.behavior.callRpc("list", null),
-        await instance.harness.behavior.callRpc("rotate", { shareId: id }),
       ] as Array<{ share?: { ready: boolean } }>;
       expect(responses[0]!.share).toMatchObject({ id, ready: false, publicUrl: "" });
-      expect(responses[3]!.share).toMatchObject({ id, ready: false, publicUrl: "" });
       for (const response of responses) expect(JSON.stringify(response)).not.toContain("share.example.test");
       expect(info.mock.calls.flat().join("\n")).toContain("sharing thread thr_preparing");
       expect(info.mock.calls.flat().join("\n")).not.toContain("share.example.test");
@@ -678,43 +593,6 @@ describe("persistent session shares", () => {
     }
   }, 15_000);
 
-  it("records a lockout and tells the owner by realtime", async () => {
-    const viewerPort = await availablePort();
-    const instance = shareHost(viewerPort);
-    try {
-      await plugin(instance.bb);
-      const share = await startPassword(instance, "thr_locked");
-      // The tunnel listener is the viewer port. It trusts cf-connecting-ip.
-      const attempts = Array.from({ length: 30 }, (_, index) => new Promise<number>((resolve, reject) => {
-        const outgoing = httpRequest({
-          host: "127.0.0.1", port: tunnelPort(), method: "POST", path: `/s/${share.id}/api/unlock`,
-          headers: {
-            host: "share.example.test",
-            origin: "https://share.example.test",
-            "cf-connecting-ip": `198.51.100.${index}`,
-            "content-type": "application/json",
-          },
-        }, (incoming) => { incoming.resume(); incoming.on("end", () => resolve(incoming.statusCode ?? 0)); });
-        outgoing.on("error", reject);
-        outgoing.end(JSON.stringify({ accessCode: "incorrect" }));
-      }));
-      expect((await Promise.all(attempts)).every((status) => status === 401)).toBe(true);
-      const listed = (await instance.harness.behavior.callRpc("list", null)) as { shares: StartedShare[] };
-      expect(listed.shares[0]?.lockedUntil).toBeGreaterThan(Date.now());
-      expect(instance.harness.inspection.realtimeSignals).toContainEqual(expect.objectContaining({
-        channel: "session-share",
-        payload: expect.objectContaining({ shareId: share.id, state: "locked" }),
-      }));
-      const cli = await instance.harness.behavior.runCli(["status", "thr_locked"], {} as never);
-      expect(cli.stdout).toMatch(/[Ll]ocked/);
-      await instance.harness.behavior.callRpc("rotate", { shareId: share.id });
-      const after = (await instance.harness.behavior.callRpc("list", null)) as { shares: StartedShare[] };
-      expect(after.shares[0]?.lockedUntil).toBeNull();
-    } finally {
-      await instance.harness.lifecycle.dispose();
-    }
-  });
-
   it("stops the guest server when the tunnel does not start", async () => {
     tunnel.start.mockClear();
     const viewerPort = await availablePort();
@@ -747,20 +625,6 @@ describe("persistent session shares", () => {
       expect(tunnel.stop).toHaveBeenCalledTimes(1);
       await expect(fetch(`http://127.0.0.1:${viewerPort}/`)).rejects.toThrow();
       expect(await instance.harness.behavior.callRpc("list", null)).toEqual({ shares: [] });
-    } finally {
-      await instance.harness.lifecycle.dispose();
-    }
-  });
-
-  it("keeps the old code working when a rotate cannot be saved", async () => {
-    const instance = shareHost(await availablePort());
-    try {
-      await plugin(instance.bb);
-      const share = await startPassword(instance, "thr_rotate");
-      const database = instance.bb.storage.database() as unknown as { exec(sql: string): void };
-      database.exec("CREATE TRIGGER fail_rotate BEFORE UPDATE ON persistent_shares BEGIN SELECT RAISE(ABORT, 'disk full'); END;");
-      await expect(instance.harness.behavior.callRpc("rotate", { shareId: share.id })).rejects.toThrow(/disk full/);
-      expect((await unlock(share, share.accessCode)).status).toBe(200);
     } finally {
       await instance.harness.lifecycle.dispose();
     }
@@ -843,9 +707,9 @@ describe("persistent session shares", () => {
 
   const callsOf = (calls: PinpointCall[], method: string) => calls.filter((call) => call.method === method).map((call) => call.input);
 
-  // Joins as a guest: an invite secret is redeemed, a code is sent to unlock.
-  async function joinGuest(share: StartedShare, secret: string, by: "invite" | "code" = "invite") {
-    const guest = by === "invite" ? await redeem(share, secret) : await unlock(share, secret);
+  // Joins as a guest by redeeming an invite secret.
+  async function joinGuest(share: StartedShare, secret: string) {
+    const guest = await redeem(share, secret);
     expect(guest.status).toBe(200);
     const cookie = guest.headers.get("set-cookie")!.split(";", 1)[0]!;
     const state = await fetch(`${share.localUrl}api/state`, { headers: { cookie } });
@@ -861,12 +725,6 @@ describe("persistent session shares", () => {
     return { share, guest: added.guest, ...(await joinGuest(share, added.secret)) };
   }
 
-  // An old password review share with one guest signed in by its code.
-  async function startPasswordReview(instance: FakePluginHost, threadId = "thr_review") {
-    const share = await startPassword(instance, threadId, { mode: "review" });
-    return { share, ...(await joinGuest(share, share.accessCode, "code")) };
-  }
-
   function guestNavigate(share: StartedShare, cookie: string, csrfToken: string, url: string) {
     return fetch(`${share.localUrl}api/navigation`, {
       method: "POST",
@@ -879,28 +737,6 @@ describe("persistent session shares", () => {
     const response = await fetch(`${share.localUrl}api/state`, { headers: { cookie } });
     expect(response.status).toBe(200);
     return ((await response.json()) as { navigation: { url: string } | null }).navigation?.url ?? null;
-  }
-
-  // Thirty wrong codes from different clients lock the share.
-  async function lockShare(instance: FakePluginHost, share: StartedShare) {
-    const attempts = Array.from({ length: 30 }, (_, index) => new Promise<number>((resolve, reject) => {
-      const outgoing = httpRequest({
-        host: "127.0.0.1", port: tunnelPort(), method: "POST", path: `/s/${share.id}/api/unlock`,
-        headers: {
-          host: "share.example.test",
-          origin: "https://share.example.test",
-          "cf-connecting-ip": `198.51.100.${index}`,
-          "content-type": "application/json",
-        },
-      }, (incoming) => { incoming.resume(); incoming.on("end", () => resolve(incoming.statusCode ?? 0)); });
-      outgoing.on("error", reject);
-      outgoing.end(JSON.stringify({ accessCode: "incorrect" }));
-    }));
-    expect((await Promise.all(attempts)).every((status) => status === 401)).toBe(true);
-    await vi.waitFor(async () => {
-      const listed = (await instance.harness.behavior.callRpc("list", null)) as { shares: StartedShare[] };
-      expect(listed.shares[0]?.lockedUntil).toBeGreaterThan(Date.now());
-    });
   }
 
   it("does not send queued guest feedback to Pinpoint after a revoke", async () => {
@@ -952,7 +788,7 @@ describe("persistent session shares", () => {
     }
   });
 
-  it("builds status and rotate replies after their last wait, so a tunnel exit during it hides the link", async () => {
+  it("builds the status reply after its last wait, so a tunnel exit during it hides the link", async () => {
     const exit = Promise.withResolvers<void>();
     tunnel.start.mockImplementationOnce(async () => ({
       publicUrl: "https://share.example.test", reachable: Promise.resolve(), closed: exit.promise, stop: tunnel.stop,
@@ -960,17 +796,7 @@ describe("persistent session shares", () => {
       // The restart stays Preparing.
       publicUrl: "https://share.example.test", reachable: new Promise<void>(() => undefined), closed: new Promise<void>(() => undefined), stop: tunnel.stop,
     }));
-    let issueGate: Promise<void> | null = null;
-    const issuing = Promise.withResolvers<void>();
-    const instance = await reviewHost(async () => ({ ok: true }), {
-      issue: async (input) => {
-        if (issueGate) {
-          issuing.resolve();
-          await issueGate;
-        }
-        return { reviewRef: input.reviewRef, pass: "pass_rotated", expiresAt: Date.now() + 3_600_000 };
-      },
-    });
+    const instance = await reviewHost(async (method) => method === "liveTarget" ? { url: "http://preview.example.test/" } : { ok: true });
     // `status` waits on the settings. The test holds that wait.
     let settingsGate: Promise<void> | null = null;
     const reading = Promise.withResolvers<void>();
@@ -990,19 +816,17 @@ describe("persistent session shares", () => {
     }) as never;
     try {
       await plugin(instance.bb);
-      const share = await startPassword(instance, "thr_exit_wait", { mode: "review" });
+      const { share } = (await instance.harness.behavior.callRpc("start", {
+        threadId: "thr_exit_wait", durationMinutes: 60, mode: "review",
+      })) as { share: StartedShare };
       const gate = Promise.withResolvers<void>();
-      issueGate = gate.promise;
       settingsGate = gate.promise;
       const status = instance.harness.behavior.callRpc("status", { threadId: "thr_exit_wait" });
-      const rotated = instance.harness.behavior.callRpc("rotate", { shareId: share.id });
-      await Promise.all([reading.promise, issuing.promise]);
+      await reading.promise;
       exit.resolve();
       await new Promise((resolve) => setTimeout(resolve, 20));
       gate.resolve();
-      for (const reply of await Promise.all([status, rotated]) as Array<{ share: unknown }>) {
-        expect(reply.share).toMatchObject({ id: share.id, ready: false, publicUrl: "" });
-      }
+      expect(((await status) as { share: unknown }).share).toMatchObject({ id: share.id, ready: false, publicUrl: "" });
     } finally {
       await instance.harness.lifecycle.dispose();
     }
@@ -1388,7 +1212,7 @@ describe("persistent session shares", () => {
     }
   });
 
-  it("drops a preview error from a request that outlives a rotate", async () => {
+  it("drops a preview error from a request that outlives a guest removal", async () => {
     const previewUrl = "http://preview.example.test/";
     const { promise: gate, resolve: release } = Promise.withResolvers<void>();
     const { promise: started, resolve: markStarted } = Promise.withResolvers<void>();
@@ -1404,14 +1228,14 @@ describe("persistent session shares", () => {
     });
     try {
       await plugin(instance.bb);
-      const { share, cookie } = await startPasswordReview(instance);
+      const { share, guest, cookie } = await startReview(instance);
       const token = await proxyTokenOf(share, cookie);
       const old = fetch(`${share.localUrl}preview/${token}/old-epoch`).then((response) => response.status, () => 0);
       await started;
-      const rotated = (await instance.harness.behavior.callRpc("rotate", { shareId: share.id })) as { share: StartedShare };
+      await instance.harness.behavior.callRpc("removeGuest", { shareId: share.id, guestId: guest.id });
       release();
       expect(await old).not.toBe(200);
-      const fresh = await joinGuest(share, rotated.share.accessCode!, "code");
+      const fresh = await joinGuest(share, (await invite(instance, share)).secret);
       expect(await proxyErrorOf(share, fresh.cookie)).toBeNull();
       expect(await (await fetch(`${share.localUrl}api/state`, { headers: { cookie: fresh.cookie } })).text()).not.toContain("old-epoch");
     } finally {
@@ -1505,13 +1329,13 @@ describe("persistent session shares", () => {
     }
   });
 
-  it("never sends a retried reply after a rotate lands during the pass renewal", async () => {
+  it("never sends a retried reply after a guest removal lands during the pass renewal", async () => {
     const previewUrl = "http://preview.example.test/";
     const pinpoint = renewingPinpoint(previewUrl);
     const instance = await reviewHost(pinpoint.handler, { issue: pinpoint.issue, hostRpc: () => hostFetch() });
     try {
       await plugin(instance.bb);
-      const { share, cookie, csrfToken } = await startPasswordReview(instance);
+      const { share, guest, cookie, csrfToken } = await startReview(instance);
       const token = await proxyTokenOf(share, cookie);
       const reply = pinpoint.hold("replyGuest");
       const posted = guestPost(share, cookie, csrfToken, "api/feedback", {
@@ -1520,12 +1344,14 @@ describe("persistent session shares", () => {
       await reply.started;
       // A concurrent renewal makes Pinpoint refuse the reply's pass.
       expect((await fetch(`${share.localUrl}preview/${token}/`)).status).toBe(200);
-      // The retry's renewal waits until the rotate has landed.
+      // The retry's renewal waits until the removal has landed.
       const renewal = pinpoint.hold("issueGuestPass");
       reply.release();
       await renewal.started;
-      await instance.harness.behavior.callRpc("rotate", { shareId: share.id });
+      const removed = instance.harness.behavior.callRpc("removeGuest", { shareId: share.id, guestId: guest.id });
+      await new Promise((resolve) => setTimeout(resolve, 50));
       renewal.release();
+      await removed;
       expect(await posted).not.toBe(200);
       expect(resultsOf(pinpoint, "replyGuest").map((result) => result.ok)).toEqual([false]);
     } finally {
@@ -1533,13 +1359,13 @@ describe("persistent session shares", () => {
     }
   });
 
-  it("never uploads a screenshot after a rotate lands while the upload gets its pass", async () => {
+  it("never uploads a screenshot after a guest removal lands while the upload gets its pass", async () => {
     const previewUrl = "http://preview.example.test/";
     const pinpoint = renewingPinpoint(previewUrl);
     const instance = await reviewHost(pinpoint.handler, { issue: pinpoint.issue, hostRpc: () => hostFetch() });
     try {
       await plugin(instance.bb);
-      const { share, cookie, csrfToken } = await startPasswordReview(instance);
+      const { share, guest, cookie, csrfToken } = await startReview(instance);
       expect((await guestPost(share, cookie, csrfToken, "api/feedback", {
         comment: "Bigger", pinpoint: { url: previewUrl, comment: "Bigger", clientId: "cap_1", screenshotExpected: true },
       })).status).toBe(200);
@@ -1548,8 +1374,10 @@ describe("persistent session shares", () => {
         clientId: "cap_1", kind: "element", mime: "image/png", screenshot: "aGk=", url: previewUrl,
       }).then((response) => response.status, () => 0);
       await renewal.started;
-      await instance.harness.behavior.callRpc("rotate", { shareId: share.id });
+      const removed = instance.harness.behavior.callRpc("removeGuest", { shareId: share.id, guestId: guest.id });
+      await new Promise((resolve) => setTimeout(resolve, 50));
       renewal.release();
+      await removed;
       expect(await upload).not.toBe(200);
       expect(resultsOf(pinpoint, "uploadGuestScreenshot")).toEqual([]);
     } finally {
@@ -2027,7 +1855,7 @@ describe("persistent session shares", () => {
     }
   });
 
-  it("drops every guest position when the code rotates", async () => {
+  it("drops a removed guest's position", async () => {
     const previewUrl = "http://preview.example.test/";
     const instance = await reviewHost(async (method) => {
       if (method === "liveTarget") return { url: previewUrl };
@@ -2036,125 +1864,50 @@ describe("persistent session shares", () => {
     });
     try {
       await plugin(instance.bb);
-      const { share, cookie, csrfToken } = await startPasswordReview(instance);
+      const { share, guest, cookie, csrfToken } = await startReview(instance);
       expect((await guestNavigate(share, cookie, csrfToken, `${previewUrl}next`)).status).toBe(200);
-      const rotated = (await instance.harness.behavior.callRpc("rotate", { shareId: share.id })) as { share: StartedShare };
+      await instance.harness.behavior.callRpc("removeGuest", { shareId: share.id, guestId: guest.id });
       expect((await fetch(`${share.localUrl}api/state`, { headers: { cookie } })).status).toBe(401);
       // A new guest must not see the old guest's position.
-      const fresh = await joinGuest(share, rotated.share.accessCode!, "code");
+      const fresh = await joinGuest(share, (await invite(instance, share)).secret);
       expect(await guestPosition(share, fresh.cookie)).toBe(previewUrl);
     } finally {
       await instance.harness.lifecycle.dispose();
     }
   });
 
-  it("keeps signed-in guests and their position when the share locks", async () => {
+  it("refuses a queued guest navigation that waits across a guest removal", async () => {
     const previewUrl = "http://preview.example.test/";
-    const viewerPort = await availablePort();
+    let lookupGate: Promise<void> | null = null;
+    let lookupStarted: (() => void) | null = null;
     const instance = await reviewHost(async (method) => {
-      if (method === "liveTarget") return { url: previewUrl };
+      if (method === "liveTarget") {
+        lookupStarted?.();
+        if (lookupGate) await lookupGate;
+        return { url: previewUrl };
+      }
       if (method === "listGuest") return { rows: [] };
       return { ok: true };
-    }, { port: viewerPort });
-    try {
-      await plugin(instance.bb);
-      const { share, cookie, csrfToken } = await startPasswordReview(instance);
-      expect((await guestNavigate(share, cookie, csrfToken, `${previewUrl}next`)).status).toBe(200);
-      await lockShare(instance, share);
-      // Lockout stops guessing only. A guesser must not sign everyone out.
-      expect(await guestPosition(share, cookie)).toBe(`${previewUrl}next`);
-    } finally {
-      await instance.harness.lifecycle.dispose();
-    }
-  });
-
-  for (const ending of ["rotate"] as const) {
-    it(`refuses a queued guest navigation that waits across a ${ending}`, async () => {
-      const previewUrl = "http://preview.example.test/";
-      const viewerPort = await availablePort();
-      let lookupGate: Promise<void> | null = null;
-      let lookupStarted: (() => void) | null = null;
-      const instance = await reviewHost(async (method) => {
-        if (method === "liveTarget") {
-          lookupStarted?.();
-          if (lookupGate) await lookupGate;
-          return { url: previewUrl };
-        }
-        if (method === "listGuest") return { rows: [] };
-        return { ok: true };
-      }, { port: viewerPort });
-      try {
-        await plugin(instance.bb);
-        const { share, cookie, csrfToken } = await startPasswordReview(instance);
-        const { promise: gate, resolve: release } = Promise.withResolvers<void>();
-        const { promise: started, resolve: markStarted } = Promise.withResolvers<void>();
-        lookupGate = gate;
-        lookupStarted = markStarted;
-        // The poll holds the guest queue, so the move waits behind it.
-        const poll = fetch(`${share.localUrl}api/state`, { headers: { cookie } }).then((response) => response.status, () => 0);
-        await started;
-        const navigating = guestNavigate(share, cookie, csrfToken, `${previewUrl}next`).then((response) => response.status);
-        await new Promise((resolve) => setTimeout(resolve, 50));
-        const nextCode = ((await instance.harness.behavior.callRpc("rotate", { shareId: share.id })) as { share: StartedShare }).share.accessCode!;
-        lookupGate = null;
-        release();
-        await poll;
-        expect(await navigating).toBe(401);
-        const fresh = await joinGuest(share, nextCode, "code");
-        expect(await guestPosition(share, fresh.cookie)).toBe(previewUrl);
-      } finally {
-        await instance.harness.lifecycle.dispose();
-      }
     });
-  }
-
-  // Sends the headers and half the body now. The rest goes when `finish` runs.
-  function slowGuestPost(share: StartedShare, cookie: string, csrfToken: string, route: string, body: unknown) {
-    const payload = Buffer.from(JSON.stringify(body));
-    const target = new URL(`${share.localUrl}${route}`);
-    const { promise: status, resolve, reject } = Promise.withResolvers<number>();
-    const outgoing = httpRequest({
-      host: target.hostname, port: target.port, method: "POST", path: target.pathname,
-      headers: {
-        cookie, "content-type": "application/json", "x-share-csrf": csrfToken,
-        origin: new URL(share.localUrl).origin, "content-length": String(payload.length),
-      },
-    }, (incoming) => { incoming.resume(); incoming.on("end", () => resolve(incoming.statusCode ?? 0)); });
-    outgoing.on("error", reject);
-    outgoing.write(payload.subarray(0, 4));
-    return { status, finish: () => outgoing.end(payload.subarray(4)) };
-  }
-
-  it("lets a signed-in guest's request finish when the share locks during it", async () => {
-    const previewUrl = "http://preview.example.test/";
-    const viewerPort = await availablePort();
-    const instance = await reviewHost(fullPinpoint(previewUrl), { port: viewerPort });
     try {
       await plugin(instance.bb);
-      const { share, cookie, csrfToken } = await startPasswordReview(instance);
-      // A capture leaves a screenshot receipt for the upload below.
-      expect((await guestPost(share, cookie, csrfToken, "api/feedback", {
-        comment: "Bigger", pinpoint: { url: previewUrl, comment: "Bigger", clientId: "cap_1", screenshotExpected: true },
-      })).status).toBe(200);
-      const writesBefore = instance.pinpoint.filter((call) => call.method === "captureGuest" || call.method === "uploadGuestScreenshot").length;
-
-      const feedback = slowGuestPost(share, cookie, csrfToken, "api/feedback", {
-        comment: "Late", pinpoint: { url: previewUrl, comment: "Late", clientId: "cap_2" },
-      });
-      const upload = slowGuestPost(share, cookie, csrfToken, "api/preview-screenshot-upload", {
-        clientId: "cap_1", kind: "element", mime: "image/png", screenshot: "aGk=", url: previewUrl,
-      });
-      // Let the server start each request and wait for its body.
-      await new Promise((resolve) => setTimeout(resolve, 100));
-      await lockShare(instance, share);
-      feedback.finish();
-      upload.finish();
-
-      expect(await feedback.status).toBe(200);
-      expect(await upload.status).toBe(200);
-      // Lockout stops guessing only. The guest and their requests carry on.
-      expect((await fetch(`${share.localUrl}api/state`, { headers: { cookie } })).status).toBe(200);
-      expect(instance.pinpoint.filter((call) => call.method === "captureGuest" || call.method === "uploadGuestScreenshot")).toHaveLength(writesBefore + 2);
+      const { share, guest, cookie, csrfToken } = await startReview(instance);
+      const { promise: gate, resolve: release } = Promise.withResolvers<void>();
+      const { promise: started, resolve: markStarted } = Promise.withResolvers<void>();
+      lookupGate = gate;
+      lookupStarted = markStarted;
+      // The poll holds the guest queue, so the move waits behind it.
+      const poll = fetch(`${share.localUrl}api/state`, { headers: { cookie } }).then((response) => response.status, () => 0);
+      await started;
+      const navigating = guestNavigate(share, cookie, csrfToken, `${previewUrl}next`).then((response) => response.status);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      await instance.harness.behavior.callRpc("removeGuest", { shareId: share.id, guestId: guest.id });
+      lookupGate = null;
+      release();
+      await poll;
+      expect(await navigating).toBe(401);
+      const fresh = await joinGuest(share, (await invite(instance, share)).secret);
+      expect(await guestPosition(share, fresh.cookie)).toBe(previewUrl);
     } finally {
       await instance.harness.lifecycle.dispose();
     }
@@ -2182,11 +1935,10 @@ describe("persistent session shares", () => {
       instance.bb.storage.migrate(database as never, [...SHARE_MIGRATIONS]);
       const store = createShareStore(database as never);
       const startedAt = Date.now();
-      const accessCredentials = await hashAccessCode("unused-code");
       for (const id of ["funnel_old", "serve_old", "quick_old", "custom_kept"]) {
         store.save({
           id: `share_${id}`, threadId: `thr_${id}`, title: `Session ${id}`, mode: "view", tunnelMode: "custom",
-          publicUrl: `https://share.example.test/s/share_${id}/`, accessCredentials, previewUrl: null,
+          publicUrl: `https://share.example.test/s/share_${id}/`, passwordShare: false, previewUrl: null,
           startedAt, expiresAt: startedAt + 3_600_000, reviewRef: "",
         });
       }
@@ -2219,13 +1971,8 @@ describe("persistent session shares", () => {
       const restored = (await instance.harness.behavior.callRpc("list", null)) as { shares: Array<{ id: string; ready: boolean }> };
       expect(restored.shares).toEqual([expect.objectContaining({ id: "share_custom_kept", ready: true })]);
       for (const id of ["funnel_old", "serve_old"]) {
-        expect(await auditOf(instance, `thr_${id}`)).toContainEqual(
-          expect.objectContaining({ shareId: `share_${id}`, event: "share_stopped", reason: "Tailscale way in removed" }),
-        );
+        expect(warn).toHaveBeenCalledWith(expect.stringContaining(`revoking shared session share_${id}: its Tailscale way in was removed`));
       }
-      expect(await auditOf(instance, "thr_quick_old")).toContainEqual(
-        expect.objectContaining({ shareId: "share_quick_old", event: "share_stopped", reason: "Cloudflare quick tunnel removed" }),
-      );
       expect(warn).toHaveBeenCalledWith(
         expect.stringContaining("revoking shared session share_quick_old: its Cloudflare quick tunnel was removed"),
       );
@@ -2478,30 +2225,6 @@ describe("persistent session shares", () => {
     }
   }, 15_000);
 
-  it("retries the old-code scrub during the runtime until the database is free", async () => {
-    const instance = shareHost(await availablePort());
-    let other: Database.Database | null = null;
-    try {
-      // Apply the migrations first. They leave the scrub marker pending.
-      const database = instance.bb.storage.database() as unknown as Database.Database;
-      instance.bb.storage.migrate(database as never, [...SHARE_MIGRATIONS]);
-      // Another connection holds the write lock while the plugin starts.
-      other = new Database(database.name);
-      other.exec("BEGIN IMMEDIATE");
-      await plugin(instance.bb);
-      expect(await instance.harness.behavior.callRpc("list", null)).toEqual({ shares: [], scrubPending: true });
-      other.exec("COMMIT");
-      await vi.waitFor(async () => {
-        expect(await instance.harness.behavior.callRpc("list", null)).toEqual({ shares: [] });
-      }, { timeout: 5_000, interval: 100 });
-      const current = instance.bb.storage.database() as unknown as Database.Database;
-      expect(current.prepare("SELECT count(*) AS count FROM session_share_scrub").get()).toEqual({ count: 0 });
-    } finally {
-      other?.close();
-      await instance.harness.lifecycle.dispose();
-    }
-  }, 15_000);
-
   it("applies the live-share cap to restored shares", async () => {
     let instance = shareHost(await availablePort());
     try {
@@ -2554,7 +2277,6 @@ describe("persistent session shares", () => {
     try {
       await plugin(instance.bb);
       const share = await start(instance, "thr_guests");
-      expect(share).toMatchObject({ access: "invite" });
       const byRpc = await invite(instance, share, "reviewer", "Ada");
       expect(byRpc.link).toMatch(/^https:\/\/share\.example\.test\/s\/share_[\w-]+\/#invite=[A-Za-z0-9_-]{43}$/);
       expect(byRpc.guest).toMatchObject({ id: expect.stringMatching(/^guest-[0-9a-f]{32}$/), name: "Ada", role: "reviewer", redeemedAt: null });
@@ -2626,8 +2348,6 @@ describe("persistent session shares", () => {
       const second = await redeem(share, secret);
       expect(second.status).toBe(401);
       expect(second.headers.get("set-cookie")).toBeNull();
-      // A password unlock does not open an invite share.
-      expect((await unlock(share, "legacy-code-1234")).status).toBe(403);
     } finally {
       await instance.harness.lifecycle.dispose();
     }
@@ -2642,7 +2362,7 @@ describe("persistent session shares", () => {
       instance = await instance.harness.lifecycle.reload(plugin);
       await runRestoreOnce(instance);
       const { share: restored } = (await instance.harness.behavior.callRpc("share", { threadId: "thr_restart" })) as { share: StartedShare & { ready: boolean } };
-      expect(restored).toMatchObject({ id: share.id, ready: true, access: "invite" });
+      expect(restored).toMatchObject({ id: share.id, ready: true });
       const state = await fetch(`${restored.localUrl}api/state`, { headers: { cookie } });
       expect(state.status).toBe(200);
       expect(await state.json()).toMatchObject({ guest: { name: guest.name, role: "viewer" } });
@@ -2742,44 +2462,30 @@ describe("persistent session shares", () => {
     }
   });
 
-  it("refuses to rotate an invite share", async () => {
+  it("upgrade to 0.11.0: revokes a stored password share on load, and its link stops working", async () => {
     const instance = shareHost(await availablePort());
+    const warn = vi.spyOn(instance.bb.log, "warn");
     try {
       await plugin(instance.bb);
-      const share = await start(instance, "thr_invite_rotate");
-      const { cookie } = await inviteCookie(instance, share);
-      await expect(instance.harness.behavior.callRpc("rotate", { shareId: share.id })).rejects.toThrow(/personal invite links/);
-      const cli = await instance.harness.behavior.runCli(["rotate", "thr_invite_rotate"], {} as never);
-      expect(cli.exitCode).toBe(1);
-      expect(cli.stderr).toMatch(/personal invite links/);
-      // The refused rotate signs nobody out.
-      expect((await fetch(`${share.localUrl}api/state`, { headers: { cookie } })).status).toBe(200);
+      const live = await start(instance, "thr_live");
+      const id = await seedPasswordShare(instance, "thr_legacy");
+      // Before the restore runs, no RPC shows it and it takes no guests.
+      const listed = (await instance.harness.behavior.callRpc("list", null)) as { shares: Array<{ id: string }> };
+      expect(listed.shares.map((share) => share.id)).toEqual([live.id]);
+      expect(await instance.harness.behavior.callRpc("share", { threadId: "thr_legacy" })).toEqual({ share: null });
+      await expect(instance.harness.behavior.callRpc("addGuest", { shareId: id, name: "Pat", role: "viewer" }))
+        .rejects.toThrow(/not live/);
+
+      await runRestoreOnce(instance);
+      expect(warn).toHaveBeenCalledWith(`revoking shared session ${id}: access codes were removed`);
+      expect(storedIds(instance)).toEqual([live.id]);
+      const origin = new URL(live.localUrl).origin;
+      expect((await fetch(`${origin}/s/${id}/`)).status).toBe(404);
+      expect((await fetch(`${origin}/s/${id}/api/state`)).status).toBe(404);
     } finally {
       await instance.harness.lifecycle.dispose();
     }
   });
-
-  it("opens an old password share with its code after a restart", async () => {
-    let instance = shareHost(await availablePort());
-    try {
-      await plugin(instance.bb);
-      const share = await startPassword(instance, "thr_legacy");
-      const { cookie } = await joinGuest(share, share.accessCode, "code");
-      instance = await instance.harness.lifecycle.reload(plugin);
-      await runRestoreOnce(instance);
-      const { share: restored } = (await instance.harness.behavior.callRpc("share", { threadId: "thr_legacy" })) as { share: StartedShare };
-      expect(restored).toMatchObject({ id: share.id, access: "password" });
-      expect(restored.accessCode).toBeUndefined();
-      expect((await fetch(`${restored.localUrl}api/state`, { headers: { cookie } })).status).toBe(200);
-      expect((await unlock(restored, "wrong-code-0000")).status).toBe(401);
-      expect((await unlock(restored, share.accessCode)).status).toBe(200);
-      // Old code shares keep their code only. A later rotate would strand a named guest.
-      await expect(instance.harness.behavior.callRpc("addGuest", { shareId: share.id, name: "Pat", role: "viewer" }))
-        .rejects.toThrow(/access code/);
-    } finally {
-      await instance.harness.lifecycle.dispose();
-    }
-  }, 15_000);
 
   it("stops the tunnel when no share is live", async () => {
     // Changed in 0.3.0: a custom tunnel used to keep running with no shares.
@@ -2810,15 +2516,10 @@ describe("persistent session shares", () => {
     }
   });
 
-  // ---- Remove a guest, audit log, who is watching (0.6.0) ---------------------
+  // ---- Remove a guest (0.6.0) -------------------------------------------------
 
-  type AuditRow = { at: number; shareId: string; guestId: string | null; guestName: string | null; event: string; reason: string };
-  async function auditOf(instance: FakePluginHost, threadId: string): Promise<AuditRow[]> {
-    return ((await instance.harness.behavior.callRpc("audit", { threadId })) as { rows: AuditRow[] }).rows;
-  }
-  type ListedGuest = AddedGuest["guest"] & { watching?: boolean };
   async function guestsOf(instance: FakePluginHost, shareId: string) {
-    return (await instance.harness.behavior.callRpc("guests", { shareId })) as { guests: ListedGuest[]; watchingWithCode: number };
+    return (await instance.harness.behavior.callRpc("guests", { shareId })) as { guests: AddedGuest["guest"][] };
   }
 
   it("removes one guest while two are signed in: only that guest loses state, preview and Pinpoint", async () => {
@@ -3003,133 +2704,4 @@ describe("persistent session shares", () => {
       await instance.harness.lifecycle.dispose();
     }
   }, 15_000);
-
-  it("keeps an audit log of each event, with no secrets, cookies or addresses", async () => {
-    const instance = shareHost(await availablePort());
-    try {
-      await plugin(instance.bb);
-      const share = await start(instance, "thr_audit");
-      const ada = await invite(instance, share, "viewer", "Ada");
-      const joined = await redeem(share, ada.secret);
-      const cookie = joined.headers.get("set-cookie")!.split(";", 1)[0]!;
-      expect((await redeem(share, ada.secret)).status).toBe(401);
-      // A guest call from another site is refused.
-      expect((await fetch(`${share.localUrl}api/navigation`, {
-        method: "POST",
-        headers: { cookie, "content-type": "application/json", origin: "https://attacker.example.test" },
-        body: JSON.stringify({ url: "http://preview.example.test/" }),
-      })).status).toBe(403);
-      await instance.harness.behavior.callRpc("removeGuest", { shareId: share.id, guestId: ada.guest.id });
-      await instance.harness.behavior.callRpc("revoke", { shareId: share.id });
-
-      const rows = await auditOf(instance, "thr_audit");
-      expect(rows.map((row) => row.event).reverse()).toEqual([
-        "share_started", "invite_created", "joined", "redeem_refused", "refused", "guest_removed", "share_stopped",
-      ]);
-      expect(rows.find((row) => row.event === "joined")).toMatchObject({ shareId: share.id, guestId: ada.guest.id, guestName: "Ada" });
-      expect(rows.find((row) => row.event === "refused")).toMatchObject({ reason: "wrong origin" });
-      expect(rows.find((row) => row.event === "guest_removed")).toMatchObject({ guestId: ada.guest.id, guestName: "Ada", reason: "removed by owner" });
-      for (const row of rows) expect(row.at).toBeLessThanOrEqual(Date.now());
-
-      const cli = await instance.harness.behavior.runCli(["audit", "thr_audit"], {} as never);
-      expect(cli.exitCode).toBe(0);
-      expect(cli.stdout).toContain("Guest removed · Ada");
-      expect(cli.stdout).toContain("Share started");
-
-      const database = instance.bb.storage.database() as unknown as Database.Database;
-      const stored = JSON.stringify(database.prepare("SELECT * FROM share_audit").all());
-      for (const text of [JSON.stringify(rows), cli.stdout ?? "", stored]) {
-        expect(text).not.toContain(ada.secret);
-        expect(text).not.toContain(cookie.split("=")[1]!);
-        expect(text).not.toContain("127.0.0.1");
-        expect(text).not.toContain("attacker.example.test");
-      }
-      // The plugin API can only read the log.
-      expect(Object.keys(rpcContract).filter((method) => /audit/i.test(method))).toEqual(["audit"]);
-    } finally {
-      await instance.harness.lifecycle.dispose();
-    }
-  });
-
-  it("audits a rotate and a lockout of an old password share without the code or addresses", async () => {
-    const viewerPort = await availablePort();
-    const instance = shareHost(viewerPort);
-    try {
-      await plugin(instance.bb);
-      const share = await startPassword(instance, "thr_audit_code");
-      await lockShare(instance, share);
-      const rotated = (await instance.harness.behavior.callRpc("rotate", { shareId: share.id })) as { share: StartedShare };
-      const rows = await auditOf(instance, "thr_audit_code");
-      const events = rows.map((row) => row.event);
-      expect(events).toContain("code_rotated");
-      // Thirty wrong codes write one lockout row, not thirty.
-      expect(rows.filter((row) => row.reason === "lockout after wrong codes")).toHaveLength(1);
-      const text = JSON.stringify(rows);
-      expect(text).not.toContain(share.accessCode);
-      expect(text).not.toContain(rotated.share.accessCode!);
-      expect(text).not.toContain("198.51.100");
-    } finally {
-      await instance.harness.lifecycle.dispose();
-    }
-  });
-
-  it("audits an expired share", async () => {
-    const port = await availablePort();
-    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
-    const instance = shareHost(port);
-    try {
-      await plugin(instance.bb);
-      await instance.harness.behavior.callRpc("start", { threadId: "thr_audit_expiry", durationMinutes: 1, mode: "view" });
-      await vi.advanceTimersByTimeAsync(60_001);
-      expect((await auditOf(instance, "thr_audit_expiry")).map((row) => row.event)).toEqual(["share_expired", "share_started"]);
-    } finally {
-      await instance.harness.lifecycle.dispose();
-      vi.useRealTimers();
-    }
-  });
-
-  it("shows who is watching now, forgets it after ten seconds, and stores none of it", async () => {
-    let instance = shareHost(await availablePort());
-    try {
-      await plugin(instance.bb);
-      const share = await start(instance, "thr_watching");
-      const ada = await inviteCookie(instance, share, "viewer");
-      await invite(instance, share, "viewer", "Lin");
-      expect((await guestsOf(instance, share.id)).guests.map((guest) => guest.watching)).toEqual([false, false]);
-      expect((await fetch(`${share.localUrl}api/state`, { headers: { cookie: ada.cookie } })).status).toBe(200);
-      expect((await guestsOf(instance, share.id)).guests.map((guest) => [guest.name, guest.watching])).toEqual([["Guest", true], ["Lin", false]]);
-      const status = await instance.harness.behavior.runCli(["status", "thr_watching"], {} as never);
-      expect(status.stdout).toContain("watching now");
-
-      // Nothing about presence is on disk.
-      const database = instance.bb.storage.database() as unknown as Database.Database;
-      const dump = JSON.stringify(database.prepare("SELECT name, sql FROM sqlite_master").all());
-      expect(dump).not.toMatch(/seen|watch|presence/i);
-
-      vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 11_000 });
-      expect((await guestsOf(instance, share.id)).guests.every((guest) => !guest.watching)).toBe(true);
-      vi.useRealTimers();
-
-      expect((await fetch(`${share.localUrl}api/state`, { headers: { cookie: ada.cookie } })).status).toBe(200);
-      instance = await instance.harness.lifecycle.reload(plugin);
-      await runRestoreOnce(instance);
-      expect((await guestsOf(instance, share.id)).guests.every((guest) => !guest.watching)).toBe(true);
-    } finally {
-      vi.useRealTimers();
-      await instance.harness.lifecycle.dispose();
-    }
-  }, 15_000);
-
-  it("counts code guests watching an old password share", async () => {
-    const instance = shareHost(await availablePort());
-    try {
-      await plugin(instance.bb);
-      const share = await startPassword(instance, "thr_watching_code");
-      expect((await guestsOf(instance, share.id)).watchingWithCode).toBe(0);
-      await joinGuest(share, share.accessCode, "code");
-      expect(await guestsOf(instance, share.id)).toEqual({ guests: [], watchingWithCode: 1 });
-    } finally {
-      await instance.harness.lifecycle.dispose();
-    }
-  });
 });

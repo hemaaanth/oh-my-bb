@@ -16,9 +16,7 @@ import { ActivityMotion } from "@/components/ui/activity-motion";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { cn } from "@/lib/utils";
-import { AUDIT_EVENT_LABELS } from "./audit-labels";
 import type {
-  AuditRowStatus,
   PendingStart,
   rpcContract,
   ShareGuestStatus,
@@ -120,12 +118,10 @@ function ShareDialogFooter({ status, children }: { status: React.ReactNode; chil
   );
 }
 
-/** A section heading. `aside` is muted text after the heading. */
-function SectionHeading({ children, aside }: { children: React.ReactNode; aside?: React.ReactNode }) {
+function SectionHeading({ children }: { children: React.ReactNode }) {
   return (
     <div className="flex h-5 items-center gap-2 text-xs">
       <span className="font-medium text-muted-foreground">{children}</span>
-      {aside}
     </div>
   );
 }
@@ -163,115 +159,35 @@ function CopyField({
 
 type GuestRole = ShareGuestStatus["role"];
 
-/** "Watching now" needs a fresh list. The guest page reports every 2 s. */
-const GUESTS_REFRESH_MS = 5_000;
-
-/** Guests of a share and who has the page open now. Polls while shown. */
+/**
+ * Guests of a share. Reloads on share signals, such as a guest joining.
+ * A guest added from the CLI sends no signal, so it also polls while shown.
+ */
 function useGuests(shareId: string) {
   const rpc = useRpc<typeof rpcContract>();
   const [guests, setGuests] = useState<ShareGuestStatus[]>([]);
-  const [watchingWithCode, setWatchingWithCode] = useState(0);
   const version = useRef(0);
   async function load() {
     const current = ++version.current;
     const result = await rpc.call("guests", { shareId });
     if (current !== version.current) return;
     setGuests(result.guests);
-    setWatchingWithCode(result.watchingWithCode);
   }
   useEffect(() => {
     void load().catch(() => undefined);
-    const timer = window.setInterval(() => void load().catch(() => undefined), GUESTS_REFRESH_MS);
+    const timer = window.setInterval(() => void load().catch(() => undefined), PANEL_REFRESH_MS);
     return () => {
       version.current++;
       window.clearInterval(timer);
     };
   }, [shareId]);
   useShareSignals(() => void load().catch(() => undefined));
-  return { guests, watchingWithCode, load };
+  return { guests, load };
 }
 
 /** The short guest tag that Pinpoint shows on guest replies. */
 function guestTag(guestId: string): string {
   return guestId.replace(/^guest-/, "").slice(0, 6);
-}
-
-/** Old password shares: how many code guests have the page open now. */
-function CodeWatching({ shareId }: { shareId: string }) {
-  const { watchingWithCode } = useGuests(shareId);
-  if (watchingWithCode === 0) return null;
-  return (
-    <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
-      <WatchingDot />
-      {watchingWithCode === 1 ? "1 guest with the code is watching now" : `${watchingWithCode} guests with the code are watching now`}
-    </p>
-  );
-}
-
-function auditTime(at: number): string {
-  const time = new Date(at);
-  const today = time.toDateString() === new Date().toDateString();
-  return time.toLocaleString(undefined, today
-    ? { hour: "2-digit", minute: "2-digit", second: "2-digit" }
-    : { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
-}
-
-/** What happened on this thread's shares. Rows are read-only. */
-function AuditSection({ threadId }: { threadId: string }) {
-  const rpc = useRpc<typeof rpcContract>();
-  const [open, setOpen] = useState(false);
-  const [rows, setRows] = useState<AuditRowStatus[] | null>(null);
-  const [failed, setFailed] = useState(false);
-  async function load() {
-    try {
-      setRows((await rpc.call("audit", { threadId })).rows);
-      setFailed(false);
-    } catch {
-      setFailed(true);
-    }
-  }
-  useEffect(() => {
-    if (open) void load();
-  }, [open, threadId]);
-  useShareSignals(() => {
-    if (open) void load();
-  }, threadId);
-  return (
-    <details className="group text-xs" onToggle={(event) => setOpen(event.currentTarget.open)}>
-      <summary className="flex h-5 cursor-pointer list-none items-center gap-1 font-medium text-muted-foreground select-none [&::-webkit-details-marker]:hidden">
-        <Icon name="ChevronRight" className="size-3.5 transition-transform group-open:rotate-90" />
-        Activity log
-      </summary>
-      {/* About 8 rows, then it scrolls. Rows come newest first. */}
-      <div className="mt-1.5 max-h-44 overflow-y-auto rounded-md border border-border px-3 py-2">
-        {failed ? (
-          <p className="text-destructive">Could not load the activity log.</p>
-        ) : rows === null ? (
-          <p className="text-muted-foreground">Loading…</p>
-        ) : rows.length === 0 ? (
-          <p className="text-muted-foreground">Nothing yet.</p>
-        ) : (
-          <ul className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 leading-4">
-            {rows.map((row, index) => (
-              <li className="contents" key={`${row.at}-${index}`}>
-                <span className="whitespace-nowrap tabular-nums text-muted-foreground">{auditTime(row.at)}</span>
-                <span className="break-words text-foreground">
-                  {AUDIT_EVENT_LABELS[row.event]}
-                  {row.guestName && <span> · {row.guestName}</span>}
-                  {row.guestId && <span className="font-mono text-muted-foreground" title={row.guestId}> {guestTag(row.guestId)}</span>}
-                  {row.reason && <span className="text-muted-foreground"> · {row.reason}</span>}
-                </span>
-              </li>
-            ))}
-          </ul>
-        )}
-      </div>
-    </details>
-  );
-}
-
-function WatchingDot() {
-  return <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-success" />;
 }
 
 /** Named guests of an invite share. Each guest gets one link that works once. */
@@ -330,18 +246,10 @@ function GuestsSection({
     }
   }
 
-  const watching = guests.filter((guest) => guest.watching).length;
   return (
     <>
       <section className="space-y-1.5">
-        <SectionHeading aside={watching > 0 && (
-          <span className="flex items-center gap-1.5 text-muted-foreground">
-            <WatchingDot />
-            {watching} watching now
-          </span>
-        )}>
-          Guests
-        </SectionHeading>
+        <SectionHeading>Guests</SectionHeading>
         {guests.length === 0 ? (
           <p className="text-xs text-muted-foreground">
             No guests yet. Add one to get a link.
@@ -365,15 +273,7 @@ function GuestsSection({
                 <span className="w-[4.5rem] shrink-0 rounded border border-border text-center leading-5 text-muted-foreground">
                   {guest.role === "reviewer" ? "Reviewer" : "Viewer"}
                 </span>
-                {/* Watching means joined, so it takes the status column and leaves room for the name. */}
-                {guest.watching ? (
-                  <span className="flex w-[5.25rem] shrink-0 items-center gap-1.5 whitespace-nowrap text-success">
-                    <WatchingDot />
-                    Watching
-                  </span>
-                ) : (
-                  <span className="w-[5.25rem] shrink-0 whitespace-nowrap text-muted-foreground">{guest.redeemedAt ? "Joined" : "Link not used"}</span>
-                )}
+                <span className="w-[5.25rem] shrink-0 whitespace-nowrap text-muted-foreground">{guest.redeemedAt ? "Joined" : "Link not used"}</span>
                 <Button
                   aria-label={`Remove ${guest.name}`}
                   className="size-8 shrink-0 text-muted-foreground hover:text-destructive"
@@ -492,7 +392,6 @@ function DurationSelect({
 
 function SessionSharePanel({ threadId, onClose }: { threadId: string; onClose(): void }) {
   const rpc = useRpc<typeof rpcContract>();
-  const { openUrl } = useBbNavigate();
   const [share, setShare] = useState<ShareStatus | null>(null);
   const [pending, setPending] = useState<PendingStart | null>(null);
   const [configuration, setConfiguration] =
@@ -507,8 +406,6 @@ function SessionSharePanel({ threadId, onClose }: { threadId: string; onClose():
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const [messageIsError, setMessageIsError] = useState(false);
-  // The server stores only a hash, so the code lives here until the dialog closes.
-  const [shownCode, setShownCode] = useState<{ shareId: string; code: string } | null>(null);
 
   async function refresh() {
     const version = ++requestVersion.current;
@@ -540,10 +437,6 @@ function SessionSharePanel({ threadId, onClose }: { threadId: string; onClose():
     return () => { requestVersion.current++; };
   }, [threadId]);
   useShareSignals(() => void refresh().catch(reportRefreshError), threadId);
-  // Forget a shown code as soon as its share is revoked, replaced or ends.
-  useEffect(() => {
-    if (shownCode && shownCode.shareId !== share?.id) setShownCode(null);
-  }, [share?.id, shownCode]);
   const preparing = share !== null && !share.ready;
   useEffect(() => {
     const timer = window.setInterval(
@@ -621,26 +514,6 @@ function SessionSharePanel({ threadId, onClose }: { threadId: string; onClose():
     }
   }
 
-  async function rotate() {
-    if (operation.current || !share) return;
-    const shareId = share.id;
-    operation.current = true;
-    requestVersion.current++;
-    setBusy(true);
-    announce("");
-    try {
-      const result = await rpc.call("rotate", { shareId });
-      setShare(result.share);
-      if (result.share.accessCode) setShownCode({ shareId, code: result.share.accessCode });
-      announce(result.warning ?? "New access code created. The old code no longer works.", Boolean(result.warning));
-    } catch (error) {
-      announce(error instanceof Error ? error.message : String(error), true);
-    } finally {
-      operation.current = false;
-      setBusy(false);
-    }
-  }
-
   async function stop() {
     if (operation.current || !share) return;
     const shareId = share.id;
@@ -677,8 +550,6 @@ function SessionSharePanel({ threadId, onClose }: { threadId: string; onClose():
 
   if (share) {
     const remainingLabel = expiryLabel(share.expiresAt);
-    const code = shownCode?.shareId === share.id ? shownCode.code : null;
-    const locked = share.access === "password" && share.lockedUntil !== null && share.lockedUntil > Date.now();
     return (
       <>
       <div className="min-h-0 space-y-4 overflow-y-auto p-4">
@@ -704,62 +575,15 @@ function SessionSharePanel({ threadId, onClose }: { threadId: string; onClose():
           </div>
         </section>
 
-        {/* No link while preparing: a browser that opens it too early can cache a miss. */}
-        {share.ready ? (
-          <CopyField
-            label="Public link"
-            onCopied={() => announce("Link copied.")}
-            onCopyFailed={() => announce("Could not copy the link.", true)}
-            value={share.publicUrl}
-          />
-        ) : (
+        {/* No invite link while preparing: a browser that opens it too early can cache a miss. */}
+        {!share.ready && (
           <p className="text-xs text-muted-foreground">
-            Checking that the link answers. It appears here once the share is live.
+            Checking that the link answers. You can add guests once the share is live.
           </p>
         )}
-        {share.access === "invite" ? (
-          <GuestsSection announce={announce} key={share.id} ready={share.ready} reviewEnabled={share.mode === "review"} shareId={share.id} />
-        ) : code ? (
-          <div className="space-y-1.5">
-            <CopyField
-              label="Access code"
-              onCopied={() => announce("Access code copied.")}
-              onCopyFailed={() => announce("Could not copy the access code.", true)}
-              value={code}
-            />
-            <p className="text-xs text-muted-foreground">
-              Copy it now. It is shown once and is not stored.
-            </p>
-          </div>
-        ) : (
-          <section className="space-y-1.5">
-            <SectionHeading>Access code</SectionHeading>
-            <p className="text-xs text-muted-foreground">
-              Hidden. Rotate the code to get a new one.
-            </p>
-          </section>
-        )}
-        {share.access === "password" && <CodeWatching key={share.id} shareId={share.id} />}
+        <GuestsSection announce={announce} key={share.id} ready={share.ready} reviewEnabled={share.mode === "review"} shareId={share.id} />
 
-        {locked && (
-          <Warning role="alert">
-            <p>This link is locked after too many wrong codes. Rotate the code to unlock it now.</p>
-          </Warning>
-        )}
-
-        <div className="flex items-center gap-2">
-          {share.ready && (
-            <Button className="flex-1" onClick={() => openUrl(share.publicUrl)} type="button">
-              Open viewer
-              <Icon name="ExternalLink" />
-            </Button>
-          )}
-          {share.access === "password" && (
-            <Button disabled={busy} onClick={() => void rotate()} type="button" variant="outline">
-              <Icon name="RotateCcw" />
-              Rotate code
-            </Button>
-          )}
+        <div className="flex items-center justify-end gap-2">
           <RevokeConfirmation title={share.title} onConfirm={stop}>
             <Button className="text-destructive hover:text-destructive" disabled={busy} type="button" variant="outline">
               <ActivityMotion motion="spin" active={busy} icon={busy ? "Loading" : "CircleX"} className="size-4" aria-hidden />
@@ -767,7 +591,6 @@ function SessionSharePanel({ threadId, onClose }: { threadId: string; onClose():
             </Button>
           </RevokeConfirmation>
         </div>
-        <AuditSection threadId={threadId} />
       </div>
       <ShareDialogFooter status={statusMessage} />
       </>

@@ -1,18 +1,13 @@
 import { z } from "zod";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { createHash, randomBytes, scrypt, timingSafeEqual } from "node:crypto";
-import { promisify } from "node:util";
+import { createHash, randomBytes } from "node:crypto";
 import {
   GUEST_CONTENT_SECURITY_POLICY,
   LANDING_PAGE_HTML,
   renderGuestPage,
   renderUnavailablePage,
 } from "./guest-page.js";
-import {
-  darkFavicon,
-  favicon,
-  renderOpenGraphImage,
-} from "./social-assets.js";
+import { darkFavicon, favicon } from "./social-assets.js";
 import { HEALTH_PATH, type ShareStatus, type TunnelMode } from "./contract.js";
 import { PREVIEW_ERROR_HEADERS, preparedPreviewSchema, PREVIEW_MAX_BYTES } from "./preview-contract.js";
 import type { GuestRow } from "./guest-review-contract.js";
@@ -21,24 +16,15 @@ import type { FollowerListener } from "./follower.js";
 
 const COOKIE_NAME = "bb_session_share";
 const MAX_BODY_BYTES = 64 * 1024;
-const UNLOCK_BODY_BYTES = 1024;
-const UNLOCK_BODY_TIMEOUT_MS = 10_000;
-/** A password session. The guest can type the code again. */
-const SESSION_TTL_MS = 4 * 60 * 60 * 1_000;
+const REDEEM_BODY_BYTES = 1024;
+const REDEEM_BODY_TIMEOUT_MS = 10_000;
 /** An invite session. The link works once, so the session must last. */
-export const INVITE_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1_000;
+const INVITE_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1_000;
 const ATTEMPT_WINDOW_MS = 10 * 60 * 1_000;
 const MAX_ATTEMPTS = 12;
-// A share locks after this many wrong codes in one attempt window, from any
-// mix of clients. This bounds guessing even when many addresses are used.
-const SHARE_LOCK_THRESHOLD = 30;
-const SHARE_LOCK_MS = 15 * 60 * 1_000;
 const MAX_SESSIONS = 2_000;
 const MAX_SCREENSHOT_RECEIPTS = 50;
 const MAX_GUEST_SHARES = 200;
-const LOCKED_MESSAGE =
-  "This link is locked after too many wrong codes. Ask the owner for a new code.";
-const unlockBodySchema = z.object({ accessCode: z.string().catch("") });
 const redeemBodySchema = z.object({ invite: z.string().min(1).max(128) });
 const INVITE_FAILED_MESSAGE = "This invite link was already used or is not valid. Ask the owner for a new link.";
 const navigationBodySchema = z.object({ url: z.string().url() }).strict();
@@ -78,14 +64,6 @@ interface ScreenshotReceipt {
 
 const SHARE_PATH_PATTERN = /^\/s\/([^/]+)(?:\/(.*))?$/;
 
-function safeDecode(value: string): string {
-  try {
-    return decodeURIComponent(value);
-  } catch {
-    return "";
-  }
-}
-
 export interface GuestMessage {
   id: string;
   role: "user" | "assistant";
@@ -99,9 +77,9 @@ export interface GuestNavigation {
   revision: number;
 }
 
-type GuestShare = Omit<ShareStatus, "accessCode" | "localUrl" | "lockedUntil">;
+type GuestShare = Omit<ShareStatus, "localUrl">;
 
-export interface GuestState {
+interface GuestState {
   share: GuestShare;
   thread: { status: string };
   messages: GuestMessage[];
@@ -157,7 +135,7 @@ export class GuestAccessEndedError extends Error {
 }
 
 /** A way-in listener, or the owner's loopback listener. */
-export type Listener = TunnelMode | "local";
+type Listener = TunnelMode | "local";
 
 /** Returns false once the guest's session, or the share, has ended. */
 export type StillAllowed = () => boolean;
@@ -166,9 +144,6 @@ export interface GuestShareRegistration {
   id: string;
   /** The way in this share was started with. Every other way-in listener answers 404 for it. */
   wayIn: TunnelMode;
-  /** Only old password shares have a code. Invite-only shares have neither. */
-  accessCode?: string;
-  accessCredentials?: GuestAccessCredentials | null;
   expiresAt: number | null;
   reviewEnabled: boolean;
   previewUrl?: string | null;
@@ -180,7 +155,7 @@ export interface GuestShareRegistration {
   /**
    * Ties a guest request to the share's guest actions as they are when the
    * request arrives. The guest server calls it before its first await, so a
-   * rotate or revoke during a slow body still ends the request.
+   * revoke during a slow body still ends the request.
    */
   bindGuestRequest?(stillAllowed: StillAllowed): StillAllowed;
   getState(participantRef: string, stillAllowed: StillAllowed): Promise<GuestState>;
@@ -205,8 +180,7 @@ export interface GuestShareRegistration {
 export interface StoredGuestSession {
   tokenHash: Buffer;
   shareId: string;
-  /** Null for a password guest of an old share. */
-  guestId: string | null;
+  guestId: string;
   name: string;
   role: GuestRole;
   participantRef: string;
@@ -215,25 +189,16 @@ export interface StoredGuestSession {
   listener: string | null;
 }
 
-export interface AttemptState {
+interface AttemptState {
   count: number;
   resetsAt: number;
-  lockedUntil: number;
 }
 
 /**
- * Durable guest sessions and wrong-code counters, so both survive a restart.
+ * Durable guest sessions and redeem counters, so both survive a restart.
  * Every method may throw. The guest server then fails closed.
  */
 export interface GuestStore {
-  createSession(session: {
-    tokenHash: Buffer;
-    proxyHash: Buffer;
-    shareId: string;
-    participantRef: string;
-    expiresAt: number;
-    listener: Listener;
-  }, now: number): void;
   /** Spends the invite and creates the session in one step. Null when already spent or unknown. */
   redeemInvite(input: {
     shareId: string;
@@ -244,15 +209,10 @@ export interface GuestStore {
     listener: Listener;
   }, now: number): { id: string; name: string } | null;
   findSession(by: "token" | "proxy", hash: Buffer, now: number): StoredGuestSession | null;
-  /** Ends every session and counter of the share. */
-  endShareSessions(shareId: string): void;
   getAttempts(shareId: string, client: string): AttemptState | null;
   saveAttempts(shareId: string, client: string, state: AttemptState, now: number): void;
   clearAttempts(shareId: string, client: string): void;
 }
-
-/** The counter row that holds the share-wide lock. */
-const SHARE_CLIENT = "*";
 
 export function hashSecret(value: string): Buffer {
   return createHash("sha256").update(value).digest();
@@ -269,39 +229,18 @@ function sessionKeys(token: string) {
   };
 }
 
-export interface GuestAuditEntry {
-  event: "joined" | "redeem_refused" | "refused";
-  guestId: string | null;
-  guestName: string | null;
-  /** A short reason, such as "role" or "origin". */
-  reason: string;
-}
-
-/** A repeated refusal adds an audit row at most this often. */
-export const AUDIT_REPEAT_MS = 60_000;
-
-/** A guest counts as watching while its page polled within this time. */
-export const WATCHING_MS = 10_000;
-
 /** A live stream checks its guest's access this often, so a cut-off lands within 2 s. */
-export const STREAM_CHECK_MS = 1_000;
+const STREAM_CHECK_MS = 1_000;
 /** A comment line this often keeps proxies and the tunnel from closing an idle stream. */
 const STREAM_HEARTBEAT_MS = 15_000;
 /** A bigger event closes the stream. The page then polls api/state. */
 export const STREAM_MAX_FRAME_BYTES = 4 * 1024 * 1024;
 /** More unsent bytes than this close the stream. A slow reader cannot grow memory. */
-export const STREAM_MAX_QUEUE_BYTES = 8 * 1024 * 1024;
+const STREAM_MAX_QUEUE_BYTES = 8 * 1024 * 1024;
 /** A stream whose reader stays blocked this long is closed. */
-export const STREAM_BLOCKED_MS = 15_000;
+const STREAM_BLOCKED_MS = 15_000;
 /** Live streams one guest may hold at once, for example in several tabs. */
 export const MAX_STREAMS_PER_GUEST = 3;
-
-export interface WatchingGuest {
-  /** Null for a password guest of an old share. */
-  guestId: string | null;
-  name: string;
-  seenAt: number;
-}
 
 interface GuestServerOptions {
   /**
@@ -314,27 +253,14 @@ interface GuestServerOptions {
   healthHost?(): string | null;
   log(message: string): void;
   store: GuestStore;
-  /** Called once when a share locks after too many wrong codes. */
-  onLockout?(shareId: string, lockedUntil: number): void;
-  /** Called for guest events the owner's audit log keeps. Never carries secrets. */
-  onAudit?(shareId: string, entry: GuestAuditEntry): void;
-  /** How long an unlock body may take to arrive. Tests shorten it. */
-  unlockBodyTimeoutMs?: number;
+  /** Called after a guest redeems its invite, so the owner's list can update. */
+  onJoined?(shareId: string): void;
+  /** How long a redeem body may take to arrive. Tests shorten it. */
+  redeemBodyTimeoutMs?: number;
   /** How often a live stream checks access. Tests shorten it. */
   streamCheckMs?: number;
   /** How long a stream may stay blocked. Tests shorten it. */
   streamBlockedMs?: number;
-}
-
-interface RegisteredGuestShare extends GuestShareRegistration {
-  /** Null for an invite-only share. */
-  credentials: GuestAccessCredentials | null;
-  /** Wrong codes confirmed by the hash check in this window. */
-  failedAttempts: number;
-  /** Unlock checks still running. They count toward the burst limit only. */
-  pendingChecks: number;
-  failuresResetAt: number;
-  lockedUntil: number;
 }
 
 interface GuestSession extends StoredGuestSession {
@@ -359,57 +285,11 @@ export interface GuestServerHandle {
   openWayIn(mode: TunnelMode): Promise<string>;
   /** Close a way in's listener. Call it when no live share uses that way in. */
   closeWayIn(mode: TunnelMode): Promise<void>;
-  /** Returns the hashed code, or null for an invite-only share. */
-  addShare(
-    registration: GuestShareRegistration,
-  ): Promise<GuestAccessCredentials | null>;
-  /**
-   * Replace a share's access credentials. Ends its guest sessions and clears
-   * any lockout. Returns false when the share is not registered.
-   */
-  replaceAccessCredentials(
-    shareId: string,
-    credentials: GuestAccessCredentials,
-  ): boolean;
+  addShare(registration: GuestShareRegistration): Promise<void>;
   removeShare(shareId: string): void;
-  /** When the share's lock ends, or null when it is not locked. */
-  lockedUntil(shareId: string): number | null;
-  /** Guests whose page polled in the last WATCHING_MS. Memory only. */
-  watching(shareId: string): WatchingGuest[];
-  /** Forget one guest's receipts and presence, and end its live streams, after the guest was removed. */
+  /** Forget one guest's receipts and end its live streams, after the guest was removed. */
   endGuest(shareId: string, participantRef: string): void;
   close(): Promise<void>;
-}
-
-export interface GuestAccessCredentials {
-  salt: Buffer;
-  hash: Buffer;
-}
-
-const scryptAsync = promisify(scrypt) as (
-  accessCode: string,
-  salt: Buffer,
-  keyLength: number,
-) => Promise<Buffer>;
-
-function scryptBuffer(accessCode: string, salt: Buffer): Promise<Buffer> {
-  return scryptAsync(accessCode, salt, 32);
-}
-
-export async function hashAccessCode(
-  accessCode: string,
-): Promise<GuestAccessCredentials> {
-  const salt = randomBytes(16);
-  return { salt, hash: await scryptBuffer(accessCode, salt) };
-}
-
-async function verifyAccessCode(
-  accessCode: string,
-  salt: Buffer,
-  expected: Buffer,
-): Promise<boolean> {
-  const actual = await scryptBuffer(accessCode, salt);
-  return actual.length === expected.length && timingSafeEqual(actual, expected);
 }
 
 function setCommonHeaders(response: ServerResponse): void {
@@ -526,7 +406,7 @@ interface RequestAccess {
   host: string;
   /** The origin the browser used. Every write must send it as Origin. */
   origin: string;
-  /** The address used for per-client attempt limits. */
+  /** The address used for the per-client redeem limit. */
   client: string;
 }
 
@@ -540,8 +420,9 @@ interface RequestAccess {
  *
  * shortcut: the tunnel listener is a loopback TCP port, so a local process
  * can also reach it and set `cf-connecting-ip`. The named tunnel's ingress
- * is set in the Cloudflare dashboard and names this TCP port. The share-wide lock does not depend on this header, so it
- * still bounds guessing. Move to a 0600 Unix socket if cloudflared allows it.
+ * is set in the Cloudflare dashboard and names this TCP port. A forged header
+ * only moves the per-client redeem limit. An invite secret is 32 random bytes,
+ * so guessing stays out of reach. Move to a 0600 Unix socket if cloudflared allows it.
  */
 function requestAccess(
   request: IncomingMessage,
@@ -585,12 +466,10 @@ export function capMap<K, V>(
 export async function createGuestServer(
   options: GuestServerOptions,
 ): Promise<GuestServerHandle> {
-  const shares = new Map<string, RegisteredGuestShare>();
+  const shares = new Map<string, GuestShareRegistration>();
   const { store } = options;
   // Short-lived upload receipts stay in memory, keyed by session token hash.
   const receipts = new Map<string, { shareId: string; participantRef: string; byCapture: Map<string, ScreenshotReceipt> }>();
-  // Who has the page open now, by share and participant. Never stored.
-  const presence = new Map<string, Map<string, WatchingGuest>>();
   // Open live streams. A cut-off ends the matching ones at once.
   const streams = new Set<{ shareId: string; participantRef: string; end(notify: boolean): void }>();
   const endStreams = (shareId: string | null, participantRef?: string) => {
@@ -600,7 +479,6 @@ export async function createGuestServer(
   };
   let localPort = 0;
   const healthNonces = new Map<string, number>();
-  let openGraphImage: Promise<Buffer> | null = null;
 
   function publicHosts(): Set<string> {
     const hosts = new Set<string>();
@@ -620,37 +498,6 @@ export async function createGuestServer(
   function dropReceipts(shareId: string, participantRef?: string): void {
     for (const [key, entry] of receipts) {
       if (entry.shareId === shareId && (participantRef === undefined || entry.participantRef === participantRef)) receipts.delete(key);
-    }
-  }
-
-  function markSeen(session: GuestSession, now: number): void {
-    let seen = presence.get(session.shareId);
-    if (!seen) {
-      seen = new Map();
-      presence.set(session.shareId, seen);
-    }
-    for (const [ref, guest] of seen) if (now - guest.seenAt > WATCHING_MS) seen.delete(ref);
-    seen.delete(session.participantRef);
-    seen.set(session.participantRef, { guestId: session.guestId, name: session.name, seenAt: now });
-    capMap(seen, MAX_SESSIONS);
-  }
-
-  // Refusals come from outside, so repeat rows are thinned: one row per
-  // share, guest, event and reason each minute.
-  const lastRefusal = new Map<string, number>();
-  function audit(shareId: string, entry: GuestAuditEntry): void {
-    if (entry.event !== "joined") {
-      const key = `${shareId}|${entry.guestId ?? ""}|${entry.event}|${entry.reason}`;
-      const now = Date.now();
-      if (now - (lastRefusal.get(key) ?? 0) < AUDIT_REPEAT_MS) return;
-      lastRefusal.delete(key);
-      lastRefusal.set(key, now);
-      capMap(lastRefusal, MAX_SESSIONS);
-    }
-    try {
-      options.onAudit?.(shareId, entry);
-    } catch (error) {
-      options.log(`could not write a guest audit row: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 
@@ -674,14 +521,6 @@ export async function createGuestServer(
     }
   }
 
-  function saveShareLock(share: RegisteredGuestShare, now: number): void {
-    store.saveAttempts(share.id, SHARE_CLIENT, {
-      count: share.failedAttempts,
-      resetsAt: share.failuresResetAt,
-      lockedUntil: share.lockedUntil,
-    }, now);
-  }
-
   function setSessionCookie(response: ServerResponse, shareId: string, token: string, expiresAt: number, now: number): void {
     // Strict: the page loads as a shell and checks the session with a
     // same-origin call, so a link opened from another site still works.
@@ -691,12 +530,12 @@ export async function createGuestServer(
     );
   }
 
-  /** Per-client counter for unlock and redeem. Returns null when the client is over the limit. */
+  /** Per-client redeem counter. Returns null when the client is over the limit. */
   function countAttempt(shareId: string, client: string, now: number): AttemptState | null {
     const current = store.getAttempts(shareId, client);
     const bucket = current && current.resetsAt > now
       ? current
-      : { count: 0, resetsAt: now + ATTEMPT_WINDOW_MS, lockedUntil: 0 };
+      : { count: 0, resetsAt: now + ATTEMPT_WINDOW_MS };
     if (bucket.count >= MAX_ATTEMPTS) return null;
     bucket.count += 1;
     store.saveAttempts(shareId, client, bucket, now);
@@ -706,7 +545,7 @@ export async function createGuestServer(
   function openStream(
     request: IncomingMessage,
     response: ServerResponse,
-    share: RegisteredGuestShare,
+    share: GuestShareRegistration,
     session: GuestSession,
     stillAllowed: StillAllowed,
     lastEventId: string | null,
@@ -762,13 +601,11 @@ export async function createGuestServer(
         stream.end(false);
         return;
       }
-      markSeen(session, Date.now());
       if (Date.now() - lastWrite >= STREAM_HEARTBEAT_MS) write(": keepalive\n\n");
     }, options.streamCheckMs ?? STREAM_CHECK_MS);
     streams.add(stream);
     response.on("drain", () => { blockedAt = 0; });
     response.on("close", () => stream.end(false));
-    markSeen(session, Date.now());
     const follow = share.follow!({
       send(event) {
         // Access may have ended since the last check. Send nothing then.
@@ -788,8 +625,6 @@ export async function createGuestServer(
   }
 
   const handle = (listener: Listener) => async (request: IncomingMessage, response: ServerResponse) => {
-    // The signed-in guest, so a refusal caught below can name them.
-    let actor: { guestId: string | null; guestName: string } | null = null;
     try {
       const url = new URL(request.url ?? "/", "http://session-share.local");
       if (/^\/s\/[^/]+\/(?:sandbox|preview)\//.test(url.pathname)) {
@@ -814,12 +649,6 @@ export async function createGuestServer(
         return;
       }
       if (!isPublicRead(request) && request.headers.origin !== access.origin) {
-        // Audit only a live share's path. The cookie is SameSite=Strict, so
-        // the guest is unknown here.
-        const refusedShare = url.pathname.match(SHARE_PATH_PATTERN)?.[1];
-        if (refusedShare && shares.has(safeDecode(refusedShare))) {
-          audit(safeDecode(refusedShare), { event: "refused", guestId: null, guestName: null, reason: "wrong origin" });
-        }
         sendJson(response, 403, { error: "Cross-origin guest action is not allowed." });
         return;
       }
@@ -873,18 +702,9 @@ export async function createGuestServer(
       }
       if (request.method === "POST" && route.startsWith("api/")) {
         if (!request.headers["content-type"]?.toLowerCase().startsWith("application/json")) {
-          if (route === "api/redeem") {
-            audit(shareId, { event: "redeem_refused", guestId: null, guestName: null, reason: "not JSON" });
-          }
           sendJson(response, 415, { error: "Guest actions require JSON." });
           return;
         }
-      }
-      if (isPublicRead(request) && route === "og.png") {
-        // One generic image for every share. It names no project or thread.
-        openGraphImage ??= renderOpenGraphImage();
-        sendPng(response, await openGraphImage, request.method);
-        return;
       }
       const token = requestCookie(request);
       const keys = token ? sessionKeys(token) : null;
@@ -892,18 +712,14 @@ export async function createGuestServer(
       const session: GuestSession | undefined = found && found.shareId === shareId
         ? { ...found, csrfToken: keys!.csrfToken, proxyToken: keys!.proxyToken }
         : undefined;
-      if (session) actor = { guestId: session.guestId, guestName: session.name };
       const can = (action: GuestAction) =>
         session !== undefined && guestCan(session.role, action, share.reviewEnabled);
-      const refused = (reason: string) => audit(shareId, {
-        event: "refused", guestId: session?.guestId ?? null, guestName: session?.name ?? null, reason,
-      });
-      // Rotate and revoke can land while a request waits. Check again after
-      // every await, and right before every queued write.
+      // A revoke can land while a request waits. Check again after every
+      // await, and right before every queued write.
       const shareLive = (at: number) =>
         shares.get(shareId) === share && (share.expiresAt === null || share.expiresAt > at);
-      // Bound before the first await: a body that arrives after a rotate or
-      // revoke belongs to the guest actions that it ended.
+      // Bound before the first await: a body that arrives after a revoke
+      // belongs to the guest actions that it ended.
       const bind = (allowed: StillAllowed) => share.bindGuestRequest?.(allowed) ?? allowed;
       const stillAllowed = bind(() => {
         const at = Date.now();
@@ -915,11 +731,9 @@ export async function createGuestServer(
         setCommonHeaders(response);
         response.statusCode = 200;
         response.setHeader("content-type", "text/html; charset=utf-8");
-        const publicOrigin = access.origin;
-        const imageUrl = `${publicOrigin}/s/${encodeURIComponent(shareId)}/og.png`;
         // Always a plain shell. The page checks the session with a
         // same-origin call, which carries the SameSite=Strict cookie.
-        const html = renderGuestPage(share.reviewEnabled, imageUrl);
+        const html = renderGuestPage(share.reviewEnabled);
         response.setHeader("content-length", Buffer.byteLength(html));
         response.end(request.method === "HEAD" ? undefined : html);
         return;
@@ -950,23 +764,15 @@ export async function createGuestServer(
       const client = hashSecret(`client:${access.client}`).toString("hex");
 
       if (request.method === "POST" && route === "api/redeem") {
-        // Repeat rows are thinned in `audit`, so a flood adds one row a minute.
         if (!countAttempt(shareId, client, now)) {
-          audit(shareId, { event: "redeem_refused", guestId: null, guestName: null, reason: "too many attempts" });
           sendJson(response, 429, { error: "Too many attempts. Try again later." });
           return;
         }
-        let body: z.infer<typeof redeemBodySchema>;
-        try {
-          body = redeemBodySchema.parse(await readJson(
-            request,
-            UNLOCK_BODY_BYTES,
-            options.unlockBodyTimeoutMs ?? UNLOCK_BODY_TIMEOUT_MS,
-          ));
-        } catch (error) {
-          audit(shareId, { event: "redeem_refused", guestId: null, guestName: null, reason: "unreadable request" });
-          throw error;
-        }
+        const body = redeemBodySchema.parse(await readJson(
+          request,
+          REDEEM_BODY_BYTES,
+          options.redeemBodyTimeoutMs ?? REDEEM_BODY_TIMEOUT_MS,
+        ));
         const redeemedAt = Date.now();
         if (!shareLive(redeemedAt)) {
           sendJson(response, 410, { error: "This shared session is unavailable." });
@@ -984,11 +790,9 @@ export async function createGuestServer(
           listener,
         }, redeemedAt);
         if (!redeemed) {
-          audit(shareId, { event: "redeem_refused", guestId: null, guestName: null, reason: "link unknown or already used" });
           sendJson(response, 401, { error: INVITE_FAILED_MESSAGE });
           return;
         }
-        audit(shareId, { event: "joined", guestId: redeemed.id, guestName: redeemed.name, reason: "" });
         // The invite is spent now. Nothing may stop the cookie from going out.
         try {
           store.clearAttempts(shareId, client);
@@ -997,105 +801,11 @@ export async function createGuestServer(
         }
         setSessionCookie(response, shareId, newToken, expiresAt, redeemedAt);
         sendJson(response, 200, { ok: true });
-        return;
-      }
-
-      if (request.method === "POST" && route === "api/unlock") {
-        if (!share.credentials) {
-          sendJson(response, 403, { error: "This share uses personal invite links. Ask the owner for one." });
-          return;
-        }
-        if (share.lockedUntil > now) {
-          sendJson(response, 429, { error: LOCKED_MESSAGE });
-          return;
-        }
-        if (!countAttempt(shareId, client, now)) {
-          sendJson(response, 429, { error: "Too many attempts. Try again later." });
-          return;
-        }
-        // Read the small body first. A slow sender must not hold a check slot.
-        const body = unlockBodySchema.parse(await readJson(
-          request,
-          UNLOCK_BODY_BYTES,
-          options.unlockBodyTimeoutMs ?? UNLOCK_BODY_TIMEOUT_MS,
-        ));
-        const readAt = Date.now();
-        if (!shareLive(readAt)) {
-          sendJson(response, 410, { error: "This shared session is unavailable." });
-          return;
-        }
-        if (share.lockedUntil > readAt) {
-          sendJson(response, 429, { error: LOCKED_MESSAGE });
-          return;
-        }
-        if (share.failuresResetAt <= readAt) {
-          share.failedAttempts = 0;
-          share.failuresResetAt = readAt + ATTEMPT_WINDOW_MS;
-        }
-        // Burst limit: checks in flight plus confirmed failures. It refuses
-        // parallel guesses before the slow hash, but never locks the share.
-        if (share.failedAttempts + share.pendingChecks >= SHARE_LOCK_THRESHOLD) {
-          sendJson(response, 429, { error: "Too many attempts. Try again later." });
-          return;
-        }
-        share.pendingChecks += 1;
-        let correct = false;
-        const credentials = share.credentials;
         try {
-          correct = await verifyAccessCode(body.accessCode, credentials.salt, credentials.hash);
-        } finally {
-          share.pendingChecks -= 1;
+          options.onJoined?.(shareId);
+        } catch {
+          // The owner's list catches up on its next refresh.
         }
-        // A rotate during the check makes the result stale. Count nothing.
-        const rotated = share.credentials !== credentials;
-        if (!correct && !rotated && shares.get(shareId) === share) {
-          const checkedAt = Date.now();
-          if (share.failuresResetAt <= checkedAt) {
-            share.failedAttempts = 0;
-            share.failuresResetAt = checkedAt + ATTEMPT_WINDOW_MS;
-          }
-          share.failedAttempts += 1;
-          if (share.failedAttempts >= SHARE_LOCK_THRESHOLD && share.lockedUntil <= checkedAt) {
-            share.failedAttempts = 0;
-            share.lockedUntil = checkedAt + SHARE_LOCK_MS;
-            options.log(`share ${shareId} locked after repeated wrong access codes`);
-            options.onLockout?.(shareId, share.lockedUntil);
-            audit(shareId, { event: "refused", guestId: null, guestName: null, reason: "lockout after wrong codes" });
-          }
-          // The lock and count survive a restart.
-          saveShareLock(share, checkedAt);
-        }
-        if (!correct || rotated) {
-          sendJson(response, 401, { error: "Incorrect access code." });
-          return;
-        }
-        if (share.lockedUntil > Date.now()) {
-          // The share locked while this check ran.
-          sendJson(response, 429, { error: LOCKED_MESSAGE });
-          return;
-        }
-        if (!shareLive(Date.now())) {
-          sendJson(response, 410, { error: "This shared session is unavailable." });
-          return;
-        }
-        const createdAt = Date.now();
-        store.clearAttempts(shareId, client);
-        const newToken = randomBytes(32).toString("base64url");
-        const newKeys = sessionKeys(newToken);
-        const sessionExpiresAt = Math.min(
-          share.expiresAt ?? Number.POSITIVE_INFINITY,
-          createdAt + SESSION_TTL_MS,
-        );
-        store.createSession({
-          tokenHash: newKeys.tokenHash,
-          proxyHash: newKeys.proxyHash,
-          shareId,
-          participantRef: randomBytes(32).toString("hex"),
-          expiresAt: sessionExpiresAt,
-          listener,
-        }, createdAt);
-        setSessionCookie(response, shareId, newToken, sessionExpiresAt, createdAt);
-        sendJson(response, 200, { ok: true });
         return;
       }
 
@@ -1163,10 +873,7 @@ export async function createGuestServer(
       }
 
       if (!session) {
-        // The page uses `access` to show the code form or ask for a new link.
-        sendJson(response, 401, share.credentials
-          ? { error: "Access code required.", access: "password" }
-          : { error: "Open your personal invite link.", access: "invite" });
+        sendJson(response, 401, { error: "Open your personal invite link." });
         return;
       }
       if (request.method === "GET" && route === "api/stream") {
@@ -1175,7 +882,6 @@ export async function createGuestServer(
         const origin = request.headers.origin;
         const site = request.headers["sec-fetch-site"];
         if ((origin !== undefined && origin !== access.origin) || (site !== undefined && site !== "same-origin")) {
-          refused("wrong origin");
           sendJson(response, 403, { error: "Cross-origin guest action is not allowed." });
           return;
         }
@@ -1197,7 +903,6 @@ export async function createGuestServer(
         share.navigate
       ) {
         if (!can("navigate")) {
-          refused("role: navigate");
           sendJson(response, 403, {
             error: "Navigation is disabled for this link.",
           });
@@ -1227,7 +932,6 @@ export async function createGuestServer(
           return;
         }
         if (!can("screenshot")) {
-          refused("role: screenshot");
           sendJson(response, 403, { error: "This guest cannot do that." });
           return;
         }
@@ -1240,7 +944,6 @@ export async function createGuestServer(
       if (request.method === "GET" && route === "api/state") {
         const state = await share.getState(session.participantRef, stillAllowed);
         if (!stillAllowed()) throw new GuestAccessEndedError();
-        markSeen(session, Date.now());
         sendJson(response, 200, {
           ...state,
           expiresIn: formatExpiryLabel(state.share.expiresAt, now),
@@ -1258,7 +961,6 @@ export async function createGuestServer(
 
       if (request.method === "POST" && route === "api/preview-screenshot-upload") {
         if (!can("capture") || !share.uploadScreenshot || request.headers["x-share-csrf"] !== session.csrfToken) {
-          if (!can("capture")) refused("role: capture");
           sendJson(response, 403, { error: "Invalid screenshot session." });
           return;
         }
@@ -1289,7 +991,6 @@ export async function createGuestServer(
 
       if (request.method === "POST" && route === "api/feedback") {
         if (!share.reviewEnabled) {
-          refused("role: feedback on a view share");
           sendJson(response, 403, {
             error: "Pinpoint feedback is disabled for this link.",
           });
@@ -1302,7 +1003,6 @@ export async function createGuestServer(
         }
         const body = feedbackBodySchema.parse(await readJson(request));
         if (!can(body.intent?.action ?? "capture")) {
-          refused(`role: ${body.intent?.action ?? "capture"}`);
           sendJson(response, 403, { error: "This guest cannot do that." });
           return;
         }
@@ -1361,8 +1061,6 @@ export async function createGuestServer(
       }
       // Pinpoint refused the action, for example a reply on another guest's annotation.
       if ((error as { code?: unknown } | null)?.code === "forbidden") {
-        const refusedShare = new URL(request.url ?? "/", "http://session-share.local").pathname.match(SHARE_PATH_PATTERN)?.[1];
-        if (refusedShare && shares.has(safeDecode(refusedShare))) audit(safeDecode(refusedShare), { event: "refused", guestId: actor?.guestId ?? null, guestName: actor?.guestName ?? null, reason: "Pinpoint refused" });
         sendJson(response, 403, { error: "This guest cannot do that." });
         return;
       }
@@ -1439,67 +1137,24 @@ export async function createGuestServer(
       if (!shares.has(registration.id) && shares.size >= MAX_GUEST_SHARES) {
         throw new Error("Too many live shared sessions.");
       }
-      const credentials =
-        registration.accessCredentials ??
-        (registration.accessCode
-          ? await hashAccessCode(registration.accessCode)
-          : null);
-      openGraphImage ??= renderOpenGraphImage();
-      await openGraphImage;
       await openWayIn(registration.wayIn);
-      // A lock from before a restart still holds.
-      const lock = credentials ? store.getAttempts(registration.id, SHARE_CLIENT) : null;
-      shares.set(registration.id, {
-        ...registration,
-        credentials,
-        failedAttempts: lock?.count ?? 0,
-        pendingChecks: 0,
-        failuresResetAt: lock?.resetsAt ?? 0,
-        lockedUntil: lock?.lockedUntil ?? 0,
-      });
-      return credentials;
-    },
-    replaceAccessCredentials(shareId, credentials) {
-      const share = shares.get(shareId);
-      if (!share) return false;
-      share.credentials = credentials;
-      share.failedAttempts = 0;
-      share.failuresResetAt = 0;
-      share.lockedUntil = 0;
-      dropReceipts(shareId);
-      presence.delete(shareId);
-      store.endShareSessions(shareId);
-      endStreams(shareId);
-      return true;
+      shares.set(registration.id, registration);
     },
     removeShare(shareId) {
       // Stored sessions stay until the share row is deleted. Without a
       // registered share they open nothing.
       shares.delete(shareId);
       dropReceipts(shareId);
-      presence.delete(shareId);
       endStreams(shareId);
-    },
-    watching(shareId) {
-      const now = Date.now();
-      return [...(presence.get(shareId)?.values() ?? [])]
-        .filter((guest) => now - guest.seenAt <= WATCHING_MS)
-        .map((guest) => ({ ...guest }));
     },
     endGuest(shareId, participantRef) {
       dropReceipts(shareId, participantRef);
-      presence.get(shareId)?.delete(participantRef);
       endStreams(shareId, participantRef);
-    },
-    lockedUntil(shareId) {
-      const lockedUntil = shares.get(shareId)?.lockedUntil ?? 0;
-      return lockedUntil > Date.now() ? lockedUntil : null;
     },
     async close() {
       endStreams(null);
       shares.clear();
       receipts.clear();
-      presence.clear();
       // A way in still opening closes too.
       await Promise.all([...new Set([...open.keys(), ...opening.keys()])].map(closeWayIn));
       await stop(localServer);

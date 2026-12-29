@@ -9,7 +9,7 @@ type Call = { url: string; method: string };
 function openPage(url: string, signedInAs: { name: string; role: string } | null = null, failStatesAfterRedeem = 0, eventSource?: unknown) {
   const calls: Call[] = [];
   let redeemed = false;
-  const dom: { window: Window & typeof globalThis } = new JSDOM(renderGuestPage(false, "https://share.example.test/og.png"), {
+  const dom: { window: Window & typeof globalThis } = new JSDOM(renderGuestPage(false), {
     url,
     runScripts: "dangerously",
     pretendToBeVisual: true,
@@ -137,7 +137,7 @@ describe("guest page", () => {
     const stateCalls: Array<() => void> = [];
     // Pinpoint reads permissions only on its first mount, like the real controller.
     let livePermissions: unknown = null;
-    const dom: { window: Window & typeof globalThis } = new JSDOM(renderGuestPage(false, "https://share.example.test/og.png"), {
+    const dom: { window: Window & typeof globalThis } = new JSDOM(renderGuestPage(false), {
       url: "https://share.example.test/s/share_x/#invite=SECRET",
       runScripts: "dangerously",
       pretendToBeVisual: true,

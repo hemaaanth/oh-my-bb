@@ -508,7 +508,7 @@ describe("Ready", () => {
     return answer.resolve;
   }
 
-  it("the CLI prints the link once the share is Ready", async () => {
+  it("the CLI says Ready once the share is Ready, and prints no bare link", async () => {
     const instance = await host();
     try {
       await plugin(instance.bb);
@@ -516,8 +516,8 @@ describe("Ready", () => {
       instance.harness.behavior.submitInteraction((await confirmForm(instance)).id, { approve: true });
       const result = await run;
       expect(result.exitCode).toBe(0);
-      expect(result.stdout).toMatch(/URL: {2}https:\/\/first\.example\.test\/s\/share_/);
       expect(result.stdout).toContain("Ready");
+      expect(result.stdout).not.toContain("first.example.test");
     } finally {
       await instance.harness.lifecycle.dispose();
     }
@@ -539,7 +539,7 @@ describe("Ready", () => {
       // While preparing: no link in the CLI, and no guest invite link.
       const status = await instance.harness.behavior.runCli(["status", "thr_slow"], {} as never) as { stdout: string };
       expect(status.stdout).not.toContain("share.example.com");
-      expect(status.stdout).toContain("URL:  shown once the share is Ready.");
+      expect(status.stdout).toContain("add guests once the share is Ready.");
       await expect(instance.harness.behavior.callRpc("addGuest", { shareId: preparing.id, name: "Ann", role: "viewer" }))
         .rejects.toThrow(/still preparing/);
       expect(await instance.harness.behavior.runCli(["guest", "thr_slow", "--name", "Ann"], {} as never))
@@ -559,14 +559,14 @@ describe("Ready", () => {
       expect(preparing.publicUrl).toBe("");
       expect((await threadState(instance, "thr_slow")).share).toMatchObject({ publicUrl: "", ready: false });
 
-      // The host answers: the URL appears and is Ready.
+      // The host answers: the share is Ready and invite links work.
       answer();
       const url = `https://share.example.com/s/${preparing.id}/`;
       await vi.waitFor(async () => expect((await threadState(instance, "thr_slow")).share).toMatchObject({
         publicUrl: url, ready: true,
       }));
-      const ready = await instance.harness.behavior.runCli(["status", "thr_slow"], {} as never) as { stdout: string };
-      expect(ready.stdout).toContain(url);
+      const ready = await instance.harness.behavior.runCli(["guest", "thr_slow", "--name", "Ann"], {} as never) as { stdout: string };
+      expect(ready.stdout).toContain(`${url}#invite=`);
       expect(tunnel.start).toHaveBeenCalledTimes(1);
     } finally {
       vi.useRealTimers();
