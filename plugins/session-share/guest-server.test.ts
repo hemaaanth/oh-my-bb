@@ -42,6 +42,7 @@ function shareStatus(
     threadId: `thr_${id}`,
     title: `Shared ${id}`,
     mode,
+    detailLevel: "messages",
     tunnelMode: "custom",
     publicUrl: `https://${tunnelHost}/s/${id}/`,
     localUrl: `http://127.0.0.1/s/${id}/`,

@@ -66,7 +66,7 @@ describe("guest page", () => {
       const posts = calls.filter((call) => call.method === "POST");
       expect(posts).toHaveLength(1);
       expect(posts[0]!.url).toBe("./api/redeem");
-      expect(document.getElementById("guest-name")!.textContent).toBe("Pat · reviewer");
+      expect(document.getElementById("guest-name")!.textContent).toBe("Pat");
     } finally {
       dom.window.close();
     }
@@ -92,7 +92,7 @@ describe("guest page", () => {
       join.click();
       await settle();
       expect(calls.filter((call) => call.method === "POST").map((call) => call.url)).toEqual(["./api/redeem"]);
-      expect(document.getElementById("guest-name")!.textContent).toBe("Pat · reviewer");
+      expect(document.getElementById("guest-name")!.textContent).toBe("Pat");
       expect(document.getElementById("login")!.classList.contains("hidden")).toBe(true);
     } finally {
       dom.window.close();
@@ -105,7 +105,7 @@ describe("guest page", () => {
       await settle();
       const document = dom.window.document;
       expect(document.getElementById("join")!.classList.contains("hidden")).toBe(true);
-      expect(document.getElementById("guest-name")!.textContent).toBe("Sam · viewer");
+      expect(document.getElementById("guest-name")!.textContent).toBe("Sam");
       expect(calls.some((call) => call.method === "POST")).toBe(false);
     } finally {
       dom.window.close();
@@ -121,7 +121,7 @@ describe("guest page", () => {
       await settle();
       expect(join.classList.contains("hidden")).toBe(true);
       // The next poll loads the new session.
-      await vi.waitFor(() => expect(dom.window.document.getElementById("guest-name")!.textContent).toBe("Pat · reviewer"), { timeout: 3_000 });
+      await vi.waitFor(() => expect(dom.window.document.getElementById("guest-name")!.textContent).toBe("Pat"), { timeout: 3_000 });
       expect(calls.filter((call) => call.method === "POST")).toHaveLength(1);
     } finally {
       dom.window.close();
@@ -193,7 +193,7 @@ describe("guest page", () => {
       await settle();
       releaseRedeem();
       await settle();
-      expect(document.getElementById("guest-name")!.textContent).toBe("Pat · reviewer");
+      expect(document.getElementById("guest-name")!.textContent).toBe("Pat");
       expect(livePermissions).toEqual(reviewer.permissions);
       // Later polls keep the reviewer's panel.
       await new Promise((resolve) => setTimeout(resolve, 2_100));
@@ -393,4 +393,128 @@ describe("guest page live updates", () => {
       dom.window.close();
     }
   }, 10_000);
+});
+
+function openWithState(state: Record<string, unknown>, review = false) {
+  const mounts: Array<{ root: HTMLElement }> = [];
+  const dom: { window: Window & typeof globalThis } = new JSDOM(renderGuestPage(review), {
+    url: "https://share.example.test/s/share_x/",
+    runScripts: "dangerously",
+    pretendToBeVisual: true,
+    beforeParse(window: Window & typeof globalThis) {
+      window.matchMedia = (() => ({ matches: false })) as never;
+      window.scrollTo = vi.fn() as never;
+      Object.assign(window, {
+        PinpointPublicReview: { mount: (config: { root: HTMLElement }) => mounts.push(config), unmount: () => {}, updateState: () => {} },
+      });
+      window.fetch = (async () => new Response(JSON.stringify({
+        share: { title: "Shared", mode: "view", expiresAt: 0, threadId: "thr_x" },
+        thread: { status: "active" },
+        guest: { name: "Pat", role: "viewer", permissions: {} },
+        csrfToken: "c",
+        proxyToken: "p",
+        messages: [],
+        maxSeq: 1,
+        expiresIn: "Shared until revoked",
+        ...state,
+      }), { status: 200, headers: { "content-type": "application/json" } })) as never;
+    },
+  });
+  return { dom, mounts };
+}
+
+describe("guest page layout", () => {
+  it("puts the guest's name and a short expiry on the right of one top bar, with no pill", async () => {
+    const expiresAt = Date.now() + 59 * 60_000 - 1_000;
+    const { dom } = openWithState({ share: { title: "Fix login", mode: "view", expiresAt, threadId: "thr_x" } });
+    try {
+      await settle();
+      const document = dom.window.document;
+      const bar = document.querySelector("header.topbar")!;
+      expect(bar.querySelector("#title")!.textContent).toBe("Fix login");
+      expect(bar.querySelector("#active-dot")!.classList.contains("hidden")).toBe(false);
+      const meta = bar.querySelector(".meta")!;
+      expect(meta.querySelector("#guest-name")!.textContent).toBe("Pat");
+      expect(meta.querySelector("#guest-name")!.getAttribute("title")).toBe("Signed in as Pat (viewer)");
+      expect(meta.querySelector("#meta-sep")!.classList.contains("hidden")).toBe(false);
+      const expiry = meta.querySelector("#expiry")!;
+      expect(expiry.textContent).toBe("59m");
+      expect(expiry.getAttribute("title")).toMatch(/^Ends /);
+      // The old pill at the bottom left is gone.
+      expect(document.querySelector("body > #guest-name, .guest-name:not(.meta *)")).toBeNull();
+      expect(document.querySelector(".safety")!.textContent).toBe("Secrets are removed automatically. This is a safety net, not a guarantee.");
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  it("says until revoked for a share with no end", async () => {
+    const { dom } = openWithState({});
+    try {
+      await settle();
+      const expiry = dom.window.document.getElementById("expiry")!;
+      expect(expiry.textContent).toBe("until revoked");
+      expect(expiry.getAttribute("title")).toBe("Shared until revoked");
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  it("shows tool rows, Not shared cards and images that load through the share", async () => {
+    const { dom } = openWithState({
+      messages: [
+        { id: "u1", role: "user", text: "Look", html: "<p>Look</p>", createdAt: 1, images: 2 },
+        { id: "w1", role: "tool", text: "Edited file a.ts", html: '<div class="tool-row"><span class="tool-label">Edited file</span></div>', createdAt: 2 },
+        { id: "a1", role: "assistant", text: "Not shared", html: '<div class="not-shared">Not shared</div>', createdAt: 3 },
+      ],
+    });
+    try {
+      await settle();
+      const document = dom.window.document;
+      expect(document.getElementById("message-w1")!.className).toBe("message tool");
+      expect(document.querySelector("#message-a1 .not-shared")!.textContent).toBe("Not shared");
+      const images = Array.from(document.querySelectorAll<HTMLImageElement>("#message-u1 .images img"));
+      expect(images.map((img) => img.getAttribute("src"))).toEqual(["./api/image?m=u1&i=0", "./api/image?m=u1&i=1"]);
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  it("shows the conversation next to the preview on a review share, with one switch for narrow screens", async () => {
+    const { dom, mounts } = openWithState({
+      share: { title: "Review", mode: "review", previewUrl: "http://preview.example.test/", expiresAt: 0, threadId: "thr_x" },
+      messages: [{ id: "a1", role: "assistant", text: "Ready", html: "<p>Ready</p>", createdAt: 1 }],
+    }, true);
+    try {
+      await settle();
+      const document = dom.window.document;
+      expect(document.body.classList.contains("review")).toBe(true);
+      expect(document.getElementById("shared-session")!.classList.contains("hidden")).toBe(false);
+      expect(document.getElementById("pinpoint-stage")!.classList.contains("hidden")).toBe(false);
+      expect(document.getElementById("message-a1")!.textContent).toContain("Ready");
+      expect(mounts[0]!.root.id).toBe("pinpoint-root");
+      // Both panes live in one grid. The switch picks one on narrow screens.
+      expect(document.querySelector(".panes > .conversation-pane")).not.toBeNull();
+      expect(document.querySelector(".panes > #pinpoint-stage")).not.toBeNull();
+      expect(document.body.dataset.pane).toBe("preview");
+      document.getElementById("show-conversation")!.click();
+      expect(document.body.dataset.pane).toBe("conversation");
+      expect(document.getElementById("show-conversation")!.getAttribute("aria-pressed")).toBe("true");
+      expect(document.getElementById("show-preview")!.getAttribute("aria-pressed")).toBe("false");
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  it("keeps a conversation share on one pane", async () => {
+    const { dom } = openWithState({});
+    try {
+      await settle();
+      const document = dom.window.document;
+      expect(document.body.classList.contains("review")).toBe(false);
+      expect(document.getElementById("pinpoint-stage")!.classList.contains("hidden")).toBe(true);
+    } finally {
+      dom.window.close();
+    }
+  });
 });

@@ -7,14 +7,14 @@ description: Create, inspect, and revoke Session Share links for BB threads, and
 
 Use `bb session-share` only when the owner intentionally asks to share or revoke a session, or to add a guest. Creating a share starts a Cloudflare tunnel. Never use live public shares as a test fixture.
 
-- `bb session-share start [<thread-id>] [--minutes N|0] [--mode view|review]`
+- `bb session-share start [<thread-id>] [--minutes N|0] [--mode view|review] [--detail messages|tools|changes]`
 - `bb session-share list`
 - `bb session-share status [<thread-id>]`
 - `bb session-share guest [<thread-id>] --name <name> [--role viewer|reviewer]`
 - `bb session-share guest remove [<thread-id>] <guest-id-or-name>`
 - `bb session-share stop [<thread-id>]`
 
-The thread defaults to the current thread. CLI defaults remain View and 60 minutes. Zero minutes means Until revoked. `start` waits until the share is Ready, then prints the share's status but no link or secret. No link is shown while it is Preparing. Run `guest` once per person. It prints that person's invite link once. The secret is after `#` and is stored only as a hash, so `list` and `status` cannot show it. The link works once. Opening it spends nothing; the guest clicks Join to use it. Role defaults to `viewer`. A `reviewer` can capture, reply and delete their own held captures in Review mode. Treat invite links as secrets and send each one only to the named guest.
+The thread defaults to the current thread. CLI defaults remain View, 60 minutes and `messages` detail. `tools` adds one-line tool summaries and `changes` adds compact diffs; the level is fixed for the life of the link. The server removes text that looks like a secret, but that is only a safety net: use `messages` unless the owner asks for more. Zero minutes means Until revoked. `start` waits until the share is Ready, then prints the share's status but no link or secret. No link is shown while it is Preparing. Run `guest` once per person. It prints that person's invite link once. The secret is after `#` and is stored only as a hash, so `list` and `status` cannot show it. The link works once. Opening it spends nothing; the guest clicks Join to use it. Role defaults to `viewer`. A `reviewer` can capture, reply and delete their own held captures in Review mode. Treat invite links as secrets and send each one only to the named guest.
 
 Sharing uses the owner's Cloudflare custom hostname, and Cloudflare can read the traffic. Without a hostname and tunnel token, `start` fails at once and names the setup guide; do not work around it. Every `start` asks the owner to approve in the thread composer; `start` waits up to 5 minutes, and no answer means no. If you stop waiting, nothing opens. Never answer that confirm for the owner. `status` shows whether sharing is available and why not. If `start` times out before Ready, the share keeps checking; run `status` later to see when it is Ready.
 

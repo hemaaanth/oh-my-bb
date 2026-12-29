@@ -60,6 +60,8 @@ interface FollowerSource {
   recentEvents(signal: AbortSignal): Promise<FollowedEvent[]>;
   loadConversation(signal: AbortSignal): Promise<FollowedConversation>;
   render(id: string, markdown: string): Promise<string> | string;
+  /** The follower dropped its copy. Anything kept from the old copy goes too. */
+  dropped?(): void;
 }
 
 interface StreamDraft {
@@ -183,6 +185,8 @@ export function createFollower(
     readTimeoutMs?: number;
     /** At most one timeline reload this often for a message whose start was not read. */
     lateReloadMs?: number;
+    /** The share shows tool rows, so any finished top-level item reloads the timeline. */
+    workRows?: boolean;
     log?: (message: string) => void;
   } = {},
 ): Follower {
@@ -321,7 +325,7 @@ export function createFollower(
       } else if (event.type === "item/completed") {
         const item = agentItem(event);
         if (item && drafts.delete(item.key)) changed.delete(item.key);
-        if (item && !item.nested && (item.type === "agentMessage" || item.type === "userMessage")) reload = true;
+        if (item && !item.nested && (options.workRows || item.type === "agentMessage" || item.type === "userMessage")) reload = true;
       } else {
         // Turn changes and user messages change the conversation.
         if (event.type === "turn/completed" || event.type === "system/thread/interrupted") drafts.clear();
@@ -471,6 +475,7 @@ export function createFollower(
   function dropCopy() {
     generation += 1;
     snapshot = null;
+    source.dropped?.();
     cursor = 0;
     drafts.clear();
     failures = 0;

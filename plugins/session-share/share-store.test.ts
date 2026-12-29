@@ -29,6 +29,7 @@ function persistentShare(
     threadId: "thr_one",
     title: "Shared thread",
     mode: "view",
+    detailLevel: "messages",
     tunnelMode: "custom",
     publicUrl: "https://share.example.test/s/share_one/",
     passwordShare: false,
@@ -114,17 +115,37 @@ describe("persistent share store", () => {
   it("0.11.0 drops the activity log, the scrub marker and password sessions", () => {
     const database = new Database(":memory:");
     databases.push(database);
-    for (const migration of SHARE_MIGRATIONS.slice(0, -1)) database.exec(migration);
+    // The 0.11.0 migration comes right before the 0.12.0 detail level.
+    const v011 = SHARE_MIGRATIONS.length - 2;
+    for (const migration of SHARE_MIGRATIONS.slice(0, v011)) database.exec(migration);
     const insert = database.prepare(`INSERT INTO guest_sessions (
       token_hash, proxy_hash, share_id, guest_id, participant_ref, created_at, expires_at
     ) VALUES (?, ?, 'share_old', ?, 'ref', 100, 200)`);
     insert.run(Buffer.from("password-token"), Buffer.from("password-proxy"), null);
     insert.run(Buffer.from("invite-token"), Buffer.from("invite-proxy"), "guest-a");
-    database.exec(SHARE_MIGRATIONS.at(-1)!);
+    database.exec(SHARE_MIGRATIONS[v011]!);
     const tables = database.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((row) => (row as { name: string }).name);
     expect(tables).not.toContain("share_audit");
     expect(tables).not.toContain("session_share_scrub");
     expect(database.prepare("SELECT guest_id FROM guest_sessions").all()).toEqual([{ guest_id: "guest-a" }]);
+  });
+
+  it("0.12.0 leaves older shares without a detail level and saves each share's level", () => {
+    const database = new Database(":memory:");
+    databases.push(database);
+    for (const migration of SHARE_MIGRATIONS.slice(0, -1)) database.exec(migration);
+    database.prepare(`INSERT INTO persistent_shares (
+      id, thread_id, title, mode, tunnel_mode, public_url, access_code, access_code_salt, access_code_hash, started_at
+    ) VALUES ('share_old', 'thr_old', 'Old', 'view', 'custom', 'https://x.test/s/share_old/', '', ?, ?, 100)`).run(Buffer.alloc(0), Buffer.alloc(0));
+    database.exec(SHARE_MIGRATIONS.at(-1)!);
+    const store = createShareStore(database);
+    // The plugin ends an old review share and restores an old view share at messages.
+    expect(store.get("share_old")?.detailLevel).toBeNull();
+    store.save(persistentShare({ detailLevel: "changes" }));
+    expect(store.get("share_one")?.detailLevel).toBe("changes");
+    store.save(persistentShare({ detailLevel: "tools" }));
+    expect(store.get("share_one")?.detailLevel).toBe("tools");
+    expect(() => database.prepare("UPDATE persistent_shares SET detail_level = 'everything'").run()).toThrow();
   });
 
   describe("guests and sessions", () => {

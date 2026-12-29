@@ -6,6 +6,7 @@ import {
   useRealtimeConnectionState,
 } from "@get-bb/plugin-sdk/app";
 import { Button } from "@/components/ui/button";
+import type { DetailLevel } from "./contract";
 
 export const SHARE_SIGNAL_CHANNEL = "session-share";
 export const OPEN_SHARE = "session-share:open";
@@ -14,6 +15,17 @@ export const SETTINGS_REFRESH_MS = 60_000;
 export const PREPARING_REFRESH_MS = 15_000;
 /** The hidden nav panel that holds the setup guide. */
 export const SETUP_PANEL_PATH = "setup";
+
+/** What a guest sees at each detail level. */
+export const DETAIL_LEVELS: readonly { level: DetailLevel; label: string; hint: string }[] = [
+  { level: "messages", label: "Messages", hint: "User and agent messages only." },
+  { level: "tools", label: "Tools", hint: "Plus short tool summaries: the tool and its file or command. No tool output." },
+  { level: "changes", label: "Changes", hint: "Plus compact diffs of the code changes." },
+];
+
+export function detailLabel(level: DetailLevel): string {
+  return DETAIL_LEVELS.find((entry) => entry.level === level)?.label ?? "Messages";
+}
 
 export interface OpenShareRequest {
   threadId: string;

@@ -66,10 +66,14 @@ const SHARE_PATH_PATTERN = /^\/s\/([^/]+)(?:\/(.*))?$/;
 
 export interface GuestMessage {
   id: string;
-  role: "user" | "assistant";
+  /** `tool` rows exist only on `tools` and `changes` shares. */
+  role: "user" | "assistant" | "tool";
+  /** The shared text, after card and secret removal. */
   text: string;
   html: string;
   createdAt: number;
+  /** How many images `api/image` serves for this message. */
+  images?: number;
 }
 
 export interface GuestNavigation {
@@ -174,6 +178,11 @@ export interface GuestShareRegistration {
    * last event the guest saw, so a reconnect gets no repeats.
    */
   follow?(listener: FollowerListener, lastEventId: string | null): () => void;
+  /**
+   * Image `index` of a shared message, checked to be a raster image, or null.
+   * The share decides what exists; a guest names only a message and a number.
+   */
+  loadImage?(messageId: string, index: number, stillAllowed: StillAllowed): Promise<{ bytes: Uint8Array; mimeType: string } | null>;
 }
 
 /** A signed-in guest, as the store keeps it. Tokens are stored only as hashes. */
@@ -335,6 +344,25 @@ function sendPng(
   response.setHeader("content-type", "image/png");
   response.setHeader("content-length", body.byteLength);
   response.end(method === "HEAD" ? undefined : body);
+}
+
+/** A shared image. It never runs as a page, and nothing keeps a copy. */
+function sendImage(response: ServerResponse, image: { bytes: Uint8Array; mimeType: string }, method: string | undefined): void {
+  response.setHeader("content-security-policy", "default-src 'none'; sandbox");
+  setCommonHeaders(response);
+  response.setHeader("cache-control", "private, no-store");
+  response.setHeader("cross-origin-resource-policy", "same-origin");
+  response.statusCode = 200;
+  response.setHeader("content-type", image.mimeType);
+  response.setHeader("content-length", image.bytes.byteLength);
+  response.end(method === "HEAD" ? undefined : Buffer.from(image.bytes.buffer, image.bytes.byteOffset, image.bytes.byteLength));
+}
+
+/** A same-origin read: no Origin or this page's own, and no cross-site fetch. */
+function sameOriginRead(request: IncomingMessage, origin: string): boolean {
+  const site = request.headers["sec-fetch-site"];
+  return (request.headers.origin === undefined || request.headers.origin === origin)
+    && (site === undefined || site === "same-origin");
 }
 
 function isPublicRead(request: IncomingMessage): boolean {
@@ -918,6 +946,27 @@ export async function createGuestServer(
         const navigation = await share.navigate(body.url, session.participantRef, stillAllowed);
         if (!stillAllowed()) throw new GuestAccessEndedError();
         sendJson(response, 200, { navigation });
+        return;
+      }
+      if (request.method === "GET" && route === "api/image") {
+        if (!sameOriginRead(request, access.origin)) {
+          sendJson(response, 403, { error: "Cross-origin guest action is not allowed." });
+          return;
+        }
+        const messageId = url.searchParams.get("m") ?? "";
+        const index = url.searchParams.get("i") ?? "";
+        if (!share.loadImage || !messageId || messageId.length > 200 || !/^\d{1,2}$/.test(index)) {
+          sendJson(response, 404, { error: "Image not found." });
+          return;
+        }
+        if (!stillAllowed()) throw new GuestAccessEndedError();
+        const image = await share.loadImage(messageId, Number(index), stillAllowed);
+        if (!stillAllowed()) throw new GuestAccessEndedError();
+        if (!image) {
+          sendJson(response, 404, { error: "Image not found." });
+          return;
+        }
+        sendImage(response, image, request.method);
         return;
       }
       if (
