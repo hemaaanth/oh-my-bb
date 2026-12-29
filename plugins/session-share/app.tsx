@@ -17,7 +17,6 @@ import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { cn } from "@/lib/utils";
 import type {
-  DetailLevel,
   PendingStart,
   rpcContract,
   ShareGuestStatus,
@@ -25,14 +24,12 @@ import type {
   ShareStatus,
 } from "./contract";
 import {
-  DETAIL_LEVELS,
   OPEN_SHARE,
   PANEL_REFRESH_MS,
   PREPARING_REFRESH_MS,
   SETTINGS_REFRESH_MS,
   RevokeConfirmation,
   SETUP_PANEL_PATH,
-  detailLabel,
   expiryLabel,
   useShareSignals,
   type OpenShareRequest,
@@ -406,7 +403,6 @@ function SessionSharePanel({ threadId, onClose }: { threadId: string; onClose():
   const requestVersion = useRef(0);
   const operation = useRef(false);
   const [durationMinutes, setDurationMinutes] = useState("180");
-  const [detailLevel, setDetailLevel] = useState<DetailLevel>("messages");
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const [messageIsError, setMessageIsError] = useState(false);
@@ -483,7 +479,6 @@ function SessionSharePanel({ threadId, onClose }: { threadId: string; onClose():
         threadId,
         durationMinutes: Number(durationMinutes),
         mode,
-        detailLevel,
       });
       setShare(result.share);
       setPending(result.pending);
@@ -574,8 +569,6 @@ function SessionSharePanel({ threadId, onClose }: { threadId: string; onClose():
             </span>
             <span className="ml-auto whitespace-nowrap text-muted-foreground">
               {share.mode === "review" ? "Review" : "View"}
-              {" · "}
-              {detailLabel(share.detailLevel)}
               {" · "}
               {remainingLabel}
             </span>
@@ -684,26 +677,6 @@ function SessionSharePanel({ threadId, onClose }: { threadId: string; onClose():
       </div>
 
       <div className="space-y-2">
-        <span className="text-xs font-medium text-muted-foreground">Detail</span>
-        <div className="grid grid-cols-3 gap-1 rounded-md border border-border bg-muted/20 p-1">
-          {DETAIL_LEVELS.map((entry) => (
-            <ChoiceButton
-              active={detailLevel === entry.level}
-              disabled={busy}
-              key={entry.level}
-              label={entry.label}
-              onClick={() => setDetailLevel(entry.level)}
-            />
-          ))}
-        </div>
-        <p className="text-xs text-muted-foreground">
-          {DETAIL_LEVELS.find((entry) => entry.level === detailLevel)?.hint}
-          {detailLevel !== "messages" && " Secrets are removed on the server. This is a safety net, not a guarantee."}
-          {" "}Fixed for the life of the link.
-        </p>
-      </div>
-
-      <div className="space-y-2">
         <span className="text-xs font-medium text-muted-foreground">
           Duration
         </span>
@@ -712,6 +685,10 @@ function SessionSharePanel({ threadId, onClose }: { threadId: string; onClose():
           value={durationMinutes}
         />
       </div>
+
+      <p className="text-xs text-muted-foreground">
+        Guests see messages only. Secrets are removed automatically, but this is not a guarantee.
+      </p>
 
       {unavailableReason !== null ? (
         <Warning>

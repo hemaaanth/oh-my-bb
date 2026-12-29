@@ -3,11 +3,9 @@ import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import {
-  detailLevelSchema,
   guestRoleSchema,
   rpcContract,
   tunnelModeSchema,
-  type DetailLevel,
   type PendingStart,
   type ShareMode,
   type ShareStatus,
@@ -37,7 +35,6 @@ import { executableAvailable } from "./executable.js";
 import { hostContract } from "./host-contract.js";
 import { renderSharedMarkdown, shareText } from "./markdown.js";
 import { completeWords, redactSecrets } from "./redact.js";
-import { sharedWorkRow, type WorkRow } from "./shared-rows.js";
 import { checkedImage, imageSources, type ImageSource, type SharedImage } from "./shared-images.js";
 import { startCloudflareTunnel, type TunnelHandle } from "./tunnel.js";
 import { createFollower, FOLLOWED_EVENT_TYPES, type FollowedConversation, type FollowedEvent, type Follower, type FollowerListener } from "./follower.js";
@@ -50,9 +47,8 @@ import {
 import { preparedPreviewSchema, PREVIEW_MAX_BYTES } from "./preview-contract.js";
 import { guestListOutputSchema, guestCaptureOutputSchema } from "./guest-review-contract.js";
 
-/** What one share shows its guests. Fixed for the life of the share. */
+/** What one share shows its guests: messages only. */
 interface ShareView {
-  level: DetailLevel;
   renderMessage(messageId: string, markdown: string): Promise<string>;
   /** Image sources of the newest read, by message id. Guests never see them. */
   images: Map<string, ImageSource[]>;
@@ -92,6 +88,8 @@ const pinpointGuestPassOutputSchema = z.object({ reviewRef: z.string(), pass: z.
 const pinpointOkOutputSchema = z.object({ ok: z.literal(true) });
 export const PUBLIC_CONFIRM_RENDERER = "public-share-confirm";
 const PUBLIC_CONFIRM_TIMEOUT_MS = 5 * 60_000;
+/** Thread statuses in which the newest agent reply may still be streaming. */
+const RUNNING_STATUSES = new Set(["pending", "starting", "active", "stopping"]);
 /** How long `bb session-share start` waits for the link to answer before it gives up printing it. */
 export const CLI_READY_WAIT_MS = 90_000;
 const START_CANCELLED = "The start was cancelled.";
@@ -737,8 +735,8 @@ export default async function plugin(bb: BbPluginApi) {
 
   /**
    * The thread's rows and status, as guests of one share may see them. Two
-   * BB reads. Only the share's detail level decides which rows go: a
-   * `messages` share gets conversation rows only, whatever a guest asks.
+   * BB reads. Guests get plain user and agent messages only, whatever they
+   * ask: no tool call, tool output, tool result or diff leaves this function.
    * Every text has cards and secrets removed before it leaves this function.
    */
   async function conversation(
@@ -758,30 +756,45 @@ export default async function plugin(bb: BbPluginApi) {
     ]);
     // A turn row holds its rows as children. Shared rows are top level only.
     const rows = timeline.rows.flatMap((row) => row.kind === "turn" ? (row.children ?? []) : [row]);
+    const shown = rows.flatMap((row) => guestMessageRow(row) ? [row] : []);
     const images = new Map<string, ImageSource[]>();
-    const messages = (await Promise.all(rows.map(async (row): Promise<FollowedConversation["messages"][number] | null> => {
-      const seq = { sourceSeqStart: row.sourceSeqStart, sourceSeqEnd: row.sourceSeqEnd };
-      if (row.kind === "conversation") {
-        const sources = imageSources(row.attachments);
-        if (sources.length) images.set(row.id, sources);
-        return {
-          id: row.id,
-          role: row.role,
-          text: shareText(row.text),
-          html: await view.renderMessage(row.id, row.text),
-          createdAt: row.createdAt,
-          ...(sources.length ? { images: sources.length } : {}),
-          ...seq,
-        };
-      }
-      if (row.kind !== "work" || view.level === "messages") return null;
-      const shared = sharedWorkRow(row as WorkRow, view.level);
-      return shared ? { id: row.id, role: "tool", text: shared.text, html: shared.html, createdAt: row.createdAt, ...seq } : null;
-    }))).filter((message) => message !== null);
+    // While the thread runs, the newest agent reply may still be streaming,
+    // whatever rows follow it, even a steer message. It shows complete words
+    // only, like a draft. A user message is never trimmed.
+    const streaming = RUNNING_STATUSES.has(thread.status) ? shown.findLast((row) => row.role === "assistant") : undefined;
+    const messages = await Promise.all(shown.map(async (row) => {
+      // Images are indexed only for rows a guest may see.
+      const sources = imageSources(row.attachments);
+      if (sources.length) images.set(row.id, sources);
+      const text = row === streaming ? completeWords(row.text) : row.text;
+      return {
+        id: row.id,
+        role: row.role,
+        text: shareText(text),
+        html: await view.renderMessage(row.id, text),
+        createdAt: row.createdAt,
+        ...(sources.length ? { images: sources.length } : {}),
+        sourceSeqStart: row.sourceSeqStart,
+        sourceSeqEnd: row.sourceSeqEnd,
+      };
+    }));
     // Only the newest read decides which images a guest may fetch. A read
     // that started before the follower dropped its copy decides nothing.
     if (view.imageEpoch === epoch) view.images = images;
     return { messages, maxSeq: timeline.maxSeq, status: thread.status };
+  }
+
+  /**
+   * A row a guest may see: an agent message, or a message the user typed.
+   * BB also puts detached tool results, child outcomes, ownership notices,
+   * steer input and messages from other threads in user rows. Those carry
+   * another initiator or a system message kind, so they never pass.
+   */
+  function guestMessageRow<T extends { kind: string }>(row: T): row is Extract<T, { kind: "conversation" }> {
+    if (row.kind !== "conversation") return false;
+    const message = row as unknown as { role?: unknown; initiator?: unknown; systemMessageKind?: unknown };
+    if (message.role === "assistant") return true;
+    return message.role === "user" && message.initiator === "user" && message.systemMessageKind === "unlabeled";
   }
 
   /** Guests get the same message fields from the stream and from api/state. */
@@ -832,7 +845,6 @@ export default async function plugin(bb: BbPluginApi) {
       },
     }, {
       log: (message) => bb.log.warn(`${message} (thread ${threadId})`),
-      workRows: view.level !== "messages",
     });
   }
 
@@ -1197,7 +1209,6 @@ export default async function plugin(bb: BbPluginApi) {
       threadId: share.threadId,
       title: share.title,
       mode: share.mode,
-      detailLevel: share.detailLevel ?? "messages",
       tunnelMode: share.tunnelMode,
       publicUrl: "",
       localUrl: "",
@@ -1243,7 +1254,6 @@ export default async function plugin(bb: BbPluginApi) {
       threadId: string;
       durationMinutes: number;
       mode: ShareMode;
-      detailLevel: DetailLevel;
     },
     restored?: PersistentShare,
     /** Aborts a new start. It is checked after every await, before anything is kept. */
@@ -1342,7 +1352,6 @@ export default async function plugin(bb: BbPluginApi) {
         threadId: input.threadId,
         title: threadTitle(thread),
         mode: input.mode,
-        detailLevel: input.detailLevel,
         tunnelMode: "custom",
         publicUrl: `${tunnel.publicUrl}${path}`,
         localUrl: `${server.localUrl}${path}`,
@@ -1527,7 +1536,7 @@ export default async function plugin(bb: BbPluginApi) {
       };
       // Live updates for every share. A review share shows the conversation
       // beside the preview.
-      const view: ShareView = { level: input.detailLevel, renderMessage, images: new Map(), imageEpoch: 0 };
+      const view: ShareView = { renderMessage, images: new Map(), imageEpoch: 0 };
       const follower = threadFollower(input.threadId, view);
       if (previewUrl && !restored) {
         // A new review gets its pass now, so a refused preview fails here, not for guests.
@@ -1773,7 +1782,7 @@ export default async function plugin(bb: BbPluginApi) {
         threadId: input.threadId,
         title: status.title,
         mode: input.mode,
-        detailLevel: input.detailLevel,
+        savedBefore012: false,
         tunnelMode: "custom",
         publicUrl: status.publicUrl,
         passwordShare: false,
@@ -2057,7 +2066,7 @@ export default async function plugin(bb: BbPluginApi) {
         ? "until revoked"
         : `expires in ~${Math.max(0, Math.round((share.expiresAt - Date.now()) / 60_000))} min`;
     return [
-      `"${share.title}" (${share.mode}, ${share.detailLevel})`,
+      `"${share.title}" (${share.mode})`,
       // No link while preparing: a browser that opens it too early can cache a miss.
       share.ready
         ? "  Access: one personal invite link per guest. Run `bb session-share guest --name <name>` to add one."
@@ -2075,7 +2084,7 @@ export default async function plugin(bb: BbPluginApi) {
       {
         name: "start",
         summary: "Start a share for a thread and wait for Ready. Then add guests to get links.",
-        usage: "bb session-share start [<thread-id>] [--minutes N|0] [--mode view|review] [--detail messages|tools|changes]",
+        usage: "bb session-share start [<thread-id>] [--minutes N|0] [--mode view|review]",
       },
       { name: "list", summary: "List stored shares.", usage: "bb session-share list" },
       { name: "status", summary: "Show the stored share for a thread and its guests.", usage: "bb session-share status [<thread-id>]" },
@@ -2104,7 +2113,7 @@ export default async function plugin(bb: BbPluginApi) {
         "Session Share: private links to a bb session, one invite per guest",
         "",
         "Usage:",
-        "  bb session-share start [<thread-id>] [--minutes N|0] [--mode view|review] [--detail messages|tools|changes]",
+        "  bb session-share start [<thread-id>] [--minutes N|0] [--mode view|review]",
         "  bb session-share list",
         "  bb session-share status [<thread-id>]",
         "  bb session-share guest [<thread-id>] --name <name> [--role viewer|reviewer]",
@@ -2112,8 +2121,7 @@ export default async function plugin(bb: BbPluginApi) {
         "  bb session-share stop [<thread-id>]",
         "",
         "Thread id defaults to the current thread. Duration is 15–525600 minutes, or 0 for until revoked (default 60).",
-        "Detail is fixed for the share: messages (default), tools (plus short tool summaries) or changes (plus compact diffs).",
-        "Secrets are removed on the server. This is a safety net, not a guarantee.",
+        "Guests see messages only. Secrets are removed on the server. This is a safety net, not a guarantee.",
         "Each guest link works once and is shown once. Only its hash is stored. Role defaults to viewer.",
         "Every start is public and waits for the owner to approve in the thread.",
         `Sharing needs your Cloudflare custom hostname and tunnel token. Setup guide: ${SETUP_PAGE}`,
@@ -2123,6 +2131,8 @@ export default async function plugin(bb: BbPluginApi) {
           return { exitCode: 0, stdout: help };
         }
         if (command === "start") {
+          // A removed flag fails first, with or without a thread.
+          if (Object.keys(flags).some((flag) => flag === "detail" || flag.startsWith("detail="))) return { exitCode: 2, stderr: "--detail was removed in 0.13.0. Guests see messages only.\n" };
           const threadId = positionals[0] ?? ctx.threadId;
           if (!threadId) {
             return { exitCode: 1, stderr: "No thread id. Pass one: bb session-share start <thread-id>." };
@@ -2134,9 +2144,6 @@ export default async function plugin(bb: BbPluginApi) {
               : Math.min(525_600, Math.max(15, parsedMinutes))
             : 60;
           const mode: ShareMode = flags.mode === "review" ? "review" : "view";
-          const detail = detailLevelSchema.safeParse(flags.detail ?? "messages");
-          if (!detail.success) return { exitCode: 2, stderr: "--detail must be messages, tools or changes.\n" };
-          const detailLevel = detail.data;
           if ("tunnel" in flags) return { exitCode: 2, stderr: "--tunnel was removed in 0.10.0. Sharing uses your custom hostname only.\n" };
           await assertSetup();
           // The CLI may wait: its timeout is far longer than the confirm.
@@ -2149,7 +2156,7 @@ export default async function plugin(bb: BbPluginApi) {
             await confirmPublicStart(threadId, pending.controller.signal);
             // The caller gave up while the owner answered: open nothing.
             const share = await serialize(() =>
-              startShare({ threadId, durationMinutes, mode, detailLevel }, undefined, pending.controller.signal));
+              startShare({ threadId, durationMinutes, mode }, undefined, pending.controller.signal));
             if (!(await waitForReady(share.id, ctx.signal))) {
               return {
                 exitCode: 1,
@@ -2245,8 +2252,8 @@ export default async function plugin(bb: BbPluginApi) {
         continue;
       }
       // A review share from before 0.12.0 showed only the preview. 0.12.0
-      // adds the conversation, so it ends and the owner picks a level anew.
-      if (persisted.detailLevel === null && persisted.mode === "review") {
+      // added the conversation, so it ends and the owner starts it anew.
+      if (persisted.savedBefore012 && persisted.mode === "review") {
         bb.log.warn(`revoking shared session ${persisted.id}: review shares from before 0.12.0 end on upgrade`);
         stopShare(persisted.id, "review share from before 0.12.0");
         continue;
@@ -2257,9 +2264,8 @@ export default async function plugin(bb: BbPluginApi) {
           {
             threadId: persisted.threadId,
             durationMinutes: 0,
+            // A share stored at `tools` or `changes` restores as messages only.
             mode: persisted.mode,
-            // An old view share showed messages only.
-            detailLevel: persisted.detailLevel ?? "messages",
           },
           persisted,
         );

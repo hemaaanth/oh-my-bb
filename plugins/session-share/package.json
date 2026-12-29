@@ -1,8 +1,8 @@
 {
   "name": "bb-plugin-session-share",
-  "version": "0.12.0",
+  "version": "0.13.0",
   "type": "module",
-  "description": "Share temporary BB session viewers with named guests, a chosen detail level and one-time invite links through Cloudflare Tunnel.",
+  "description": "Share temporary BB session viewers, messages only, with named guests by one-time invite links through Cloudflare Tunnel.",
   "license": "MIT",
   "files": [
     "*.ts",
@@ -30,7 +30,7 @@
   },
   "bb": {
     "name": "Session Share",
-    "description": "Share temporary BB session viewers with named guests, a chosen detail level and one-time invite links through Cloudflare Tunnel.",
+    "description": "Share temporary BB session viewers, messages only, with named guests by one-time invite links through Cloudflare Tunnel.",
     "branding": {
       "icon": "./assets/share.svg",
       "experimental_icons": {

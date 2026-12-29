@@ -1,5 +1,5 @@
 import type Database from "better-sqlite3";
-import type { DetailLevel, ShareMode, TunnelMode } from "./contract.js";
+import type { ShareMode, TunnelMode } from "./contract.js";
 import type { GuestStore, StoredGuestSession } from "./guest-server.js";
 import type { GuestRole } from "./guest-role.js";
 
@@ -115,6 +115,7 @@ export const SHARE_MIGRATIONS = [
   DELETE FROM guest_sessions WHERE guest_id IS NULL`,
   // 0.12.0 detail level. A row saved before it reads as NULL: an old view
   // share showed messages only, and an old review share showed only the preview.
+  // 0.13.0 removed the levels and writes 'messages'; the column stays.
   `ALTER TABLE persistent_shares ADD COLUMN detail_level TEXT
     CHECK (detail_level IS NULL OR detail_level IN ('messages', 'tools', 'changes'))`,
 ] as const;
@@ -138,8 +139,11 @@ export interface PersistentShare {
   threadId: string;
   title: string;
   mode: ShareMode;
-  /** Null for a share saved before 0.12.0. */
-  detailLevel: DetailLevel | null;
+  /**
+   * Saved before 0.12.0: its `detail_level` column is NULL. 0.13.0 shows
+   * messages only, so a stored `tools` or `changes` level is ignored.
+   */
+  savedBefore012: boolean;
   tunnelMode: TunnelMode;
   publicUrl: string;
   /** An old share with an access code. 0.11.0 revokes these on load. */
@@ -163,7 +167,7 @@ interface PersistentShareRow {
   thread_id: string;
   title: string;
   mode: ShareMode;
-  detail_level: DetailLevel | null;
+  detail_level: string | null;
   tunnel_mode: TunnelMode;
   public_url: string;
   access_code_hash: Buffer;
@@ -179,7 +183,7 @@ function fromRow(row: PersistentShareRow): PersistentShare {
     threadId: row.thread_id,
     title: row.title,
     mode: row.mode,
-    detailLevel: row.detail_level,
+    savedBefore012: row.detail_level === null,
     tunnelMode: row.tunnel_mode,
     publicUrl: row.public_url,
     passwordShare: row.access_code_hash.length > 0,
@@ -301,7 +305,8 @@ export function createShareStore(database: Database.Database) {
         share.startedAt,
         share.expiresAt,
         share.reviewRef,
-        share.detailLevel,
+        // Every share since 0.13.0 shows messages only.
+        "messages",
       );
     },
     list(): PersistentShare[] {
