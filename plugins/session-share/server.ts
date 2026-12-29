@@ -1549,6 +1549,7 @@ export default async function plugin(bb: BbPluginApi) {
           if (!allowed()) throw new GuestAccessEndedError();
           // Only an image of a message in the newest shared read. A guest
           // names a message and a number, never a path.
+          const epoch = view.imageEpoch;
           const source = view.images.get(messageId)?.[index];
           if (!source) return null;
           let image: SharedImage | null;
@@ -1559,6 +1560,9 @@ export default async function plugin(bb: BbPluginApi) {
             const read = await bb.sdk.projects.attachments.read({
               projectId: thread.projectId, path: source.path, signal: AbortSignal.timeout(10_000),
             });
+            // The row may be gone, or point at another file, by the time the read ends.
+            const current = view.images.get(messageId)?.[index];
+            if (view.imageEpoch !== epoch || current?.kind !== "attachment" || current.path !== source.path) return null;
             image = checkedImage(read.bytes);
           }
           if (!allowed()) throw new GuestAccessEndedError();

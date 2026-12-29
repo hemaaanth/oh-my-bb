@@ -90,6 +90,30 @@ describe("redactSecrets", () => {
     expect(redactSecrets(`one line ${body[0]}\n${body[0]}`)).toContain(body[0]);
   });
 
+  it("masks a quoted value up to its real closing quote, past escaped quotes", () => {
+    expect(redactSecrets(String.raw`DB_PASSWORD="hunter \"two\" x!" next`)).toBe(`DB_PASSWORD="${REDACTED}" next`);
+    expect(redactSecrets(String.raw`api_key: 'it\'s a b' ok`)).toBe(`api_key: '${REDACTED}' ok`);
+    expect(redactSecrets(String.raw`run --password "a \"b\" c" -h db`)).toBe(`run --password "${REDACTED}" -h db`);
+    expect(redactSecrets(String.raw`run --token='x \'y\'' now`)).toBe(`run --token='${REDACTED}' now`);
+    // A value with no closing quote is masked to the end of its line.
+    expect(redactSecrets(`SECRET_KEY="half a value\nnext line`)).toBe(`SECRET_KEY="${REDACTED}\nnext line`);
+    expect(redactSecrets(`login --password 'half`)).toBe(`login --password '${REDACTED}`);
+    expect(redactSecrets(`NAME="Pat \\"Lee\\"" API_TOKEN="a b"`)).toBe(`NAME="Pat \\"Lee\\"" API_TOKEN="${REDACTED}"`);
+  });
+
+  it("masks one long line of key material, and keeps commit ids and plain long words", () => {
+    const line = "MIIEowIBAAKCAQEA7bq98s7Xl2mQ4vZpRj3nT6kLw9yHc0dFgUi5oPa1sBe8tN2r";
+    expect(line.length).toBeGreaterThanOrEqual(60);
+    expect(redactSecrets(line)).toBe(REDACTED);
+    expect(redactSecrets(`+${line}`)).toBe(`+${REDACTED}`);
+    const commit = "a1b2c3d4e5f6".repeat(6);
+    expect(redactSecrets(commit)).toBe(commit);
+    const lower = "abcdefghij0123456789".repeat(4);
+    expect(redactSecrets(lower)).toBe(lower);
+    // Under 60 characters, one line alone stays.
+    expect(redactSecrets(line.slice(0, 50))).toBe(line.slice(0, 50));
+  });
+
   it("leaves ordinary text alone and is safe to run twice", () => {
     const plain = "The token count went up. Run npm test, then read password.md.";
     expect(redactSecrets(plain)).toBe(plain);
@@ -114,6 +138,15 @@ describe("completeWords", () => {
       expect(shown).not.toMatch(/z{4}/);
       expect(shown).not.toMatch(/p{4}/);
     }
+  });
+
+  it("never shows part of a quoted secret or a quoted flag value while it streams", () => {
+    const text = String.raw`Set DB_PASSWORD="hunter two \"quoted\" yes!" and run mysql --password 'zebra yak' -h db now `;
+    for (let end = 1; end <= text.length; end += 1) {
+      const shown = redactSecrets(completeWords(text.slice(0, end)));
+      for (const leak of ["hunt", "two", "quot", "yes", "zeb", "yak"]) expect(shown, text.slice(0, end)).not.toContain(leak);
+    }
+    expect(redactSecrets(completeWords(text))).toBe(`Set DB_PASSWORD="${REDACTED}" and run mysql --password '${REDACTED}' -h db now `);
   });
 
   it("never shows a key body line while the key streams", () => {

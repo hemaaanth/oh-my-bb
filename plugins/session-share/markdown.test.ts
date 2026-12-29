@@ -78,6 +78,18 @@ describe("cards and secrets in shared messages", () => {
     }
   });
 
+  it("removes the reference definitions that removed images used, and keeps other ones", () => {
+    const message = "See ![chart][Secret Ref] and ![Shortcut] and ![empty][] and a [docs link][docs].\n\n" +
+      "[secret ref]: https://intranet.example.test/chart.png?sig=abc \"title\"\n" +
+      "  [shortcut]: data:image/png;base64,iVBORw0KGgo=\n" +
+      "[empty]: https://intranet.example.test/empty.png\n" +
+      "[docs]: https://docs.example.test/guide\n";
+    for (const out of [shareText(message), renderSharedMarkdown(message)]) {
+      for (const leak of ["intranet", "iVBOR", "sig=abc", "chart", "Shortcut", "empty"]) expect(out).not.toContain(leak);
+      expect(out).toContain("docs.example.test/guide");
+    }
+  });
+
   it("sends no images, even from markdown", () => {
     expect(renderSharedMarkdown("![x](https://example.test/a.png) <img src=x onerror=alert(1)>")).not.toContain("<img");
   });

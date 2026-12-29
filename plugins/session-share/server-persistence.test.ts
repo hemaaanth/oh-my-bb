@@ -3065,6 +3065,61 @@ describe("persistent session shares", () => {
       }
     });
 
+    it("masks a key whose header and body lines come in separate rows, in the state and the stream", async () => {
+      const { instance, setRows } = detailHost(await availablePort());
+      const lines = [
+        "MIIEowIBAAKCAQEA7bq98s7Xl2mQ4vZpRj3nT6kLw9yHc0dFgUi5oPa1sBe8tN2r",
+        "Qx4Lm8Zp2Rt6Vb0Nc3Jh7Yk1Wd5Fs9Ga2Pe6Ui0Ol4Ky8Tj3Hn7Bm1Cv5Xz9Aq2",
+      ];
+      setRows((rows) => [
+        ...rows,
+        conversationRow("k0", "-----BEGIN RSA PRIVATE KEY-----", 6),
+        conversationRow("k1", lines[0]!, 7),
+        conversationRow("k2", lines[1]!, 8),
+      ]);
+      try {
+        await plugin(instance.bb);
+        const share = await startAt(instance, "thr_split_key");
+        const { cookie } = await inviteCookie(instance, share, "viewer");
+        const state = await guestState(share, cookie);
+        expect(state.messages.map((message) => message.id)).toEqual(expect.arrayContaining(["k0", "k1", "k2"]));
+        const stream = await streamText(share, cookie);
+        expect(stream).toContain("k2");
+        for (const body of [JSON.stringify(state), stream]) {
+          expect(body).not.toContain("BEGIN RSA");
+          for (const line of lines) {
+            expect(body).not.toContain(line.slice(0, 12));
+            expect(body).not.toContain(line.slice(-12));
+          }
+        }
+      } finally {
+        await instance.harness.lifecycle.dispose();
+      }
+    });
+
+    it("refuses an image whose row went away while its attachment was read", async () => {
+      let release!: () => void;
+      const reading = vi.fn(async () => {
+        await new Promise<void>((resolve) => { release = resolve; });
+        return { bytes: PNG, mimeType: "image/png", sizeBytes: PNG.length };
+      });
+      const { instance, setRows, changed } = detailHost(await availablePort(), reading);
+      try {
+        await plugin(instance.bb);
+        const share = await startAt(instance, "thr_image_race");
+        const { cookie } = await inviteCookie(instance, share, "viewer");
+        await guestState(share, cookie);
+        const pending = fetch(`${share.localUrl}api/image?m=u1&i=0`, { headers: { cookie } });
+        await vi.waitFor(() => expect(reading).toHaveBeenCalledTimes(1));
+        setRows((rows) => rows.filter((row) => (row as { id: string }).id !== "u1"));
+        changed("thr_image_race", ["history-rewritten"]);
+        release();
+        expect((await pending).status).toBe(404);
+      } finally {
+        await instance.harness.lifecycle.dispose();
+      }
+    });
+
     it("stops serving an image as soon as the follower drops its copy", async () => {
       const { instance, setRows, setHold, changed } = detailHost(await availablePort());
       try {

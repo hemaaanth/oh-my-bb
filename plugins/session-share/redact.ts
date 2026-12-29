@@ -32,15 +32,27 @@ const WHOLE_MATCH: readonly RegExp[] = [
 /** A command-line flag that takes a secret: `--token`, `--password`, `--api-key`. Not `--max-tokens`. */
 const SECRET_FLAG = String.raw`(?<![\w-])--?[A-Za-z0-9_-]*(?:secret|token|passw(?:or)?d|pwd|api[_-]?key|apikey|access[_-]?key|private[_-]?key|credentials?|session[_-]?key|signing[_-]?key)[A-Za-z0-9_-]*(?<![Tt]okens)`;
 
+/**
+ * A quoted value after `prefix`, for each quote. A closed value is masked up
+ * to its real closing quote, past escaped ones. A value with no closing quote
+ * yet, as in a draft, is masked to the end of its line.
+ */
+function quoted(prefix: string): RegExp[] {
+  return ['"', "'", "\x60"].flatMap((quote) => {
+    const body = String.raw`(?:[^${quote}\\\n]|\\.)+`;
+    return [
+      new RegExp(String.raw`(${prefix}${quote})(${body})(?=${quote})`, "gi"),
+      new RegExp(String.raw`(${prefix}${quote})(${body}\\?|\\)(?=\n|$)`, "gi"),
+    ];
+  });
+}
+
 /** Patterns that keep a name and replace only the secret part (group 2). */
 const KEEP_NAME: readonly RegExp[] = [
-  // Quoted values, whole, with spaces and punctuation: `KEY="a b,c!"`, `password: 'x y'`.
-  new RegExp(String.raw`(\b${SECRET_NAME}["']?\s*[:=]\s*")([^"\n]+)(?=")`, "gi"),
-  new RegExp(String.raw`(\b${SECRET_NAME}["']?\s*[:=]\s*')([^'\n]+)(?=')`, "gi"),
-  new RegExp(String.raw`(\b${SECRET_NAME}["']?\s*[:=]\s*\x60)([^\x60\n]+)(?=\x60)`, "gi"),
-  // Flag values: `--token X`, `--password "a b"`, `--api-key=X`.
-  new RegExp(String.raw`(${SECRET_FLAG}(?:\s+|=)")([^"\n]+)(?=")`, "gi"),
-  new RegExp(String.raw`(${SECRET_FLAG}(?:\s+|=)')([^'\n]+)(?=')`, "gi"),
+  // Quoted values, whole, with spaces, punctuation and escaped quotes:
+  // `KEY="a b,c!"`, `password: 'x \'y\''`, `--token "a b"`, `--api-key=X`.
+  ...quoted(String.raw`\b${SECRET_NAME}["']?\s*[:=]\s*`),
+  ...quoted(String.raw`${SECRET_FLAG}(?:\s+|=)`),
   new RegExp(String.raw`(${SECRET_FLAG}(?:\s+|=))([^\s"'\-][^\s"']*)`, "gi"),
   // Authorization headers: `Authorization: Bearer abc`, `-H "Authorization: token abc"`.
   /\b((?:proxy-)?authorization["']?\s*[:=]\s*["']?(?:bearer|basic|token|bot|digest)?\s*)([^\s"',;]{4,})/gi,
@@ -67,13 +79,26 @@ function keyBodyLine(line: string): boolean {
   return match !== null && !/^[0-9a-f]+$/i.test(match[2]!);
 }
 
-/** Two or more key body lines in a row are a key without its header. Each becomes REDACTED. */
+/**
+ * One line alone that looks like key material: 60 or more base64 characters
+ * with an upper case letter, a lower case letter and a digit. A key whose
+ * lines arrive in separate rows has such lines. Hex commit ids have no upper case.
+ */
+function keyMaterialLine(line: string): boolean {
+  const value = BASE64_LINE.exec(line)?.[2];
+  return value !== undefined && value.length >= 60 && /[A-Z]/.test(value) && /[a-z]/.test(value) && /[0-9]/.test(value);
+}
+
+/**
+ * Two or more key body lines in a row are a key without its header, and one
+ * key material line is part of a key. Each becomes REDACTED.
+ */
 function maskKeyBodies(text: string): string {
   const lines = text.split("\n");
   for (let start = 0; start < lines.length;) {
     let end = start;
     while (end < lines.length && keyBodyLine(lines[end]!)) end += 1;
-    if (end - start >= 2) {
+    if (end - start >= 2 || (end - start === 1 && keyMaterialLine(lines[start]!))) {
       for (let index = start; index < end; index += 1) lines[index] = `${BASE64_LINE.exec(lines[index]!)![1]}${REDACTED}`;
     }
     start = Math.max(end, start + 1);

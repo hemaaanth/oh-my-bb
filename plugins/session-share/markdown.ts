@@ -15,7 +15,12 @@ const CARD_LANG = /^(?:openui(?:-[\w-]+)?|genui|ui|app|pages-app|pages-tsx|tsx-a
 const NOT_SHARED_TEXT = "Not shared";
 /** Markdown and HTML images. Images reach guests only through the image route. */
 // An image a draft has not closed yet goes to the end of its line.
-const IMAGE_MARKUP = /!\[[^\]\n]*\](?:\([^)\n]*(?:\)|(?=\n)|$)|\[[^\]\n]*\])|<img\b[^>]*>?/gi;
+const IMAGE_MARKUP = /!\[[^\]\n]*\](?:\([^)\n]*(?:\)|(?=\n)|$)|\[[^\]\n]*\])?|<img\b[^>]*>?/gi;
+/** A reference image, `![alt][id]`, `![alt][]` or `![alt]`. Group 2 or group 1 names its definition. */
+const REFERENCE_IMAGE = /!\[([^\]\n]*)\](?!\()(?:\[([^\]\n]*)\])?/g;
+/** A reference definition line, `[id]: url "title"`. */
+const REFERENCE_DEFINITION = /^ {0,3}\[([^\]\n]+)\]:[^\n]*(?:\n|$)/gm;
+const referenceLabel = (label: string) => label.trim().replace(/\s+/g, " ").toLowerCase();
 /** A BB directive line, such as `::page{id="…"}`. BB Pages and other embeds. */
 const DIRECTIVE = /^\s{0,3}::[a-z][\w-]*(?:\{.*\})?\s*$/i;
 const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})\s*([^\s`]*)/;
@@ -49,7 +54,11 @@ export function removeCards(markdown: string, placeholder = NOT_SHARED_FENCE): s
 
 /** Remove image markup: its URL, data: URI and alt text. */
 export function removeImages(markdown: string): string {
-  return markdown.replace(IMAGE_MARKUP, "");
+  // A reference image keeps its URL in a definition line. That line goes too.
+  const labels = new Set<string>();
+  for (const match of markdown.matchAll(REFERENCE_IMAGE)) labels.add(referenceLabel(match[2] || match[1]!));
+  const text = markdown.replace(IMAGE_MARKUP, "");
+  return labels.size === 0 ? text : text.replace(REFERENCE_DEFINITION, (line, label: string) => labels.has(referenceLabel(label)) ? "" : line);
 }
 
 /** The text a guest may get: no cards, no images and no known secret shapes. */
