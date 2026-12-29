@@ -30,7 +30,7 @@ export function SetupPage() {
           </Step>
 
           <Step label="2. Approve each start">
-            <p>Every share is a public link. You approve each start in the thread composer before it opens. No answer in 5 minutes means no.</p>
+            <p>Every share runs through your Cloudflare custom hostname. You approve each start in the thread composer before it opens. No answer in 5 minutes means no.</p>
           </Step>
 
           <Step label="3. Guests and roles">

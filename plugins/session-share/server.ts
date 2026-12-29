@@ -1838,7 +1838,7 @@ export default async function plugin(bb: BbPluginApi) {
     }, { signal });
     if (signal?.aborted) throw new Error(START_CANCELLED);
     if (result.outcome !== "submitted" || !isApproval(result.value)) {
-      throw new Error("The owner did not approve a public link.");
+      throw new Error("The owner did not approve the share.");
     }
   }
 

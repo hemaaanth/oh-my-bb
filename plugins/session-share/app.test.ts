@@ -57,7 +57,7 @@ describe("Session Share modal", () => {
     settings.resolve(configuration);
     await advance();
     expect(slot.getByRole("button", { name: "Pinpoint review" }).getAttribute("aria-pressed")).toBe("true");
-    expect(slot.getByText(/You approve the public link in the thread composer/)).toBeTruthy();
+    expect(slot.getByText(/You approve the share in the thread composer/)).toBeTruthy();
     fireEvent.click(slot.getByRole("button", { name: "Start sharing" }));
     await advance();
     expect(start.mock.calls).toHaveLength(1);

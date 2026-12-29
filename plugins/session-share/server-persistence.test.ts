@@ -133,7 +133,7 @@ function ownerApproves(instance: FakePluginHost): FakePluginHost {
       const { share } = await callRpc("share", { threadId: input.threadId }) as { share: unknown };
       if (share) return { share, pending: null };
       const status = await callRpc("status", { threadId: input.threadId } as never) as { pending: { error: string | null } | null };
-      throw new Error(status.pending?.error ?? "The owner did not approve a public link.");
+      throw new Error(status.pending?.error ?? "The owner did not approve the share.");
     } finally {
       waiters.delete(waiter);
     }

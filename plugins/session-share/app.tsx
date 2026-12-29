@@ -636,7 +636,7 @@ function SessionSharePanel({ threadId, onClose }: { threadId: string; onClose():
           <Warning role="alert"><p>{pending.error}</p></Warning>
         ) : (
           <p className="text-xs text-muted-foreground">
-            Approve the public link in the thread composer. Nothing opens until you do.
+            Approve the share in the thread composer. Nothing opens until you do.
             No answer by {new Date(pending.expiresAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })} means no.
           </p>
         )}
@@ -722,7 +722,7 @@ function SessionSharePanel({ threadId, onClose }: { threadId: string; onClose():
         </Warning>
       ) : (
         <p className="text-xs text-muted-foreground">
-          You approve the public link in the thread composer before it opens.
+          You approve the share in the thread composer before it opens.
         </p>
       )}
       {missingPinpointTarget && (
@@ -816,7 +816,7 @@ function SessionShareOverlay() {
 }
 
 /**
- * The owner's answer before a public link opens. It renders in the thread
+ * The owner's answer before a share opens. It renders in the thread
  * composer from bb.ui.requestInput. No answer in 5 minutes means no.
  */
 function PublicShareConfirm({ interaction, submit }: PluginPendingInteractionProps) {
@@ -834,7 +834,7 @@ function PublicShareConfirm({ interaction, submit }: PluginPendingInteractionPro
     <div className="space-y-2 p-3 text-sm">
       <p className="font-medium text-foreground">{interaction.title}</p>
       <p className="text-muted-foreground">
-        Session Share wants to open a public link to this thread through your Cloudflare custom hostname.
+        Session Share wants to share this thread through your Cloudflare custom hostname.
         Anyone with a guest link can reach it.
       </p>
       <p className="text-xs text-muted-foreground">No answer in 5 minutes means no.</p>

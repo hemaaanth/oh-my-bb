@@ -10,7 +10,7 @@ Remove one guest to end only that guest's access at once. The Guests list shows 
 
 ## Ways in
 
-Every share is a public link through your named Cloudflare tunnel on your custom hostname. Cloudflare can read this traffic. Without a custom hostname, a tunnel token and cloudflared, sharing is not available; the dialog and the CLI link to the setup guide.
+Every share goes through your named Cloudflare tunnel on your custom hostname. Cloudflare can read this traffic. Without a custom hostname, a tunnel token and cloudflared, sharing is not available; the dialog and the CLI link to the setup guide.
 
 You approve every start in the thread composer before the link opens. No answer in 5 minutes means no. The link stays hidden until a request through your hostname reaches the guest viewer. A slow check never replaces the tunnel or changes the link.
 
