@@ -112,13 +112,20 @@ export function registerSandboxBackend<
     typeof backend.suspend === "function" &&
     typeof backend.resume === "function";
 
-  const connect = async ({ key, executor: transport, report, signal, hostId: existingHostId }: {
+  const connect = async ({ key, executor: transport, report, signal, hostId: existingHostId, bootstrapInterrupted }: {
     key: string; executor: MachineExecutor; report: PluginMachineProviderProgress;
-    signal: AbortSignal; hostId?: string;
+    signal: AbortSignal; hostId?: string; bootstrapInterrupted?: () => Promise<boolean>;
   }) => {
     const executor = sandboxExecutor(transport);
     const startedAt = options.now();
-    const connected = await bb.experimental_machines.bootstrap({ key, executor, report, signal });
+    const bootstrap = () => bb.experimental_machines.bootstrap({ key, executor, report, signal });
+    const connected = await bootstrap().catch(async error => {
+      signal.throwIfAborted();
+      if (!bootstrapInterrupted || !await bootstrapInterrupted().catch(() => false)) throw error;
+      signal.throwIfAborted();
+      report.step(`${definition.runtimeName} restarted the runtime during setup. Reconnecting to the same machine`);
+      return bootstrap();
+    });
     const hostId = existingHostId ?? connected.hostId;
     report.log(`${definition.runtimeName} daemon connected in ${options.now() - startedAt} ms\n`);
     signal.throwIfAborted();
@@ -176,7 +183,7 @@ export function registerSandboxBackend<
                 await sleepWithSignal(delayMs, context.signal);
               }
             }
-            await connect({ ...context, key: backend.allocationKey(resumed.resource), executor: resumed.executor });
+            await connect({ ...context, key: backend.allocationKey(resumed.resource), executor: resumed.executor, bootstrapInterrupted: resumed.bootstrapInterrupted });
             return { resource: resumed.resource };
           },
         }
@@ -198,7 +205,7 @@ export function registerSandboxBackend<
           inputs: backend.parseInputs(mergedInputs),
         });
         context.signal.throwIfAborted();
-        await connect({ ...context, executor: created.executor });
+        await connect({ ...context, executor: created.executor, bootstrapInterrupted: created.bootstrapInterrupted });
         return {
           status: "created",
           name: await sandboxName(bb, definition.runtimeName, context.key),

@@ -212,8 +212,8 @@ without changing provider backends.
 
 ### Sizes
 
-Sandboxes come in four provider-agnostic sizes. A project picks one; every
-backend maps it onto what its API accepts:
+A project can choose one of four sizes. These are the standard resources.
+Provider limits and machine classes can change the allocation.
 
 | Size | CPU | Memory | Disk |
 | --- | --- | --- | --- |
@@ -222,8 +222,23 @@ backend maps it onto what its API accepts:
 | L | 8 | 16 GiB | 40 GiB |
 | XL | 16 | 32 GiB | 100 GiB |
 
-Modal takes the size on the create call; Boat rounds it
-to the nearest machine class; E2B sizes by template and ignores it. Freestyle
+Boat uses its own [machine classes](https://docs.boat.dev/pricing). The picker
+and `bb sandbox tiers` show the class capacity. The prepared image and workspace
+consume part of it. Use `df -h /` to check free space.
+
+| Size | Boat class | CPU | Memory | Disk |
+| --- | --- | --- | --- | --- |
+| S | small | 2 | 4 GB | 51 GB |
+| M | default | 4 | 8 GB | 51 GB |
+| L | large | 8 | 16 GB | 111 GB |
+| XL | xlarge | 16 | 32 GB | 251 GB |
+
+The thread size takes priority over the project profile. A non-default Boat
+machine class overrides the plugin-wide size when neither is set. Custom
+profiles choose the smallest class that covers all requested dimensions.
+L and XL require an eligible Boat plan. Existing machines keep their class.
+
+Modal takes the size on the create call. E2B uses the template size. Freestyle
 starts at its base image or snapshot size, then grows dimensions to at least the
 requested tier. Its v5 resize API uses MiB and cannot shrink any dimension, so
 small tiers can receive larger resources and billing follows the actual VM size.
@@ -773,11 +788,37 @@ Browser owns sandbox browsing, home routing, public-IP verification and personal
 
 A provider without credentials has disabled setup controls. After adding credentials in Configuration, choose **Check connection** in Providers. This performs a bounded read-only list request; it creates no sandbox. Only a successful check enables the settings button and enabling that provider. A failed check keeps the controls locked. Changing credentials or Daytona's API URL invalidates the saved check. Existing running machines are not stopped or reconfigured by these UI checks. You can always turn an enabled provider off. Settings reads never contact a vendor.
 
-### Boat auto-stop
+### Boat startup and recovery
 
-BB pauses Boat sandboxes after 15 minutes of inactivity by default. Stop saves disk state; it interrupts running processes. Resume restores the saved disk. Deleting a sandbox removes it.
+Boat can report a [ready VM](https://docs.boat.dev/readiness) before it restores
+the runtime container. A container that keeps a volume open can
+[restart when Boat moves the volume to local disk](https://docs.boat.dev/snapshots/whats-saved).
+The BB runtime keeps its root filesystem there. BB waits for Docker, the
+container, the workspace volume and the main process to use local storage.
+It checks Node and `/proc` before enrollment. A cold start can take several minutes.
+BB allows seven minutes for the container to appear. If it appears late, BB
+allows at least four minutes from its first start for the volume to move to disk.
+Repeated restarts do not reset this deadline.
 
-Boat also has a separate two-hour wall-clock auto-stop. BB checks connected active machines every minute and renews that deadline when fewer than 30 minutes remain, including with Always on enabled. The shared idle policy still stops idle machines through BB so they resume on the next turn. Sleeping machines are never woken by deadline renewal. If the hub is unavailable or renewal fails long enough, Boat's deadline remains a fallback stop. No vendor-specific deadline setting is needed.
+BB polls the initial installer by process ID. It retries transient reads without
+repeating the install. If setup fails and the container start time changed,
+BB retries bootstrap once on the same machine. The Docker daemon inside the
+workspace starts in the background when included in the image. Run
+`bb-sandbox-docker --wait` before a task that needs it.
+
+BB checks active machines each minute. After two minutes offline it checks
+Boat's state and the latest BB connection. On a running VM it asks the enrolled
+daemon to start in place. Recovery backs off for five minutes between attempts.
+A failed lookup or a VM in transition leaves the machine alone. Only a confirmed
+stop lets BB reconcile a disconnected machine as suspended. BB resumes it
+immediately for a starting or active turn, queued work, background work or **Always on**.
+
+BB suspends idle machines after 15 minutes by default. A stop saves disk state
+and can end running processes. The next turn resumes the same workspace.
+Boat also has a two-hour wall-clock deadline. BB renews it within 30 minutes
+of expiry for connected machines and disconnected workers with demand.
+Lease renewal never wakes a machine BB has already suspended. If the hub stays
+offline, Boat's deadline still stops compute. Deleting a machine removes its disk.
 
 **Build image** automatically prepares, saves, verifies and activates a Boat snapshot
 from the shared recipe. `bb sandbox build-image --provider boat` targets only Boat;

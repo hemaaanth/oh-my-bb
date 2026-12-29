@@ -125,3 +125,13 @@ describe("tiered image defaults", () => {
     await fake.harness.dispose();
   });
 });
+
+it("uses the Boat class dimensions for the picker and custom-size minimums", () => {
+  expect(sizeTierResources("M", "box")).toEqual({ cpuCores: 4, memoryBytes: 8 * GIB, diskBytes: 51 * GIB });
+  expect(formatSizeTier("M", "box")).toBe("M · 4 cores · 8 GiB memory · 51 GiB disk");
+  expect(smallestSizeTierCovering({ memoryBytes: 10 * GIB }, "box")).toBe("L");
+  expect(smallestSizeTierCovering({ diskBytes: 40 * GIB }, "box")).toBe("S");
+  expect(smallestSizeTierCovering({ diskBytes: 120 * GIB }, "box")).toBe("XL");
+  expect(smallestSizeTierCovering({ memoryBytes: 40 * GIB }, "box")).toBeNull();
+  expect(formatSizeTier("M", "daytona")).toBe("M · 4 cores · 12 GiB memory · 20 GiB disk");
+});

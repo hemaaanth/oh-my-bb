@@ -7,24 +7,114 @@ import { shQuote } from "./provider/backends/shell-exec.js";
 
 export const BOAT_RUNTIME_CONTAINER = "bb-sandbox-runtime";
 export const BOAT_RUNTIME_ROOT = "/bb-runtime";
-/** Unpause before docker start so restored snapshots do not keep the runtime container paused. */
-export const BOAT_START_RUNTIME_COMMAND = `sudo systemctl start docker; for attempt in $(seq 1 150); do sudo docker unpause ${BOAT_RUNTIME_CONTAINER} >/dev/null 2>&1 || true; sudo docker start ${BOAT_RUNTIME_CONTAINER} >/dev/null 2>&1 && sudo docker exec ${BOAT_RUNTIME_CONTAINER} test -r ${BOAT_RUNTIME_ROOT}/proc/self/stat && exit 0; sleep 2; done; exit 1`;
+const containerWaitSeconds = 7 * 60;
+const volumeWaitSeconds = 4 * 60;
+// Leave time to retrieve the last detached status and any timeout message.
+export const BOAT_RUNTIME_TIMEOUT_SECONDS = containerWaitSeconds + volumeWaitSeconds + 60;
+
+// Boat reports ready before restoring Docker and its containers. Do not
+// recreate a missing container or replace the volume that holds the workspace.
+// Boat starts containers on a temporary layer, then moves their volumes onto
+// local disk. A chroot holds the old mount open, so Boat can restart PID 1.
+// Wait for both mounts to use Docker's disk before putting BB work on them.
+export const BOAT_START_RUNTIME_COMMAND = `
+deadline=$(($(date +%s) + ${containerWaitSeconds}))
+volume_deadline=0
+previous=""
+for attempt in $(seq 1 ${(containerWaitSeconds + volumeWaitSeconds) / 2}); do
+  if ! docker_root=$(sudo timeout 15 docker info --format '{{.DockerRootDir}}' 2>/dev/null); then
+    stage="Docker daemon"
+    if [ "$attempt" = 6 ]; then sudo systemctl start --no-block docker || true; fi
+  else
+    state=$(sudo timeout 15 docker inspect --format '{{.State.Status}}' ${BOAT_RUNTIME_CONTAINER} 2>/dev/null) || state=missing
+    stage="${BOAT_RUNTIME_CONTAINER} ($state)"
+    case "$state" in
+      paused) sudo timeout 15 docker unpause ${BOAT_RUNTIME_CONTAINER} >/dev/null && state=running ;;
+      created|exited) sudo timeout 15 docker start ${BOAT_RUNTIME_CONTAINER} >/dev/null && state=running ;;
+    esac
+    if [ "$state" = running ]; then
+      # A late container still needs time to move to disk. Grant this once.
+      if [ "$volume_deadline" = 0 ]; then
+        volume_deadline=$(($(date +%s) + ${volumeWaitSeconds}))
+        if [ "$volume_deadline" -gt "$deadline" ]; then deadline=$volume_deadline; fi
+      fi
+      stage="workspace volume on local disk"
+      disk=$(sudo timeout 5 stat -Lc %d "$docker_root" 2>/dev/null) || disk=
+      mounts=$(sudo timeout 10 docker exec ${BOAT_RUNTIME_CONTAINER} stat -Lc %d ${BOAT_RUNTIME_ROOT} /proc/1/root 2>/dev/null) || mounts=
+      if [ -n "$disk" ] && [ "$mounts" = "$(printf '%s\\n%s' "$disk" "$disk")" ]; then
+        stage="${BOAT_RUNTIME_CONTAINER} Node and /proc"
+        if sudo timeout 20 docker exec ${BOAT_RUNTIME_CONTAINER} chroot ${BOAT_RUNTIME_ROOT} sh -ec 'test -r /proc/self/stat && node --version'; then
+          sudo timeout 10 docker inspect --format 'BB_RUNTIME_START={{.State.StartedAt}}' ${BOAT_RUNTIME_CONTAINER} && exit 0
+        fi
+      fi
+    fi
+  fi
+  if [ "$stage" != "$previous" ]; then echo "BB_RUNTIME_WAIT=$stage"; previous=$stage; fi
+  [ "$(date +%s)" -lt "$deadline" ] || break
+  sleep 2
+done
+echo "Boat restore timed out waiting for $stage" >&2
+exit 1`;
+export const boatCommandResultSchema = z.object({
+  exitCode: z.number().int().nullish(),
+  signal: z.string().nullish(),
+  timedOut: z.boolean().optional(),
+  oomKilled: z.boolean().optional(),
+  stdoutTruncated: z.boolean().optional(),
+  stderrTruncated: z.boolean().optional(),
+  stdout: z.string(),
+  stderr: z.string(),
+});
+const detachedStatusSchema = boatCommandResultSchema.extend({
+  running: z.boolean(), exitCode: z.number().int().nullable(),
+});
 const sandboxSchema = z.object({ sandbox: z.object({ id: z.string(), state: z.string() }) });
 const journalSchema = z.object({ name: z.string().regex(/^[a-z0-9][a-z0-9-]{0,62}$/), ids: z.array(z.string()), saved: z.boolean(), verified: z.boolean().default(false) });
+
+export class BoatApiError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(`Boat API ${status}: ${message}`);
+  }
+}
 
 /** Never put credentials in command history. Boat's file API carries stdin. */
 export class BoatImageClient {
   constructor(private readonly apiKey: string, readonly signal: AbortSignal) {}
   async request(method: string, path: string, body?: unknown, headers: Record<string, string> = {}): Promise<unknown> {
-    const response = await fetch(`https://boat.dev/api/v1${path}`, {
-      method, signal: AbortSignal.any([this.signal, AbortSignal.timeout(60_000)]),
-      headers: { Authorization: `Bearer ${this.apiKey}`, "Content-Type": "application/json", ...headers },
-      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-    });
-    if (response.status === 404 && method === "GET") return null;
-    const result: unknown = await response.json().catch(() => null);
-    if (!response.ok) throw new Error(`Boat image ${method} ${path}: HTTP ${response.status}`);
-    return result;
+    // A failed poll must not discard a running restore. Never replay a write
+    // on a network failure: Boat may already have accepted it.
+    for (let attempt = 0; ; attempt++) {
+      this.signal.throwIfAborted();
+      const signal = AbortSignal.any([this.signal, AbortSignal.timeout(60_000)]);
+      let response: Response;
+      try {
+        response = await fetch(`https://boat.dev/api/v1${path}`, {
+          method, signal,
+          headers: { Authorization: `Bearer ${this.apiKey}`, "Content-Type": "application/json", ...headers },
+          ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        });
+      } catch (error) {
+        this.signal.throwIfAborted();
+        if (method !== "GET" || attempt >= 3 || !(signal.aborted || error instanceof TypeError)) throw error;
+        await this.wait();
+        continue;
+      }
+      if (response.status === 404 && method === "GET") return null;
+      const result: unknown = await response.json().catch(() => null);
+      this.signal.throwIfAborted();
+      if (response.ok) {
+        // Only a 404 confirms deletion. A truncated poll can arrive after
+        // successful headers and must not look like a missing VM or command.
+        if (method !== "GET" || result !== null) return result;
+        if (attempt >= 3) throw new Error("Boat returned an incomplete response while checking status");
+        await this.wait();
+        continue;
+      }
+      if (method !== "GET" || attempt >= 3 || ![429, 502, 503, 504].includes(response.status)) {
+        throw new BoatApiError(response.status, `${method} ${path}`);
+      }
+      await this.wait();
+    }
   }
   async wait() {
     this.signal.throwIfAborted();
@@ -37,24 +127,33 @@ export class BoatImageClient {
   }
   async ready(id: string) {
     for (;;) {
-      const { sandbox } = sandboxSchema.parse(await this.request("GET", `/sandboxes/${encodeURIComponent(id)}`));
+      const response = await this.request("GET", `/sandboxes/${encodeURIComponent(id)}`);
+      if (response === null) throw new Error(`Boat ${id} disappeared while starting`);
+      const { sandbox } = sandboxSchema.parse(response);
       if (["ready", "idle", "running"].includes(sandbox.state)) return;
-      if (["error", "archived", "stopped"].includes(sandbox.state)) throw new Error(`Boat image machine is ${sandbox.state}`);
+      if (["error", "archived", "stopped"].includes(sandbox.state)) throw new Error(`Boat ${id} is ${sandbox.state}`);
       await this.wait();
     }
   }
-  async command(id: string, command: string): Promise<string> {
+  async runDetached(id: string, command: string, onProgress?: (stdout: string) => void) {
     const path = `/sandboxes/${encodeURIComponent(id)}/commands`;
     const started = z.object({ processId: z.number().int() }).parse(await this.request("POST", path, { command, detached: true }));
     for (;;) {
-      const status = z.object({ running: z.boolean(), exitCode: z.number().nullable(), stdout: z.string(), stderr: z.string() })
-        .parse(await this.request("GET", `${path}/${started.processId}`));
-      if (!status.running) {
-        if (status.exitCode !== 0) throw new Error(`Boat image command failed (${status.exitCode}): ${status.stderr.slice(-2000)}${status.stdout.slice(-2000)}`);
-        return status.stdout;
-      }
+      const result = await this.request("GET", `${path}/${started.processId}`);
+      if (result === null) throw new Error("Boat lost the detached command during startup");
+      const status = detachedStatusSchema.parse(result);
+      if (!status.running) return status;
+      onProgress?.(status.stdout);
       await this.wait();
     }
+  }
+  async command(id: string, command: string, onProgress?: (stdout: string) => void): Promise<string> {
+    const status = await this.runDetached(id, command, onProgress);
+    if (status.exitCode !== 0) {
+      const reason = status.oomKilled ? "out of memory" : status.signal ?? `exit ${status.exitCode ?? "unknown"}`;
+      throw new Error(`Boat command failed (${reason}): ${status.stderr.slice(-2000)}${status.stdout.slice(-2000)}`);
+    }
+    return status.stdout;
   }
   async upload(id: string, path: string, content: string) {
     await this.request("PUT", `/sandboxes/${encodeURIComponent(id)}/files`, { path, content: Buffer.from(content).toString("base64"), encoding: "base64" });
@@ -149,7 +248,8 @@ export async function registerBoatImage(input: {
     await client.command(source, `sudo docker tag ${shQuote(input.pinnedReference)} bb-sandbox-runtime:prepared && sudo docker volume create bb-sandbox-root && sudo docker create --name bb-runtime-seed bb-sandbox-runtime:prepared`);
     const copy = `sudo docker export bb-runtime-seed | sudo docker run --rm -i --user 0 --entrypoint tar -v bb-sandbox-root:${BOAT_RUNTIME_ROOT} bb-sandbox-runtime:prepared -xpf - -C ${BOAT_RUNTIME_ROOT}`;
     await client.command(source, `bash -o pipefail -c ${shQuote(copy)} && sudo docker rm -v bb-runtime-seed`);
-    // Boat recreates containers; only named volumes retain their writable data.
+    // Keep automatic volume migration enabled. The temporary layer cannot
+    // back nested Docker's overlay2 driver. Readiness waits for the migration.
     const boot = `mount -t proc proc ${BOAT_RUNTIME_ROOT}/proc; mount --rbind /sys ${BOAT_RUNTIME_ROOT}/sys; mount --rbind /dev ${BOAT_RUNTIME_ROOT}/dev; for file in resolv.conf hosts hostname; do rm -f ${BOAT_RUNTIME_ROOT}/etc/$file; touch ${BOAT_RUNTIME_ROOT}/etc/$file; mount --bind /etc/$file ${BOAT_RUNTIME_ROOT}/etc/$file; done; exec chroot ${BOAT_RUNTIME_ROOT} /bin/sh -c 'exec sleep infinity'`;
     await client.command(source, `sudo docker run -d --name ${BOAT_RUNTIME_CONTAINER} --restart always --user 0 -e IS_SANDBOX=1 --privileged -v bb-sandbox-root:${BOAT_RUNTIME_ROOT} --tmpfs ${BOAT_RUNTIME_ROOT}/run:mode=755 --tmpfs ${BOAT_RUNTIME_ROOT}/tmp:mode=1777 --entrypoint /bin/sh bb-sandbox-runtime:prepared -ec ${shQuote(boot)}`);
     await client.command(source, runtime("test -r /proc/self/stat"));

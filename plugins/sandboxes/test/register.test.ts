@@ -59,7 +59,7 @@ function setup(runtimeError?: Error) {
     prepareMachine,
   });
   const context = {
-    report: { log: vi.fn() } as unknown as PluginMachineProviderProgress,
+    report: { log: vi.fn(), step: vi.fn() } as unknown as PluginMachineProviderProgress,
     signal: new AbortController().signal,
   };
   return { bb, backend, machine, calls, context };
@@ -142,4 +142,43 @@ it("fails before allocation or resume when the required model runtime is unavail
   expect(backend.create).not.toHaveBeenCalled();
   await expect(machine.resume({ ...context, hostId: "host_1", resource: { id: "vm_1", key: "fixture" } })).rejects.toThrow("Model Gateway is required");
   expect(backend.resume).not.toHaveBeenCalled();
+});
+
+it.each(["restarted", "unchanged", "unknown", "twice"])("only retries bootstrap on the same machine after a confirmed restart (%s)", async scenario => {
+  const { machine, context, bb, backend } = setup();
+  const ready = await backend.create({ ...context, key: "thr_created", inputs: {}, attempt: 1, checkpoint: vi.fn() });
+  const bootstrapInterrupted = vi.fn(async () => {
+    if (scenario === "unknown") throw new Error("cannot inspect");
+    return scenario !== "unchanged";
+  });
+  const create = vi.fn(async () => ({ ...ready, bootstrapInterrupted }));
+  backend.create = create;
+  const bootstrap = vi.mocked(bb.experimental_machines.bootstrap);
+  bootstrap.mockRejectedValueOnce(new Error("installer stopped"));
+  if (scenario === "twice") bootstrap.mockRejectedValueOnce(new Error("second failure"));
+  const result = await machine.create({ ...context, key: "thr_created", inputs: {} });
+  expect(create).toHaveBeenCalledOnce();
+  expect(bootstrapInterrupted).toHaveBeenCalledOnce();
+  expect(bootstrap).toHaveBeenCalledTimes(scenario === "restarted" || scenario === "twice" ? 2 : 1);
+  if (scenario === "restarted") {
+    expect(result).toMatchObject({ status: "created" });
+    expect(bootstrap.mock.calls[0][0].executor).toBe(bootstrap.mock.calls[1][0].executor);
+  } else {
+    expect(result).toEqual({ status: "failed", message: scenario === "twice" ? "second failure" : "installer stopped" });
+  }
+});
+
+it("does not attempt startup recovery after cancellation", async () => {
+  const { machine, context, bb, backend } = setup();
+  const controller = new AbortController();
+  const ready = await backend.create({ ...context, key: "thr_created", inputs: {}, attempt: 1, checkpoint: vi.fn() });
+  const bootstrapInterrupted = vi.fn(async () => true);
+  backend.create = vi.fn(async () => ({ ...ready, bootstrapInterrupted }));
+  vi.mocked(bb.experimental_machines.bootstrap).mockImplementationOnce(async () => {
+    controller.abort(new Error("cancelled"));
+    throw new Error("installation stopped");
+  });
+  await expect(machine.create({ ...context, key: "thr_created", inputs: {}, signal: controller.signal })).rejects.toThrow("cancelled");
+  expect(bootstrapInterrupted).not.toHaveBeenCalled();
+  expect(bb.experimental_machines.bootstrap).toHaveBeenCalledOnce();
 });

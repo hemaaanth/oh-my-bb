@@ -25,7 +25,7 @@ import type { PluginMachineProviderResource } from "@get-bb/plugin-sdk/machine-p
 import { createDaytonaMachineBackend } from "./provider/backends/daytona.js";
 import { createModalMachineBackend } from "./provider/backends/modal.js";
 import { createFreestyleMachineBackend } from "./provider/backends/freestyle.js";
-import { createBoxMachineBackend } from "./provider/backends/box.js";
+import { createBoxMachineBackend, startBoatDocker } from "./provider/backends/box.js";
 import { createE2bMachineBackend } from "./provider/backends/e2b.js";
 import { registerNativeProjectEnvironmentSync } from "./provider/project-env.js";
 import { cleanupBoatImageBuilds } from "./boat-image.js";
@@ -357,6 +357,9 @@ export default async function plugin(bb: BbPluginApi) {
       tier: SandboxSizeTier | undefined,
       regionId: string | null,
     ) => {
+      if (provider === "box" && tier === undefined && smallestSizeTierCovering(resources, provider) === null) {
+        throw new Error("No Boat machine class can supply the requested resources");
+      }
       if (provider !== "daytona") return;
       if (tier === undefined) {
         await validateDaytonaSizeRequest(resources);
@@ -433,11 +436,9 @@ export default async function plugin(bb: BbPluginApi) {
     ): Promise<Record<string, unknown>> => {
       try {
         const thread = await bb.sdk.threads.get({ threadId: key });
-        if (thread.environmentId === null) return {};
-        const environment = await bb.sdk.environments.get({
-          environmentId: thread.environmentId,
-        });
-        const profile = store.getSizeProfile(environment.projectId, provider);
+        // A new thread has a project before its checkout environment exists.
+        if (!thread.projectId) return {};
+        const profile = store.getSizeProfile(thread.projectId, provider);
         if (profile === null) return {};
         const tier =
           profile.tier ??
@@ -449,7 +450,7 @@ export default async function plugin(bb: BbPluginApi) {
             ...(profile.diskBytes !== null
               ? { diskBytes: profile.diskBytes }
               : {}),
-          });
+          }, provider);
         return tier === null ? {} : { size: tier };
       } catch {
         return {};
@@ -536,13 +537,7 @@ export default async function plugin(bb: BbPluginApi) {
           throw new Error(`Managed model setup failed after native connection on ${input.hostId}. Machine and data are retained; reconcile its native lifecycle state before retrying setup/resume. ${error instanceof Error ? error.message : String(error)}`);
         }
         const managedBoat = provider === "box" && z.object({ runtimeContainer: z.literal(true) }).safeParse(await bb.experimental_machines.getResource(input.hostId)).success;
-        if (managedBoat) {
-          const docker = await input.executor.exec({
-            command: ["sh", "-ec", ". /usr/local/lib/bb-sandbox/image-tools.sh; if bb_image_has docker; then bb-sandbox-docker --wait; fi"],
-            stdin: "", signal: input.signal, timeoutMs: 120_000, onOutput: message => input.report.log(message),
-          });
-          if (docker.exitCode !== 0) throw new Error("The selected Docker runtime could not start in the prepared machine");
-        }
+        if (managedBoat) await startBoatDocker(input);
         if (!supportsTrustedBrowserProvisioning(provider, managedBoat)) {
           bb.log.warn("Sandbox Browser provisioning unavailable on Boat: secure input transport required");
           input.report.log("Browser provisioning is unavailable on Boat until secure identity delivery is supported; no Browser identity was sent.\n");
@@ -610,7 +605,7 @@ export default async function plugin(bb: BbPluginApi) {
       registerSandboxBackend(bb, backend, optionsFor("freestyle"));
     }
     if (config.box !== null) {
-      const backend = createBoxMachineBackend(config.box);
+      const backend = createBoxMachineBackend(config.box, () => config.defaultSizeTier);
       legacyBackends.set("box", backend);
       runBackends.set("box", backend);
       leaseBackends.set(backend.definition.id, backend);
@@ -622,7 +617,7 @@ export default async function plugin(bb: BbPluginApi) {
       runBackends.set("e2b", backend);
       registerSandboxBackend(bb, backend, optionsFor("e2b"));
     }
-    registerNativeLeaseRenewal(bb, leaseBackends);
+    registerNativeLeaseRenewal(bb, leaseBackends, hostId => store.isAlwaysOn(hostId));
     let reconfigureChain = Promise.resolve();
     const pendingArtifacts: Partial<Record<SandboxProvider, string>> = {};
     const reconfigure = (activated?: {

@@ -1,10 +1,12 @@
 /**
  * Boat REST backend. Persisted Box provider/resource IDs remain unchanged.
  * Core installs the daemon over the executor; command status uses an exit marker.
- * Allocation-key lookup is not implemented, so uncertain cleanup stays retained.
  */
 import { randomUUID } from "node:crypto";
-import { BOAT_RUNTIME_CONTAINER, BOAT_RUNTIME_ROOT, BOAT_START_RUNTIME_COMMAND, BoatImageClient } from "../../boat-image.js";
+import {
+  BOAT_RUNTIME_CONTAINER, BOAT_RUNTIME_ROOT, BOAT_RUNTIME_TIMEOUT_SECONDS, BOAT_START_RUNTIME_COMMAND,
+  BoatApiError, BoatImageClient, boatCommandResultSchema,
+} from "../../boat-image.js";
 import { z } from "zod";
 import type {
   MachineExecutor,
@@ -16,16 +18,18 @@ import {
   DEFAULT_SANDBOX_SIZE_TIER,
   isSandboxSizeTier,
   sandboxSizeTierValues,
-  sizeTierResources,
+  boatSizes,
+  boatDefaultTier,
+  boatMachineClasses,
   type SandboxSizeTier,
 } from "../../size-tiers.js";
-import type { SandboxBackend } from "../sandbox-backend.js";
+import type { SandboxBackend, SandboxOperationContext, SandboxResourceContext } from "../sandbox-backend.js";
 import { shQuote, toShellCommand } from "./shell-exec.js";
 
 const BASE_URL = "https://boat.dev/api/v1";
 // Boat TTL is wall-clock, not idle time. BB handles idle suspension separately.
 const AUTO_STOP_SECONDS = 2 * 60 * 60;
-const RC_MARKER = "__BBRC__";
+const RC_MARKER = /__BBRC__(\d{1,3})\s*$/u;
 
 // Boat restores files and recreates processes. Never let a saved PID identify
 // an unrelated process (or a zombie) when core runs machine setup again.
@@ -48,17 +52,12 @@ if (fs.existsSync("/root/.bb-machines")) for (const entry of fs.readdirSync("/ro
 }`;
 
 type BoxConfig = NonNullable<SandboxRuntimeConfig["box"]>;
-type BoxMachineClass = BoxConfig["machineClass"];
 
 const boxEnvelopeSchema = z.object({
   sandbox: z.object({ id: z.string(), state: z.string(), archiveAfter: z.string().nullable().optional() }),
 });
-const commandSchema = z.object({
-  success: z.boolean(),
-  stdout: z.string(),
-  stderr: z.string(),
-});
-
+const commandSchema = boatCommandResultSchema.extend({ success: z.boolean() });
+const MAX_STDIN_BYTES = 5 * 1024 ** 2;
 const boxInputsSchema = z
   .object({ size: z.enum(sandboxSizeTierValues).optional() })
   .strict();
@@ -69,22 +68,32 @@ const boxResourceSchema = z.object({
   key: z.string(),
   providerSandboxId: z.string(),
   name: z.string(),
-  machineClass: z.enum(["small", "default", "large"]),
+  machineClass: z.enum(boatMachineClasses),
   environment: z.string(),
   sizeTier: z.enum(sandboxSizeTierValues),
   runtimeContainer: z.boolean().optional(),
 });
 export type BoxResource = z.infer<typeof boxResourceSchema>;
 
-function machineClassForTier(tier: SandboxSizeTier): BoxMachineClass {
-  const { cpuCores } = sizeTierResources(tier);
-  if (cpuCores <= 2) return "small";
-  if (cpuCores <= 4) return "default";
-  return "large";
+/** The inner daemon is optional. The outer container already runs the BB host. */
+export async function startBoatDocker({ executor, signal, report }: SandboxOperationContext & { executor: MachineExecutor }) {
+  signal.throwIfAborted();
+  try {
+    const result = await executor.exec({
+      command: ["sh", "-ec", ". /usr/local/lib/bb-sandbox/image-tools.sh; if bb_image_has docker; then bb-sandbox-docker; fi"],
+      stdin: "", signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
+      timeoutMs: 15_000, onOutput: message => report.log(message),
+    });
+    if (result.exitCode === 0) return;
+  } catch {
+    signal.throwIfAborted();
+  }
+  report.log("Optional Docker startup failed. Run bb-sandbox-docker --wait if this task needs Docker.\n");
 }
 
 export function createBoxMachineBackend(
   config: BoxConfig,
+  defaultTier: () => SandboxSizeTier = () => DEFAULT_SANDBOX_SIZE_TIER,
 ): SandboxBackend<BoxInputs, BoxResource> {
   const request = async (
     path: string,
@@ -104,11 +113,10 @@ export function createBoxMachineBackend(
     const body: unknown = await response.json().catch(() => null);
     if (!response.ok) {
       const detail = z.object({ message: z.string().optional() }).safeParse(body);
-      throw new Error(
-        `Boat API ${response.status}: ${
-          detail.success ? detail.data.message ?? response.statusText : response.statusText
-        }`,
-      );
+      // A file or command error may echo private input. Keep its status only.
+      const sensitive = /\/(commands|files)(?:\?|$)/u.test(path);
+      throw new BoatApiError(response.status,
+        !sensitive && detail.success ? detail.data.message ?? response.statusText : response.statusText);
     }
     return body;
   };
@@ -116,69 +124,144 @@ export function createBoxMachineBackend(
   const resolveTier = (inputs: BoxInputs): SandboxSizeTier =>
     inputs.size !== undefined && isSandboxSizeTier(inputs.size)
       ? inputs.size
-      : DEFAULT_SANDBOX_SIZE_TIER;
+      : boatDefaultTier(config.machineClass, defaultTier());
 
   const executorFor = (boxId: string, managed = false): MachineExecutor => ({
     async exec(request_) {
       request_.signal.throwIfAborted();
-      const inputPath = `/tmp/bb-stdin-${randomUUID()}`;
-      if (managed && request_.stdin.length > 0) {
-        await request(`/sandboxes/${encodeURIComponent(boxId)}/files`, { method: "PUT", signal: request_.signal,
-          body: JSON.stringify({ path: inputPath, content: Buffer.from(request_.stdin).toString("base64"), encoding: "base64" }) });
-      }
-      const argv = managed ? ["sudo", "docker", "exec", "-i", "-e", "IS_SANDBOX=1", BOAT_RUNTIME_CONTAINER, "chroot", BOAT_RUNTIME_ROOT, ...request_.command] : request_.command;
-      const shell = toShellCommand(argv, managed ? "" : request_.stdin);
+      if (Buffer.byteLength(request_.stdin) > MAX_STDIN_BYTES) throw new Error("Boat stdin exceeds the 5 MiB file limit");
+      const inputPath = request_.stdin ? `/tmp/bb-stdin-${randomUUID()}` : null;
+      const path = `/sandboxes/${encodeURIComponent(boxId)}`;
+      const timeoutSeconds = Math.min(600, Math.max(1, Math.ceil(request_.timeoutMs / 1000)));
+      // BB's first installation downloads and unpacks a full npm build. Poll the
+      // same process across transient network failures. Detached jobs need their
+      // own deadline; keep ordinary commands on Boat's synchronous executor.
+      const install = managed && request_.command.includes("bb-machine-install");
+      const argv = managed ? [
+        "sudo", "docker", "exec", "-i", "-e", "IS_SANDBOX=1", BOAT_RUNTIME_CONTAINER, "chroot", BOAT_RUNTIME_ROOT,
+        ...(install ? ["timeout", "-k", "10", String(timeoutSeconds)] : []), ...request_.command,
+      ] : request_.command;
+      const shell = toShellCommand(argv, "");
       const unpause = managed ? `sudo docker unpause ${BOAT_RUNTIME_CONTAINER} >/dev/null 2>&1 || true; ` : "";
-      const invocation = managed && request_.stdin.length > 0
-        ? `${unpause}chmod 600 ${inputPath}; ${shell} <${inputPath}; rc=$?; rm -f ${inputPath}; (exit $rc)` : `${unpause}${shell}`;
-      const command = `${invocation}; printf '${RC_MARKER}%s' "$?"`;
-      const result = commandSchema.parse(
-        await request(`/sandboxes/${encodeURIComponent(boxId)}/commands`, {
-          method: "POST", signal: request_.signal,
-          body: JSON.stringify({
-            command,
-            timeoutSeconds: Math.min(600, Math.max(1, Math.ceil(request_.timeoutMs / 1000))),
-            detached: false,
-          }),
-        }).catch(async error => {
-          if (managed && request_.stdin.length > 0) {
-            await request(`/sandboxes/${encodeURIComponent(boxId)}/commands`, { method: "POST", signal: AbortSignal.timeout(15_000),
-              body: JSON.stringify({ command: `rm -f ${inputPath}`, timeoutSeconds: 10, detached: false }) }).catch(() => {});
-          }
-          throw error;
-        }),
-      );
-      let stdout = result.stdout;
-      let exitCode = result.success ? 0 : 1;
-      const markerAt = stdout.lastIndexOf(RC_MARKER);
-      if (markerAt >= 0) {
-        const parsed = Number.parseInt(
-          stdout.slice(markerAt + RC_MARKER.length),
-          10,
-        );
-        if (Number.isFinite(parsed)) exitCode = parsed;
-        stdout = stdout.slice(0, markerAt);
+      // Open stdin, then unlink it before invoking any long-running command.
+      const invocation = inputPath
+        ? `chmod 600 ${inputPath} && exec 3<${inputPath} && rm -f ${inputPath} || exit 1; ${shell} <&3 3<&-`
+        : shell;
+      const command = `${unpause}${invocation}; printf '__BBRC__%s' "$?"`;
+      let result: z.infer<typeof commandSchema>;
+      let marker: RegExpExecArray | null = null;
+      try {
+        if (inputPath) {
+          const uploaded = await request(`${path}/files`, {
+            method: "PUT", signal: request_.signal,
+            body: JSON.stringify({ path: inputPath, content: Buffer.from(request_.stdin).toString("base64"), encoding: "base64" }),
+          });
+          if (uploaded === null) throw new Error("Boat could not deliver command input");
+        }
+        if (install) {
+          const signal = AbortSignal.any([request_.signal, AbortSignal.timeout((timeoutSeconds + 30) * 1000)]);
+          const status = await new BoatImageClient(config.apiKey, signal).runDetached(boxId, command);
+          result = { ...status, success: status.exitCode === 0 };
+        } else {
+          result = commandSchema.parse(await request(`${path}/commands`, {
+            method: "POST", signal: request_.signal,
+            body: JSON.stringify({ command, timeoutSeconds, detached: false }),
+          }));
+        }
+        marker = RC_MARKER.exec(result.stdout);
+      } catch (error) {
+        request_.signal.throwIfAborted();
+        if (!install) throw error;
+        // Core discards thrown executor messages. Only forward the HTTP status,
+        // never the command, credentials or vendor response body.
+        const reason = error instanceof BoatApiError ? `HTTP ${error.status}` :
+          error instanceof Error && error.name === "TimeoutError" ? "timed out" : "transport error";
+        request_.onOutput(`Boat installer failed (${reason}).\n`);
+        return { exitCode: 1 };
+      } finally {
+        if (inputPath && !marker) {
+          await request(`${path}/files?path=${encodeURIComponent(inputPath)}`, {
+            method: "DELETE", signal: AbortSignal.timeout(15_000),
+          }).catch(() => request_.onOutput("Boat could not confirm temporary input cleanup.\n"));
+        }
       }
-      const output = `${stdout}${result.stderr}`;
-      if (output.length > 0) request_.onOutput(output);
+      const output = (marker ? result.stdout.slice(0, marker.index) : result.stdout) + result.stderr;
+      if (output) request_.onOutput(output);
+      const timedOut = result.timedOut || (install && marker?.[1] === "124");
+      const interrupted = !result.success || result.oomKilled || timedOut || result.signal || result.exitCode || (install && !marker);
+      const exitCode = interrupted
+        ? result.exitCode || (timedOut ? 124 : result.oomKilled ? 137 : 1)
+        : marker ? Number(marker[1]) : 0;
+      if (interrupted || (install && exitCode !== 0)) {
+        // BB bootstrap keeps the output tail but discards thrown executor errors.
+        const reasons = [
+          result.oomKilled && "out of memory",
+          timedOut && "timed out",
+          install && !marker && "installer did not report an exit code",
+          result.signal && /^SIG[A-Z0-9]+$/u.test(result.signal) && result.signal,
+          (result.stdoutTruncated || result.stderrTruncated) && "output truncated",
+          `exit ${exitCode}`,
+        ].filter(Boolean);
+        request_.onOutput(`\nBoat command failed (${reasons.join(", ")}).\n`);
+      }
       return { exitCode };
     },
   });
 
-  const waitUntilRunning = async (boxId: string): Promise<void> => {
-    const deadline = Date.now() + 2 * 60_000;
-    while (Date.now() < deadline) {
-      const body = await request(`/sandboxes/${encodeURIComponent(boxId)}`);
-      if (body === null) throw new Error(`Boat ${boxId} disappeared while starting`);
-      const state = boxEnvelopeSchema.parse(body).sandbox.state;
-      if (state === "ready" || state === "idle" || state === "running") return;
-      if (state === "error") throw new Error(`Boat ${boxId} failed while starting`);
-      await new Promise<void>((resolve) => setTimeout(resolve, 1_000));
+  const waitForRuntime = async (resource: BoxResource, context: SandboxOperationContext) => {
+    const id = resource.providerSandboxId;
+    const wait = async <T>(stage: string, seconds: number, run: (client: BoatImageClient) => Promise<T>) => {
+      context.report.step(stage);
+      const timeout = AbortSignal.timeout(seconds * 1000);
+      try {
+        return await run(new BoatImageClient(config.apiKey, AbortSignal.any([context.signal, timeout])));
+      } catch (error) {
+        context.signal.throwIfAborted();
+        if (timeout.aborted) throw new Error(`${stage} timed out after ${seconds} seconds`);
+        throw error;
+      }
+    };
+    await wait("Waiting for the Boat machine", 180, client => client.ready(id));
+    if (!resource.runtimeContainer) return null;
+    let previous: string | undefined;
+    const output = await wait("Restoring the Boat runtime container", BOAT_RUNTIME_TIMEOUT_SECONDS, client =>
+      client.command(id, BOAT_START_RUNTIME_COMMAND, stdout => {
+        const stage = stdout.match(/^BB_RUNTIME_WAIT=([a-zA-Z0-9 ()/.-]+)$/gmu)?.at(-1)?.split("=")[1];
+        if (stage && stage !== previous) {
+          previous = stage;
+          context.report.step(`Waiting for Boat to restore ${stage}`);
+        }
+      }));
+    return /^BB_RUNTIME_START=([0-9T:.Z-]+)$/mu.exec(output)?.[1] ?? null;
+  };
+
+  // Retry a failed bootstrap only if Docker confirms a new start time.
+  const openMachine = (resource: BoxResource, context: SandboxOperationContext, startedAt: string | null) => ({
+    resource, executor: executorFor(resource.providerSandboxId, resource.runtimeContainer),
+    ...(startedAt ? { bootstrapInterrupted: async () => {
+      const current = await waitForRuntime(resource, context);
+      return current !== null && current !== startedAt;
+    } } : {}),
+  });
+
+  const openEnrolledMachine = async (context: SandboxResourceContext<BoxResource>) => {
+    const { resource } = context;
+    const startedAt = await waitForRuntime(resource, context);
+    if (resource.runtimeContainer) {
+      const client = new BoatImageClient(config.apiKey, AbortSignal.any([context.signal, AbortSignal.timeout(30_000)]));
+      await client.command(resource.providerSandboxId,
+        `sudo docker exec ${BOAT_RUNTIME_CONTAINER} chroot ${BOAT_RUNTIME_ROOT} node -e ${shQuote(clearStaleDaemonPids)}`);
     }
-    throw new Error(`Boat ${boxId} did not become ready within 2 minutes`);
+    return { key: resource.key, runtimeStartedAt: startedAt ? Date.parse(startedAt) : undefined, ...openMachine(resource, context, startedAt) };
   };
 
   return {
+    async reconnect(context) {
+      const { key, executor, runtimeStartedAt } = await openEnrolledMachine(context);
+      const restarted = runtimeStartedAt !== undefined && runtimeStartedAt > context.lastSeenAt;
+      if (restarted) await startBoatDocker({ ...context, executor });
+      return { key, executor, restarted };
+    },
     definition: {
       id: "sandbox-box",
       displayName: "Boat Sandbox",
@@ -211,11 +294,11 @@ export function createBoxMachineBackend(
     },
     async create(context) {
       const tier = resolveTier(context.inputs);
-      const machineClass = machineClassForTier(tier);
+      const { machineClass } = boatSizes[tier];
       context.report.step(`Creating the Boat sandbox (${tier})`);
       const created = boxEnvelopeSchema.parse(
         await request("/sandboxes", {
-          method: "POST",
+          method: "POST", signal: context.signal,
           body: JSON.stringify({
             ...(config.snapshotId ? { from: config.snapshotId } : {}),
             type: machineClass,
@@ -236,11 +319,8 @@ export function createBoxMachineBackend(
         ...(config.runtimeContainer ? { runtimeContainer: true } : {}),
       };
       await context.checkpoint(resource);
-      if (resource.runtimeContainer) {
-        await waitUntilRunning(created.sandbox.id);
-        await new BoatImageClient(config.apiKey, AbortSignal.any([context.signal, AbortSignal.timeout(330_000)])).command(created.sandbox.id, BOAT_START_RUNTIME_COMMAND);
-      }
-      return { resource, executor: executorFor(created.sandbox.id, resource.runtimeContainer) };
+      const startedAt = resource.runtimeContainer ? await waitForRuntime(resource, context) : null;
+      return openMachine(resource, context, startedAt);
     },
     async reconcileCleanup(context) {
       const targetName = `bb-${context.key}`;
@@ -269,14 +349,17 @@ export function createBoxMachineBackend(
       const body = await request(path, { signal: context.signal });
       if (body === null) return;
       const { sandbox } = boxEnvelopeSchema.parse(body);
+      if (sandbox.state === "stopped" || sandbox.state === "archived") return "stopped";
       if (!["ready", "idle", "running"].includes(sandbox.state)) return;
+      if (context.extend === false) return "running";
       const deadline = Date.parse(sandbox.archiveAfter ?? "");
       if (!Number.isFinite(deadline)) throw new Error("Boat did not report a valid auto-stop deadline");
-      if (deadline - Date.now() > 30 * 60_000) return;
+      if (deadline - Date.now() > 30 * 60_000) return "running";
       await request(path, {
         method: "PATCH", signal: context.signal,
         body: JSON.stringify({ ttlSeconds: AUTO_STOP_SECONDS }),
       });
+      return "running";
     },
     async suspend(context) {
       context.report.step("Stopping the Boat sandbox");
@@ -297,20 +380,20 @@ export function createBoxMachineBackend(
     },
     async resume(context) {
       context.report.step("Restoring the Boat sandbox");
-      await request(
-        `/sandboxes/${encodeURIComponent(context.resource.providerSandboxId)}/resume`,
-        { method: "POST", body: JSON.stringify({ ttlSeconds: AUTO_STOP_SECONDS }) },
-      );
-      await waitUntilRunning(context.resource.providerSandboxId);
-      if (context.resource.runtimeContainer) {
-        await new BoatImageClient(config.apiKey, AbortSignal.any([context.signal, AbortSignal.timeout(330_000)])).command(context.resource.providerSandboxId, BOAT_START_RUNTIME_COMMAND);
-        await new BoatImageClient(config.apiKey, AbortSignal.any([context.signal, AbortSignal.timeout(30_000)])).command(context.resource.providerSandboxId,
-          `sudo docker exec ${BOAT_RUNTIME_CONTAINER} chroot ${BOAT_RUNTIME_ROOT} node -e ${shQuote(clearStaleDaemonPids)}`);
+      const path = `/sandboxes/${encodeURIComponent(context.resource.providerSandboxId)}`;
+      try {
+        await request(`${path}/resume`, {
+          method: "POST", signal: context.signal, body: JSON.stringify({ ttlSeconds: AUTO_STOP_SECONDS }),
+        });
+      } catch (error) {
+        context.signal.throwIfAborted();
+        if (!(error instanceof TypeError || (error instanceof BoatApiError && [409, 502, 503, 504].includes(error.status)))) throw error;
+        // A lost acknowledgement can leave a VM already starting. Observe it
+        // before retrying the transition or declaring the resume failed.
+        const current = boxEnvelopeSchema.safeParse(await request(path, { signal: context.signal }).catch(() => null));
+        if (!current.success || !["starting", "resuming", "ready", "running", "idle"].includes(current.data.sandbox.state)) throw error;
       }
-      return {
-        resource: context.resource,
-        executor: executorFor(context.resource.providerSandboxId, context.resource.runtimeContainer),
-      };
+      return openEnrolledMachine(context);
     },
     async remove(context) {
       await request(

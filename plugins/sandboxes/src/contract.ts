@@ -19,7 +19,7 @@ import {
   sandboxSizeProfileSourceValues,
   sandboxStatusValues,
 } from "./store.js";
-import { sandboxSizeTierValues } from "./size-tiers.js";
+import { boatMachineClasses, sandboxSizeTierValues } from "./size-tiers.js";
 import { sandboxSizingStateValues } from "./resource-sizing.js";
 
 const authSelectionSchema = z.object({
@@ -491,7 +491,7 @@ export const sandboxRpcContract = defineRpcContract({
         provider: z.literal("box"),
         snapshotId: z.string().max(500).optional(),
         apiKey: z.string().max(10_000).optional(),
-        machineClass: z.enum(["small", "default", "large"]),
+        machineClass: z.enum(boatMachineClasses),
         environment: z.string().min(1).max(500),
       }),
       z.object({

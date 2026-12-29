@@ -82,6 +82,13 @@ export interface SandboxBackendDefinition<Inputs> {
   inputs: StandardSchemaV1<unknown, Inputs>;
 }
 
+export interface SandboxMachine<Resource> {
+  resource: Resource;
+  executor: MachineExecutor;
+  /** Only true with evidence the runtime restarted during a failed bootstrap. */
+  bootstrapInterrupted?(): Promise<boolean>;
+}
+
 /**
  * Vendor infrastructure only. BB core owns durable launches, retries and
  * retirement; see {@link registerSandboxBackend}.
@@ -100,7 +107,7 @@ export interface SandboxBackend<
   /** Allocate the VM and return an executor core bootstraps the daemon over. */
   create(
     context: SandboxCreateContext<Inputs, Resource>,
-  ): Promise<{ resource: Resource; executor: MachineExecutor }>;
+  ): Promise<SandboxMachine<Resource>>;
   /** Reconcile/remove an uncertain allocation by key without bootstrapping. */
   reconcileCleanup(
     context: SandboxOperationContext & { key: string },
@@ -114,9 +121,13 @@ export interface SandboxBackend<
   /** Restore compute and return a fresh executor for re-bootstrap. */
   resume?(
     context: SandboxLifecycleContext<Resource>,
-  ): Promise<{ resource: Resource; executor: MachineExecutor }>;
-  /** Extend a provider deadline without starting or resuming the machine. */
-  renewLease?(context: SandboxResourceContext<Resource>): Promise<void>;
+  ): Promise<SandboxMachine<Resource>>;
+  /** Only an explicit provider stop permits BB to reconcile a disconnected host. */
+  renewLease?(context: SandboxResourceContext<Resource> & { extend?: boolean }): Promise<"running" | "stopped" | void>;
+  /** Recover an already enrolled daemon in place. This must never resume a stopped VM. */
+  reconnect?(
+    context: SandboxResourceContext<Resource> & { lastSeenAt: number },
+  ): Promise<{ key: string; executor: MachineExecutor; restarted?: boolean }>;
   /** Terminate the VM and delete its durable artifacts. */
   remove(context: SandboxResourceContext<Resource>): Promise<void>;
   /**

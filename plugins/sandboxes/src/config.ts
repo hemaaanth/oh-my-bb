@@ -3,6 +3,8 @@ import type { SandboxProvider } from "./backend.js";
 import type { DaytonaSandboxClass } from "./daytona-capacity.js";
 import {
   DEFAULT_SANDBOX_SIZE_TIER,
+  boatMachineClasses,
+  type BoatMachineClass,
   isSandboxSizeTier,
   sandboxSizeTierValues,
   type SandboxSizeTier,
@@ -226,7 +228,7 @@ export interface SandboxRuntimeConfig {
   e2b: { apiKey: string; template: string } | null;
   box: {
     apiKey: string;
-    machineClass: "small" | "default" | "large";
+    machineClass: BoatMachineClass;
     environment: string;
     snapshotId?: string;
     runtimeContainer?: boolean;
@@ -362,10 +364,7 @@ export function loadSandboxRuntimeConfig(
         ? null
         : {
             apiKey: boxApiKey,
-            machineClass:
-              settings.boxMachineClass === "small" || settings.boxMachineClass === "large"
-                ? settings.boxMachineClass
-                : "default",
+            machineClass: boatMachineClasses.find(value => value === settings.boxMachineClass) ?? "default",
             environment: first(settings.boxEnvironment) ?? "base",
             snapshotId: first(artifacts.box, settings.boxSnapshotId),
             runtimeContainer: Boolean(artifacts.box),

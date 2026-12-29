@@ -145,7 +145,7 @@ describe("native idle suspend reconciliation", () => {
     await fake.harness.dispose();
   });
 
-  it("does not suspend a shared host while any thread is active", async () => {
+  it.each(["active", "waiting"])("does not suspend a shared host with %s work", async work => {
     vi.useFakeTimers();
     const suspend = vi.fn(async () => ({ id: "host_1" }));
     const threads = [
@@ -162,7 +162,8 @@ describe("native idle suspend reconciliation", () => {
         environmentId: "environment_2",
         environmentHostId: "host_1",
         archivedAt: null,
-        status: "active",
+        status: work === "active" ? "active" : "idle",
+        queuedWork: work === "waiting" ? "waiting" : "none",
         updatedAt: Date.now(),
       },
     ];

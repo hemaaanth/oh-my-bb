@@ -37,7 +37,7 @@ interface ThreadLike {
 type ThreadRow = Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["list"]>>[number];
 
 /** Background work that runs after a turn ends. Plan mode is not work. */
-function backgroundWorkCount(thread: ThreadRow): number {
+export function backgroundWorkCount(thread: ThreadRow): number {
   const activity = thread.activity as (Partial<ThreadRow["activity"]> & { activeGoalCount?: number }) | undefined;
   if (activity === undefined) return 0;
   return (
@@ -98,7 +98,7 @@ export function registerNativeIdleSuspend(
 
   /** True while the thread runs a turn or background work on its host. */
   const threadBusy = async (thread: ThreadRow): Promise<boolean> => {
-    if (thread.status !== "idle" && thread.status !== "error") return true;
+    if (thread.queuedWork === "waiting" || (thread.status !== "idle" && thread.status !== "error")) return true;
     if (backgroundWorkCount(thread) === 0) {
       staleWarned.delete(thread.id);
       return false;

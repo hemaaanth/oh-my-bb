@@ -22,6 +22,7 @@ import type {
   DaytonaPlacement,
 } from "./daytona-capacity.js";
 import {
+  boatDefaultTier,
   formatSizeTier,
   providerSizesByImage,
   sandboxSizeTierValues,
@@ -411,7 +412,10 @@ export class SandboxManager {
   }
 
   sizeProfiles(projectId?: string): SandboxSizeProfileRecord[] {
-    return this.store.listSizeProfiles(projectId);
+    return this.store.listSizeProfiles(projectId).map(profile =>
+      profile.provider === "box" && profile.tier
+        ? { ...profile, ...sizeTierResources(profile.tier, profile.provider) }
+        : profile);
   }
 
   /**
@@ -420,7 +424,7 @@ export class SandboxManager {
    */
   setSizeProfile(input: SandboxSizeProfileInput): SandboxSizeProfileRecord {
     const tier = input.tier ?? null;
-    const filled = tier === null ? null : sizeTierResources(tier);
+    const filled = tier === null ? null : sizeTierResources(tier, input.provider);
     return this.store.upsertSizeProfile({
       ...input,
       tier,
@@ -450,15 +454,16 @@ export class SandboxManager {
       return { tier: null, resources: input.resources, regionId };
     }
     if (input.sizeTier !== undefined) {
-      return { tier: input.sizeTier, resources: sizeTierResources(input.sizeTier), regionId };
+      return { tier: input.sizeTier, resources: sizeTierResources(input.sizeTier, provider), regionId };
     }
     if (profile?.tier) {
-      return { tier: profile.tier, resources: sizeTierResources(profile.tier), regionId };
+      return { tier: profile.tier, resources: sizeTierResources(profile.tier, provider), regionId };
     }
     const custom = sizeProfileRequest(profile);
     if (custom !== undefined) return { tier: null, resources: custom, regionId };
-    const tier = this.deps.config.defaultSizeTier;
-    return { tier, resources: sizeTierResources(tier), regionId };
+    const { box, defaultSizeTier } = this.deps.config;
+    const tier = provider === "box" && box ? boatDefaultTier(box.machineClass, defaultSizeTier) : defaultSizeTier;
+    return { tier, resources: sizeTierResources(tier, provider), regionId };
   }
 
   /**

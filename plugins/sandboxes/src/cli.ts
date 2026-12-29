@@ -18,6 +18,7 @@ import type {
 } from "./image-manager.js";
 import type { SandboxManager } from "./manager.js";
 import {
+  boatSizes,
   formatSizeTier,
   parseSandboxSizeTier,
   sandboxSizeTierValues,
@@ -822,12 +823,12 @@ export function registerSandboxCli(
           : {
               exitCode: 0,
               stdout:
-                `New ${providerValue} sandboxes for ${projectId}: ${profile.tier === null ? formatSize(profile) : formatSizeTier(profile.tier)}${profile.regionId === null ? "" : ` in ${profile.regionId}`}.\n`,
+                `New ${providerValue === "box" ? "Boat" : providerValue} sandboxes for ${projectId}: ${profile.tier === null ? formatSize(profile) : formatSizeTier(profile.tier, providerValue)}${profile.regionId === null ? "" : ` in ${profile.regionId}`}.\n`,
             };
       }
       if (command === "tiers") {
         const tiers = await manager.sizeTierCatalog();
-        if (wantsJson) return json({ tiers });
+        if (wantsJson) return json({ tiers, boatSizes });
         const lines = tiers.flatMap((tier) => {
           const head = `${tier.tier}${tier.isDefault ? " (default)" : ""}\t${formatSizeTier(tier.tier).replace(/^\w+ · /u, "")}`;
           const images = tier.images.map(
@@ -838,7 +839,8 @@ export function registerSandboxCli(
             (pool) =>
               `\t${pool.regionId}/${pool.sandboxClass}: ${pool.fits ? "fits" : `no (${pool.reasons.join("; ")})`}${pool.imageName === null ? "" : ` · ${pool.imageName}`}`,
           );
-          return [head, ...images, ...pools];
+          const boat = `\tBoat ${boatSizes[tier.tier].machineClass} · ${formatSizeTier(tier.tier, "box")}`;
+          return [head, boat, ...images, ...pools];
         });
         return { exitCode: 0, stdout: `${lines.join("\n")}\n` };
       }

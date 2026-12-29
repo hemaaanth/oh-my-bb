@@ -9,7 +9,11 @@ import { registerNativeProjectEnvironmentSync } from "../src/provider/project-en
 import { SandboxPreparationStatus } from "../components/sandbox-settings.js";
 import { defaultImageTools } from "../src/image-tools.js";
 const app = await loadPluginApp(() => import("../app.js"));
-afterEach(cleanup);
+afterEach(async () => {
+  cleanup();
+  // Radix dispatches its unmount event on the next tick. Keep jsdom alive for it.
+  await new Promise(resolve => setTimeout(resolve, 0));
+});
 const values = { sshEnabled: false, idleSleepAfter: "15 minutes", defaultSizeTier: "M", copyGitHubCliAuth: false, browserUserAgent: "", browserExitNode: "", browserHomeEgressIp: "", gitUsername: "", browserTailscaleAuthKeyFile: "", browserStateFile: "" };
 const provider = { provider: "freestyle", enabled: true, configured: true, credentialsConfigured: true, credentialCheck: "valid", apiUrl: "", target: "", sandboxClass: "", appName: "", vmRuntime: false, machineClass: "", environment: "", cpu: "4", memory: "8", storage: "20", persistence: "sticky", snapshotId: "snapshot-original", gatewayEndpoint: "", imageUri: "", supportsImages: false, artifactName: null };
 const baseRpc = {
@@ -176,6 +180,8 @@ it("shows Boat's managed image without another snapshot configuration field", as
   } as never });
   fireEvent.click(await slot.findByRole("button", { name: "Boat options" }));
   expect(await slot.findByText("verified-image")).toBeTruthy();
+  expect(await slot.findByRole("combobox", { name: "Machine class" })).toBeTruthy();
+  expect(slot.getByText(/eligible Boat plan/)).toBeTruthy();
   expect(slot.queryByRole("textbox", { name: "Base snapshot" })).toBeNull();
 });
 

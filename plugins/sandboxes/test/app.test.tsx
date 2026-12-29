@@ -29,7 +29,13 @@ const handlers = (view: SandboxThreadResourcesView) => ({
   threadAttachments: () => ({ credentialProfileId: null, credentials: [], toolIds: [], tools: [], skillIds: [], skills: [], agentIds: [], agents: [] }),
   projectPreparationStatus: () => null,
 });
-afterEach(() => { cleanup(); vi.useRealTimers(); window.sessionStorage.clear(); });
+afterEach(async () => {
+  cleanup();
+  vi.useRealTimers();
+  window.sessionStorage.clear();
+  // Let Radix finish restoring focus before jsdom is torn down.
+  await new Promise(resolve => setTimeout(resolve, 0));
+});
 
 describe("sandbox Info section", () => {
   it("replaces the combined machine/model header with a native Info section", () => {
@@ -88,6 +94,7 @@ describe("sandbox Info section", () => {
     const slot = renderSlot(section, props, { rpc: { ...handlers(remote({ capability: "supported" })), resizeSandbox: resize } as never });
     await slot.findByText("Running");
     fireEvent.click(slot.getByText("Manage sandbox"));
+    await slot.findByDisplayValue("8");
     fireEvent.change(slot.getByLabelText("RAM GiB"), { target: { value: "4" } });
     fireEvent.click(slot.getByRole("button", { name: "Review resize" }));
     expect(resize).not.toHaveBeenCalled();
@@ -126,3 +133,19 @@ describe("sandbox thread context card row", () => {
     expect(row.textContent).toContain("Running · 4 cores");
   });
 });
+
+it.each([["sandbox-box", "8 GiB memory · 51 GiB disk"], ["sandbox-daytona", "12 GiB memory · 20 GiB disk"]])(
+  "renders each provider's M dimensions in the %s picker", async (machineProviderId, expected) => {
+    const picker = app.machineProviderInputs.find(input => input.machineProviderId === machineProviderId)!;
+    const slot = renderSlot(picker, { value: {}, onChange: vi.fn() });
+    const button = await slot.findByRole("combobox", { name: "Machine size" });
+    // jsdom does not implement the scrolling Radix performs on open.
+    const scroll = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = vi.fn();
+    try {
+      fireEvent.keyDown(button, { key: "ArrowDown" });
+      expect(await slot.findByText(`M · 4 cores · ${expected}`)).toBeTruthy();
+    } finally {
+      HTMLElement.prototype.scrollIntoView = scroll;
+    }
+  });

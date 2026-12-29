@@ -54,10 +54,12 @@ it("prepares, saves and restores the shared image before returning an activatabl
   expect(commands.some(c => String(c).includes("bb-sandbox-smoke-test"))).toBe(true);
   const ready = commands.findIndex(c => String(c).includes("for attempt"));
   expect(ready).toBeGreaterThan(-1);
+  expect(commands[ready]).toContain("stat -Lc %d /bb-runtime /proc/1/root");
   expect(commands.findIndex(c => String(c).includes("$(sudo docker inspect"))).toBeGreaterThan(ready);
   expect(commands.some(c => String(c).includes("docker tag"))).toBe(true);
   expect(commands.some(c => String(c).includes("-v bb-sandbox-root:/bb-runtime"))).toBe(true);
   expect(commands.some(c => String(c).includes("--tmpfs /bb-runtime/tmp"))).toBe(true);
+  expect(commands.join("\n")).not.toContain("dev.boat.restore-restart=manual");
   expect(commands.join("\n")).not.toContain("registry-secret");
   expect(calls.filter(c => c.method === "DELETE").map(c => c.path)).toEqual(["/sandboxes/vm-1", "/sandboxes/vm-2"]);
   expect(await readdir(directory)).toEqual([]);

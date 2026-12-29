@@ -1,5 +1,14 @@
 # Unreleased
 
+- Recover disconnected Boat daemons on the same running VM. Check provider
+  state and queued work before changing the BB lifecycle. Keep suspended
+  machines asleep during lease renewal.
+- Wait for the restored Boat volume and runtime before enrolling BB. Poll the
+  installer, keep failures visible, and retry bootstrap once after a confirmed
+  container restart. Start optional nested Docker in the background.
+- Show Boat class sizes in the picker and CLI. Use the saved class and project
+  profile at launch. XL now requests `xlarge`, which requires an eligible plan.
+
 - Install Google's Antigravity CLI (`agy` 1.6.1) in the sandbox image and heal
   it on live machines. The tarball must match GitHub's recorded SHA-256 digest.
   Sign in once per sandbox with `agy login --no-browser`. The plugin reads

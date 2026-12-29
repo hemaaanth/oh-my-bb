@@ -37,6 +37,22 @@ export const sandboxSizeTiers: Record<SandboxSizeTier, SandboxSizeTierSpec> = {
   XL: { tier: "XL", label: "Extra large", cpuCores: 16, memoryBytes: 32 * GIB, diskBytes: 100 * GIB },
 };
 
+// Boat allocates a fixed class, independent of the restored image.
+// Keep the picker, recorded profiles and allocation request in agreement.
+export const boatMachineClasses = ["small", "default", "large", "xlarge"] as const;
+export type BoatMachineClass = typeof boatMachineClasses[number];
+export const boatSizes = {
+  S: { machineClass: "small", cpuCores: 2, memoryBytes: 4 * GIB, diskBytes: 51 * GIB },
+  M: { machineClass: "default", cpuCores: 4, memoryBytes: 8 * GIB, diskBytes: 51 * GIB },
+  L: { machineClass: "large", cpuCores: 8, memoryBytes: 16 * GIB, diskBytes: 111 * GIB },
+  XL: { machineClass: "xlarge", cpuCores: 16, memoryBytes: 32 * GIB, diskBytes: 251 * GIB },
+} as const satisfies Record<SandboxSizeTier, Required<SandboxResourceRequest> & { machineClass: BoatMachineClass }>;
+
+export function boatDefaultTier(machineClass: BoatMachineClass, fallback: SandboxSizeTier): SandboxSizeTier {
+  if (machineClass === "default") return fallback;
+  return sandboxSizeTierValues.find(tier => boatSizes[tier].machineClass === machineClass) ?? fallback;
+}
+
 export function isSandboxSizeTier(value: unknown): value is SandboxSizeTier {
   return (
     typeof value === "string" &&
@@ -54,8 +70,8 @@ export function parseSandboxSizeTier(value: string): SandboxSizeTier | null {
   return byLabel ?? null;
 }
 
-export function sizeTierResources(tier: SandboxSizeTier): Required<SandboxResourceRequest> {
-  const spec = sandboxSizeTiers[tier];
+export function sizeTierResources(tier: SandboxSizeTier, provider?: SandboxProvider): Required<SandboxResourceRequest> {
+  const spec = provider === "box" ? boatSizes[tier] : sandboxSizeTiers[tier];
   return {
     cpuCores: spec.cpuCores,
     memoryBytes: spec.memoryBytes,
@@ -64,12 +80,12 @@ export function sizeTierResources(tier: SandboxSizeTier): Required<SandboxResour
 }
 
 /** Whole units the way provider APIs and humans want them. */
-export function sizeTierUnits(tier: SandboxSizeTier): {
+export function sizeTierUnits(tier: SandboxSizeTier, provider?: SandboxProvider): {
   cpu: number;
   memoryGiB: number;
   diskGiB: number;
 } {
-  const spec = sandboxSizeTiers[tier];
+  const spec = sizeTierResources(tier, provider);
   return {
     cpu: spec.cpuCores,
     memoryGiB: Math.ceil(spec.memoryBytes / GIB),
@@ -77,8 +93,8 @@ export function sizeTierUnits(tier: SandboxSizeTier): {
   };
 }
 
-export function formatSizeTier(tier: SandboxSizeTier): string {
-  const units = sizeTierUnits(tier);
+export function formatSizeTier(tier: SandboxSizeTier, provider?: SandboxProvider): string {
+  const units = sizeTierUnits(tier, provider);
   return `${tier} · ${units.cpu} cores · ${units.memoryGiB} GiB memory · ${units.diskGiB} GiB disk`;
 }
 
@@ -88,10 +104,11 @@ export function formatSizeTier(tier: SandboxSizeTier): string {
  */
 export function sizeTierMatching(
   resources: SandboxProvisionedResources | SandboxResourceRequest,
+  provider?: SandboxProvider,
 ): SandboxSizeTier | null {
   return (
     sandboxSizeTierValues.find((tier) => {
-      const spec = sandboxSizeTiers[tier];
+      const spec = sizeTierResources(tier, provider);
       return (
         resources.cpuCores === spec.cpuCores &&
         resources.memoryBytes === spec.memoryBytes &&
@@ -108,10 +125,11 @@ export function sizeTierMatching(
  */
 export function smallestSizeTierCovering(
   resources: SandboxResourceRequest,
+  provider?: SandboxProvider,
 ): SandboxSizeTier | null {
   return (
     sandboxSizeTierValues.find((tier) => {
-      const spec = sandboxSizeTiers[tier];
+      const spec = sizeTierResources(tier, provider);
       return (
         (resources.cpuCores === undefined || resources.cpuCores <= spec.cpuCores) &&
         (resources.memoryBytes === undefined || resources.memoryBytes <= spec.memoryBytes) &&

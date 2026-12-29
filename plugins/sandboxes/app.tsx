@@ -9,7 +9,7 @@ import {
 } from "@get-bb/plugin-sdk/app";
 import { Select, SelectTrigger } from "./components/ui/select";
 import { Icon } from "./components/ui/icon";
-import { sandboxProviderValues } from "./src/backend.js";
+import { sandboxProviderValues, type SandboxProvider } from "./src/backend.js";
 
 const LazyPreferencesSettings = experimental_lazy(() =>
   import("./components/sandbox-settings.js").then((mod) => ({ default: mod.SandboxPreferencesSettings })),
@@ -35,7 +35,7 @@ const LazySandboxContextCardRow = experimental_lazy(
 
 /** Machine size (S/M/L/XL) picker shown in the native New Thread composer. */
 const SIZE_DEFAULT = "__default__";
-function SandboxSizeInputs({ value, onChange }: PluginMachineProviderInputsProps) {
+function SandboxSizeInputs({ value, onChange, provider }: PluginMachineProviderInputsProps & { provider: SandboxProvider }) {
   const current =
     value !== null && typeof value === "object" && !Array.isArray(value)
       ? ((value as { size?: unknown }).size ?? null)
@@ -61,7 +61,7 @@ function SandboxSizeInputs({ value, onChange }: PluginMachineProviderInputsProps
           {selected === SIZE_DEFAULT ? "Default size" : `Size ${selected}`}
         </div>
       </SelectTrigger>
-      <SandboxSizeOptions projectDefault />
+      <SandboxSizeOptions projectDefault provider={provider} />
     </Select>
   );
 }
@@ -89,7 +89,7 @@ export default definePluginApp((app) => {
   for (const provider of sandboxProviderValues) {
     app.slots.experimental_machineProviderInputs({
       machineProviderId: `sandbox-${provider}`,
-      component: SandboxSizeInputs,
+      component: props => <SandboxSizeInputs {...props} provider={provider} />,
     });
   }
 });

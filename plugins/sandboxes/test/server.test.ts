@@ -209,3 +209,16 @@ it("blocks legacy assignment writes without touching native lifecycle or sibling
   expect(harness.inspection.sdk.callsTo("hosts.experimental_resume")).toEqual([]);
   await harness.dispose();
 });
+
+it("reports Boat resources in saved sizes and refuses unsupported custom dimensions", async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: "sandboxes" });
+  harness.sdk.stub("providers.catalog", async () => []);
+  await plugin(bb);
+  const args = ["--project", "proj_sizes", "--provider", "boat"];
+  const set = await harness.runCli(["set-size", ...args, "--tier", "M"]);
+  expect(set).toMatchObject({ exitCode: 0, stdout: expect.stringContaining("8 GiB memory") });
+  const sizes = await harness.runCli(["size", "--project", "proj_sizes", "--json"]);
+  expect(JSON.parse(sizes.stdout!)).toMatchObject({ profiles: [{ provider: "box", memoryBytes: 8 * 1024 ** 3 }] });
+  expect(await harness.runCli(["set-size", ...args, "--cpu", "48"])).toMatchObject({ exitCode: 1, stderr: expect.stringContaining("Boat") });
+  await harness.dispose();
+});

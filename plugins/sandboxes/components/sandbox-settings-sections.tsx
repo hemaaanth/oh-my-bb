@@ -5,6 +5,7 @@ import {
   useRpc,
 } from "@get-bb/plugin-sdk/app";
 import { imageTools, defaultImageTools, type ImageRecipe } from "../src/image-tools.js";
+import { boatMachineClasses } from "../src/size-tiers.js";
 import { sandboxProviderValues, type SandboxProvider } from "../src/backend.js";
 import type {
   SandboxUpgradeJobView,
@@ -246,7 +247,7 @@ function ProviderSettingsCard({ provider }: { provider: SandboxProvider }) {
               : provider === "box"
                 ? await rpc.call("updateProviderConfiguration", {
                     provider,
-                    machineClass: machineClassDraft === "small" || machineClassDraft === "large" ? machineClassDraft : "default",
+                    machineClass: boatMachineClasses.find(value => value === machineClassDraft) ?? "default",
                     environment: environmentDraft,
                     snapshotId: snapshotIdDraft,
                   })
@@ -284,7 +285,16 @@ function ProviderSettingsCard({ provider }: { provider: SandboxProvider }) {
                 <>
                   <label className="block min-w-0 space-y-1 text-xs text-muted-foreground">
                     <span>Machine class</span>
-                    <Input value={machineClassDraft} placeholder="small, default, or large" onChange={(event) => setMachineClassDraft(event.target.value)} />
+                    <Select value={machineClassDraft} onValueChange={value => { dirty.current = true; setMachineClassDraft(value); }}>
+                      <SelectTrigger aria-label="Machine class"><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="default">Use default size</SelectItem>
+                        <SelectItem value="small">Small (S)</SelectItem>
+                        <SelectItem value="large">Large (L)</SelectItem>
+                        <SelectItem value="xlarge">Extra large (XL)</SelectItem>
+                      </SelectContent>
+                    </Select>
+                    <span className="block">Project and thread sizes override this setting. L and XL require an eligible Boat plan.</span>
                   </label>
                   <label className="block min-w-0 space-y-1 text-xs text-muted-foreground">
                     <span>Environment</span>
