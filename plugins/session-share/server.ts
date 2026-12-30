@@ -23,6 +23,7 @@ import {
 import {
   createGuestServer,
   GuestAccessEndedError,
+  GuestChatFullError,
   type StillAllowed,
   hashSecret,
   type GuestChatInput,
@@ -42,7 +43,6 @@ import { createFollower, mergeChat, FOLLOWED_EVENT_TYPES, type FollowedConversat
 import {
   SHARE_MIGRATIONS,
   createShareStore,
-  MAX_CHAT_MESSAGES_PER_SHARE,
   type ChatMessage,
   type PersistentShare,
   type ShareGuest,
@@ -94,8 +94,10 @@ const pinpointOkOutputSchema = z.object({ ok: z.literal(true) });
 export const PUBLIC_CONFIRM_RENDERER = "public-share-confirm";
 /** The owner-chat row for one reviewer message. */
 export const GUEST_MESSAGE_RENDERER = "guest-message";
-/** A reviewer message row's title is cut to this many characters. */
+/** A reviewer message row's title shows at most this many characters. */
 export const GUEST_MESSAGE_TITLE_MAX = 60;
+/** BB refuses a row label longer than this, counted in UTF-16 code units. */
+export const GUEST_MESSAGE_LABEL_UNITS = 80;
 /** How often, and how long apart, a new owner row is looked up so it can be answered. */
 const OWNER_ROW_LOOKUPS = 50;
 const OWNER_ROW_LOOKUP_MS = 20;
@@ -109,12 +111,24 @@ export const GUEST_TONE_TINTS: ReadonlyArray<{ light: string; dark: string }> = 
   { light: "#0369a1", dark: "#38bdf8" },
 ];
 
-/** "<Name>: <first words>", on one line, cut to GUEST_MESSAGE_TITLE_MAX with an ellipsis. */
+const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+/**
+ * "<Name>: <first words>", on one line. A long line is cut at a whole
+ * character, never inside an emoji or a surrogate pair, and ends with an
+ * ellipsis. The result has at most GUEST_MESSAGE_TITLE_MAX characters and
+ * GUEST_MESSAGE_LABEL_UNITS UTF-16 units.
+ */
 export function chatRowTitle(name: string, text: string): string {
   const line = `${name}: ${text}`.replace(/\s+/g, " ").trim();
-  const chars = [...line];
-  if (chars.length <= GUEST_MESSAGE_TITLE_MAX) return line;
-  return `${chars.slice(0, GUEST_MESSAGE_TITLE_MAX - 1).join("").trimEnd()}\u2026`;
+  const parts = Array.from(graphemes.segment(line), (part) => part.segment);
+  if (parts.length <= GUEST_MESSAGE_TITLE_MAX && line.length <= GUEST_MESSAGE_LABEL_UNITS) return line;
+  let cut = "";
+  for (const [index, part] of parts.entries()) {
+    if (index >= GUEST_MESSAGE_TITLE_MAX - 1 || cut.length + part.length + 1 > GUEST_MESSAGE_LABEL_UNITS) break;
+    cut += part;
+  }
+  return `${cut.trimEnd()}\u2026`;
 }
 
 /** A stored chat message as guests see it. */
@@ -1283,6 +1297,18 @@ export default async function plugin(bb: BbPluginApi) {
     return !removedWayIn(share) && !share.passwordShare && (share.expiresAt === null || share.expiresAt > Date.now());
   }
 
+  /** A share whose chat text the owner may still read: live, stored, not revoked or expired. */
+  function chatShareLive(shareId: string): boolean {
+    const live = shares.get(shareId);
+    if (!live || live.status.expiresAt !== null && live.status.expiresAt <= Date.now()) return false;
+    try {
+      const stored = storedShare(shareId);
+      return Boolean(stored && persistentShareIsCurrent(stored));
+    } catch {
+      return false;
+    }
+  }
+
   function currentThreadShare(threadId: string): ShareStatus | null {
     const persistedShare = storedShareByThread(threadId);
     return persistedShare && persistentShareIsCurrent(persistedShare)
@@ -1586,7 +1612,10 @@ export default async function plugin(bb: BbPluginApi) {
       const view: ShareView = { renderMessage, images: new Map(), imageEpoch: 0 };
       // Reviewer chat, oldest first. The store keeps it while the share is
       // live, so a restored share shows it again.
-      const chat: GuestMessage[] = input.mode === "review"
+      // Reviewers may write only on a share created with chat. A share stored
+      // before 0.14.0 has no flag, so an upgrade never turns writing on.
+      const guestChat = input.mode === "review" && (restored ? restored.guestChat : true);
+      const chat: GuestMessage[] = guestChat
         ? shareStore.listChatMessages(shareId).map(chatGuestMessage)
         : [];
       // Aborts the owner-row work of this share when it stops.
@@ -1599,6 +1628,7 @@ export default async function plugin(bb: BbPluginApi) {
         const row = new AbortController();
         const stop = () => row.abort();
         signal.addEventListener("abort", stop, { once: true });
+        let answered = false;
         try {
           const latest = await bb.sdk.threads.get({ threadId: input.threadId, signal });
           // A row would wake the parent agent of a child thread. Guests still see the message.
@@ -1620,7 +1650,6 @@ export default async function plugin(bb: BbPluginApi) {
             describeSubmission: () => ({ title, payload }),
           }, { signal: row.signal });
           void pending.catch(() => {});
-          let answered = false;
           for (let attempt = 0; attempt < OWNER_ROW_LOOKUPS && !answered && !signal.aborted; attempt += 1) {
             const listed: unknown = await bb.sdk.threads.interactions.list({ threadId: input.threadId, signal });
             const rows = (Array.isArray(listed) ? listed : []) as Array<{
@@ -1645,6 +1674,8 @@ export default async function plugin(bb: BbPluginApi) {
         } catch (error) {
           if (!signal.aborted) bb.log.warn(`could not show a reviewer message in the owner chat for shared session ${shareId}: ${String(error)}`);
         } finally {
+          // A failed list or respond must not leave the row waiting as a form either.
+          if (!answered) row.abort();
           signal.removeEventListener("abort", stop);
         }
       };
@@ -1722,7 +1753,7 @@ export default async function plugin(bb: BbPluginApi) {
             };
           });
         },
-        ...(input.mode === "review" ? {
+        ...(guestChat ? {
           async postMessage(message: GuestChatInput, stillAllowed: StillAllowed): Promise<GuestMessage | null> {
             const allowed = guestAllowed(stillAllowed);
             // No await before the write: each check holds when the row is stored.
@@ -1739,11 +1770,11 @@ export default async function plugin(bb: BbPluginApi) {
               admit: message.admit,
             });
             if (result.status === "gone") throw new GuestAccessEndedError();
+            if (result.status === "full") throw new GuestChatFullError();
             if (result.status === "refused") return null;
             const shown = chatGuestMessage(result.message);
             if (result.status === "created") {
               chat.push(shown);
-              if (chat.length > MAX_CHAT_MESSAGES_PER_SHARE) chat.splice(0, chat.length - MAX_CHAT_MESSAGES_PER_SHARE);
               follower.chatChanged();
               void postOwnerRow(result.message);
             }
@@ -1928,6 +1959,7 @@ export default async function plugin(bb: BbPluginApi) {
         startedAt,
         expiresAt,
         reviewRef,
+        guestChat,
       });
       const expiryTimer = expiresAt === null ? null : armExpiry(shareId, expiresAt);
       status.ready = tunnelState.ready;
@@ -2166,9 +2198,13 @@ export default async function plugin(bb: BbPluginApi) {
     removeGuest(input) {
       return removeGuest(input);
     },
-    chatMessage({ messageId }) {
+    chatMessage({ messageId }, context) {
+      // Only the owner's own app reads the text. Other plugins see the row id
+      // in interaction events, and an id is not a credential.
+      if (context.experimental_caller.kind !== "client") return { message: null };
       const message = shareStore.getChatMessage(messageId);
-      return { message: message ? { name: message.name, text: message.text, tone: message.tone } : null };
+      if (!message || !chatShareLive(message.shareId)) return { message: null };
+      return { message: { name: message.name, text: message.text, tone: message.tone } };
     },
     // Revokes skip the owner queue. See stopShare.
     revoke({ shareId }) {

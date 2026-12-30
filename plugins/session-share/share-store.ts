@@ -132,11 +132,14 @@ export const SHARE_MIGRATIONS = [
     UNIQUE (share_id, guest_id, client_id)
   );
   CREATE INDEX guest_chat_messages_share ON guest_chat_messages (share_id, created_at)`,
+  // 0.14.0 reviewer chat is on only for shares created with it. An older
+  // share reads as 0, so an upgrade never gives its reviewers a composer.
+  `ALTER TABLE persistent_shares ADD COLUMN guest_chat INTEGER NOT NULL DEFAULT 0`,
 ] as const;
 
 const MAX_ATTEMPT_ROWS = 10_000;
 export const MAX_GUESTS_PER_SHARE = 100;
-/** A share keeps its newest chat messages up to this count. */
+/** A share stores at most this many chat messages. Later sends are refused. */
 export const MAX_CHAT_MESSAGES_PER_SHARE = 2_000;
 /** Guests get these colours in the order of their first message. */
 export const CHAT_TONES = 6;
@@ -156,6 +159,7 @@ export interface ChatMessage {
 export type ChatAddResult =
   | { status: "created" | "existing"; message: ChatMessage }
   | { status: "refused" }
+  | { status: "full" }
   | { status: "gone" };
 
 interface ChatMessageRow {
@@ -209,6 +213,8 @@ export interface PersistentShare {
   startedAt: number;
   expiresAt: number | null;
   reviewRef: string;
+  /** Reviewers may write in the chat. Set when the share is created, from 0.14.0. */
+  guestChat: boolean;
 }
 
 export interface ShareGuest {
@@ -232,6 +238,7 @@ interface PersistentShareRow {
   started_at: number;
   expires_at: number | null;
   review_ref: string;
+  guest_chat: number;
 }
 
 function fromRow(row: PersistentShareRow): PersistentShare {
@@ -248,6 +255,7 @@ function fromRow(row: PersistentShareRow): PersistentShare {
     startedAt: row.started_at,
     expiresAt: row.expires_at,
     reviewRef: row.review_ref,
+    guestChat: row.guest_chat === 1,
   };
 }
 
@@ -255,8 +263,8 @@ export function createShareStore(database: Database.Database) {
   const saveStatement = database.prepare(`
     INSERT INTO persistent_shares (
       id, thread_id, title, mode, tunnel_mode, public_url, access_code,
-      access_code_salt, access_code_hash, preview_url, started_at, expires_at, review_ref, detail_level
-    ) VALUES (?, ?, ?, ?, ?, ?, '', x'', x'', ?, ?, ?, ?, ?)
+      access_code_salt, access_code_hash, preview_url, started_at, expires_at, review_ref, detail_level, guest_chat
+    ) VALUES (?, ?, ?, ?, ?, ?, '', x'', x'', ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       thread_id = excluded.thread_id,
       title = excluded.title,
@@ -270,7 +278,8 @@ export function createShareStore(database: Database.Database) {
       started_at = excluded.started_at,
       expires_at = excluded.expires_at,
       review_ref = excluded.review_ref,
-      detail_level = excluded.detail_level
+      detail_level = excluded.detail_level,
+      guest_chat = excluded.guest_chat
   `);
   const selectAll = database.prepare(`
     SELECT * FROM persistent_shares ORDER BY started_at DESC
@@ -366,12 +375,7 @@ export function createShareStore(database: Database.Database) {
     FROM persistent_shares s JOIN share_guests g ON g.share_id = s.id
     WHERE s.id = ? AND g.id = ?
   `);
-  const capChat = database.prepare(`
-    DELETE FROM guest_chat_messages WHERE rowid IN (
-      SELECT rowid FROM guest_chat_messages WHERE share_id = ?
-      ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET ${MAX_CHAT_MESSAGES_PER_SHARE}
-    )
-  `);
+  const countChat = database.prepare(`SELECT count(*) AS count FROM guest_chat_messages WHERE share_id = ?`);
   const deleteAll = database.transaction((ids: readonly string[]) => {
     for (const id of ids) {
       remove.run(id);
@@ -396,6 +400,7 @@ export function createShareStore(database: Database.Database) {
         share.reviewRef,
         // Every share since 0.13.0 shows messages only.
         "messages",
+        share.guestChat ? 1 : 0,
       );
     },
     list(): PersistentShare[] {
@@ -454,7 +459,8 @@ export function createShareStore(database: Database.Database) {
      * removed guest or an unstored share writes nothing ("gone"). A repeated
      * clientId returns the first message ("existing") without calling admit.
      * admit runs inside the transaction for a new message only; false means
-     * "refused" and nothing is written.
+     * "refused" and nothing is written. A share at MAX_CHAT_MESSAGES_PER_SHARE
+     * is "full": accepted messages stay until the share ends.
      */
     addChatMessage(input: {
       id: string; shareId: string; guestId: string; clientId: string; text: string; createdAt: number;
@@ -465,6 +471,8 @@ export function createShareStore(database: Database.Database) {
         if (existing) return { status: "existing", message: chatFromRow(existing) };
         const guest = selectGuestRow.get(input.shareId, input.guestId) as { id: string } | undefined;
         if (!guest) return { status: "gone" };
+        const { count } = countChat.get(input.shareId) as { count: number };
+        if (count >= MAX_CHAT_MESSAGES_PER_SHARE) return { status: "full" };
         if (input.admit && !input.admit()) return { status: "refused" };
         const known = selectGuestTone.get(input.shareId, input.guestId) as { tone: number } | undefined;
         const tone = known?.tone ?? ((countChatGuests.get(input.shareId) as { count: number }).count % CHAT_TONES);
@@ -472,7 +480,6 @@ export function createShareStore(database: Database.Database) {
           input.id, input.clientId, tone, input.text, input.createdAt, input.shareId, input.guestId,
         ).changes > 0;
         if (!inserted) return { status: "gone" };
-        capChat.run(input.shareId);
         const row = selectChatById.get(input.id) as ChatMessageRow | undefined;
         return row ? { status: "created", message: chatFromRow(row) } : { status: "gone" };
       })();

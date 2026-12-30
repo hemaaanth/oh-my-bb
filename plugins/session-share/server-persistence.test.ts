@@ -58,7 +58,7 @@ import plugin, {
   chatRowTitle, CUT_OFF_NOT_CONFIRMED_WARNING, GUEST_TONE_TINTS, MAX_PASS_REVOKES_IN_FLIGHT, MAX_PENDING_PASS_REVOKES, PASS_ISSUE_DEADLINE_MS, PASS_NOT_CONFIRMED_WARNING, PASS_REVOKE_MAX_AGE_MS, PASS_REVOKE_NOT_SAVED_WARNING,
   PINPOINT_PASS_TTL_MS, REVOKE_NOT_SAVED_WARNING,
 } from "./server.js";
-import { createShareStore, SHARE_MIGRATIONS } from "./share-store.js";
+import { createShareStore, MAX_CHAT_MESSAGES_PER_SHARE, SHARE_MIGRATIONS } from "./share-store.js";
 
 // Ports come from below the kernel's ephemeral range (32768+ on Linux). A port taken
 // with listen(0) and then freed can go to the next listen(0), such as a guest
@@ -138,8 +138,8 @@ function ownerApproves(instance: FakePluginHost): FakePluginHost {
       waiters.delete(waiter);
     }
   };
-  behavior.callRpc = ((method: string, input: unknown) =>
-    method === "start" ? startAndApprove(input as { threadId: string }) : callRpc(method, input)) as typeof behavior.callRpc;
+  behavior.callRpc = ((method: string, input: unknown, options?: Parameters<typeof callRpc>[2]) =>
+    method === "start" ? startAndApprove(input as { threadId: string }) : callRpc(method, input, options)) as typeof behavior.callRpc;
   behavior.runCli = ((argv: string[], ctx: never) =>
     argv[0] === "start" ? answerConfirm(instance, runCli(argv, ctx)) : runCli(argv, ctx)) as typeof behavior.runCli;
   return instance;
@@ -377,7 +377,7 @@ describe("persistent session shares", () => {
     createShareStore(database as never).save({
       id, threadId, title: `Session ${threadId}`, mode: "view", savedBefore012: false, tunnelMode: "custom",
       publicUrl: `https://share.example.test/s/${id}/`, passwordShare: false, previewUrl: null,
-      startedAt: Date.now(), expiresAt: Date.now() + 3_600_000, reviewRef: "",
+      startedAt: Date.now(), expiresAt: Date.now() + 3_600_000, reviewRef: "", guestChat: false,
     });
     database.prepare("UPDATE persistent_shares SET access_code_hash = randomblob(32) WHERE id = ?").run(id);
     return id;
@@ -544,7 +544,7 @@ describe("persistent session shares", () => {
       createShareStore(instance.bb.storage.database() as never).save({
         id, threadId: "thr_preparing", title: "Session thr_preparing", mode: "view", savedBefore012: false, tunnelMode: "custom",
         publicUrl: `https://share.example.test/s/${id}/`, passwordShare: false,
-        previewUrl: null, startedAt: Date.now(), expiresAt: Date.now() + 3_600_000, reviewRef: "",
+        previewUrl: null, startedAt: Date.now(), expiresAt: Date.now() + 3_600_000, reviewRef: "", guestChat: false,
       });
       await runRestoreOnce(instance);
       const responses = [
@@ -1944,7 +1944,7 @@ describe("persistent session shares", () => {
         store.save({
           id: `share_${id}`, threadId: `thr_${id}`, title: `Session ${id}`, mode: "view", savedBefore012: false, tunnelMode: "custom",
           publicUrl: `https://share.example.test/s/share_${id}/`, passwordShare: false, previewUrl: null,
-          startedAt, expiresAt: startedAt + 3_600_000, reviewRef: "",
+          startedAt, expiresAt: startedAt + 3_600_000, reviewRef: "", guestChat: false,
         });
       }
       database.exec(`
@@ -2507,7 +2507,7 @@ describe("persistent session shares", () => {
           id, threadId, title: `Session ${threadId}`, mode, savedBefore012: false, tunnelMode: "custom",
           publicUrl: `https://share.example.test/s/${id}/`, passwordShare: false,
           previewUrl: mode === "review" ? previewUrl : null,
-          startedAt: Date.now(), expiresAt: Date.now() + 3_600_000, reviewRef: mode === "review" ? `review_${id}` : "",
+          startedAt: Date.now(), expiresAt: Date.now() + 3_600_000, reviewRef: mode === "review" ? `review_${id}` : "", guestChat: mode === "review",
         });
         // A row saved before 0.12.0 has no detail level.
         database.prepare("UPDATE persistent_shares SET detail_level = NULL WHERE id = ?").run(id);
@@ -2952,7 +2952,7 @@ describe("persistent session shares", () => {
           store.save({
             id, threadId: `thr_stored_${level}`, title: `Session ${level}`, mode: "view", savedBefore012: false, tunnelMode: "custom",
             publicUrl: `https://share.example.test/s/${id}/`, passwordShare: false, previewUrl: null,
-            startedAt: Date.now(), expiresAt: Date.now() + 3_600_000, reviewRef: "",
+            startedAt: Date.now(), expiresAt: Date.now() + 3_600_000, reviewRef: "", guestChat: false,
           });
           // A row saved by 0.12.0 at a wider level.
           database.prepare("UPDATE persistent_shares SET detail_level = ? WHERE id = ?").run(level, id);
@@ -3305,7 +3305,7 @@ describe("persistent session shares", () => {
     type SeenRow = { id: string; rendererId: string; title?: string; payload?: unknown; presentation?: unknown };
 
     // A review host whose owner chat answers reviewer rows the way BB does.
-    async function chatHost(thread: ThreadOverrides = {}) {
+    async function chatHost(thread: ThreadOverrides = {}, options: { failRow?: "list" | "respond" } = {}) {
       const seen: SeenRow[] = [];
       const responded: Array<{ interactionId: string; value: unknown }> = [];
       let current: FakePluginHost | null = null;
@@ -3314,11 +3314,15 @@ describe("persistent session shares", () => {
           get: async ({ threadId }) => makeThreadResponse({ id: threadId, environmentId: "env_review", ...thread }),
           timeline: async () => ({ rows: [] }) as never,
           interactions: {
-            list: (async () => (current?.harness.inspection.pendingInteractions ?? []).map((item) => {
+            list: (async () => {
+              if (options.failRow === "list") throw new Error("list failed");
+              return (current?.harness.inspection.pendingInteractions ?? []).map((item) => {
               seen.push(item as SeenRow);
               return { id: item.id, origin: { kind: "plugin", pluginId: "session-share", rendererId: item.rendererId }, payload: { kind: "plugin", data: item.payload } };
-            })) as never,
+              });
+            }) as never,
             respond: (async ({ interactionId, value }: { interactionId: string; value: unknown }) => {
+              if (options.failRow === "respond") throw new Error("respond failed");
               responded.push({ interactionId, value });
               current?.harness.behavior.submitInteraction(interactionId, value as never);
               return {} as never;
@@ -3358,6 +3362,24 @@ describe("persistent session shares", () => {
       const database = instance.bb.storage.database() as unknown as Database.Database;
       return (database.prepare("SELECT text FROM guest_chat_messages").all() as Array<{ text: string }>).map((row) => row.text);
     }
+
+    it("cuts a row title to BB's 80-unit label limit without splitting an emoji", () => {
+      const loneSurrogate = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+      const segmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+      for (const emoji of ["👍🏽", "👨‍👩‍👧‍👦", "🇳🇴", "😀"]) {
+        for (const pad of ["", "a", "ab", "abc"]) {
+          const title = chatRowTitle("Grace", pad + emoji.repeat(40));
+          expect(title.length).toBeLessThanOrEqual(80);
+          expect(title.endsWith("\u2026")).toBe(true);
+          expect(title).not.toMatch(loneSurrogate);
+          const parts = Array.from(segmenter.segment(title.slice(`Grace: ${pad}`.length, -1)), (part) => part.segment);
+          expect(parts.length).toBeGreaterThan(0);
+          expect(parts.every((part) => part === emoji)).toBe(true);
+        }
+      }
+      const short = chatRowTitle("Grace", "👍🏽 looks good");
+      expect(short).toBe("Grace: 👍🏽 looks good");
+    });
 
     it("shows a reviewer message in the owner chat as an answered row that holds only its id", async () => {
       const { instance, seen, responded } = await chatHost();
@@ -3526,6 +3548,101 @@ describe("persistent session shares", () => {
         if (!disposed) await instance.harness.lifecycle.dispose();
       }
     });
+
+    it("gives the message text only to the owner's app, and only while the share is live", async () => {
+      const { instance, responded } = await chatHost();
+      try {
+        await plugin(instance.bb);
+        const { share, cookie, csrfToken } = await startReview(instance);
+        const response = await send(share, cookie, csrfToken, "Private note");
+        const { message } = (await response.json()) as { message: ShownMessage };
+        await vi.waitFor(() => expect(responded).toHaveLength(1));
+        // Another plugin saw the id in interaction events. The id alone reads nothing.
+        expect(await instance.harness.behavior.callRpc("chatMessage", { messageId: message.id }, {
+          experimental_caller: { kind: "plugin", pluginId: "spy" },
+        })).toEqual({ message: null });
+        expect(await instance.harness.behavior.callRpc("chatMessage", { messageId: message.id }))
+          .toEqual({ message: { name: "Guest", text: "Private note", tone: 0 } });
+
+        await instance.harness.behavior.callRpc("revoke", { shareId: share.id });
+        // A row that outlives the revoke, as while a delete retry waits, is not read either.
+        const database = instance.bb.storage.database() as unknown as Database.Database;
+        database.prepare(`INSERT INTO guest_chat_messages (id, share_id, guest_id, client_id, name, tone, text, created_at)
+          VALUES (?, ?, 'guest-x', 'late', 'Guest', 0, 'Private note', 1)`).run(message.id, share.id);
+        expect(await instance.harness.behavior.callRpc("chatMessage", { messageId: message.id })).toEqual({ message: null });
+      } finally {
+        await instance.harness.lifecycle.dispose();
+      }
+    });
+
+    it("gives no composer to reviewers of a share stored before reviewer chat", async () => {
+      const host = await chatHost();
+      let instance = host.instance;
+      try {
+        await plugin(instance.bb);
+        const { share, cookie, csrfToken } = await startReview(instance);
+        // The row as 0.13.x left it: no chat flag.
+        (instance.bb.storage.database() as unknown as Database.Database)
+          .prepare("UPDATE persistent_shares SET guest_chat = 0").run();
+
+        instance = await instance.harness.lifecycle.reload(plugin);
+        host.use(instance);
+        const service = instance.harness.behavior.runService("restore-shares");
+        await vi.waitFor(async () => {
+          const { shares } = (await instance.harness.behavior.callRpc("list", null)) as { shares: Array<{ ready: boolean }> };
+          expect(shares).toEqual([expect.objectContaining({ ready: true })]);
+        });
+        service.controller.abort();
+        await service.done;
+        const { share: restored } = (await instance.harness.behavior.callRpc("status", { threadId: "thr_review" })) as { share: StartedShare };
+        const live = { ...share, localUrl: restored.localUrl };
+        const state = (await (await fetch(`${live.localUrl}api/state`, { headers: { cookie } })).json()) as { guest: { canMessage: boolean } };
+        expect(state.guest.canMessage).toBe(false);
+        expect((await send(live, cookie, csrfToken, "Hello")).status).toBe(403);
+        expect(storedTexts(instance)).toEqual([]);
+      } finally {
+        await instance.harness.lifecycle.dispose();
+      }
+    });
+
+    it("keeps every message and refuses new sends once the chat is full", async () => {
+      const { instance } = await chatHost();
+      try {
+        await plugin(instance.bb);
+        const { share, cookie, csrfToken } = await startReview(instance);
+        expect((await send(share, cookie, csrfToken, "First")).status).toBe(200);
+        const database = instance.bb.storage.database() as unknown as Database.Database;
+        const insert = database.prepare(`INSERT INTO guest_chat_messages (id, share_id, guest_id, client_id, name, tone, text, created_at)
+          VALUES (?, ?, 'guest-other', ?, 'Other', 1, 'Filler', ?)`);
+        database.transaction(() => {
+          for (let index = 1; index < MAX_CHAT_MESSAGES_PER_SHARE; index += 1) insert.run(`gm_fill_${index}`, share.id, `fill_${index}`, 10 + index);
+        })();
+        const full = await send(share, cookie, csrfToken, "One too many");
+        expect(full.status).toBe(409);
+        expect(await full.json()).toEqual({ error: "This chat is full." });
+        const texts = storedTexts(instance);
+        expect(texts).toHaveLength(MAX_CHAT_MESSAGES_PER_SHARE);
+        expect(texts).toContain("First");
+        expect(texts).not.toContain("One too many");
+      } finally {
+        await instance.harness.lifecycle.dispose();
+      }
+    });
+
+    for (const failRow of ["list", "respond"] as const) {
+      it(`leaves no owner row waiting when ${failRow} fails`, async () => {
+        const { instance } = await chatHost({}, { failRow });
+        try {
+          await plugin(instance.bb);
+          const { share, cookie, csrfToken } = await startReview(instance);
+          expect((await send(share, cookie, csrfToken, "Hello")).status).toBe(200);
+          await vi.waitFor(() => expect(instance.harness.inspection.sdk.callsTo(`threads.interactions.${failRow}`).length).toBeGreaterThan(0));
+          await vi.waitFor(() => expect(instance.harness.inspection.pendingInteractions).toEqual([]));
+        } finally {
+          await instance.harness.lifecycle.dispose();
+        }
+      });
+    }
 
     it("gives viewers no way to send", async () => {
       const { instance } = await chatHost();

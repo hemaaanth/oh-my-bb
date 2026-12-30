@@ -38,6 +38,7 @@ function persistentShare(
     startedAt: 100,
     expiresAt: null,
     reviewRef: "",
+    guestChat: false,
     ...overrides,
   };
 }
@@ -116,8 +117,8 @@ describe("persistent share store", () => {
   it("0.11.0 drops the activity log, the scrub marker and password sessions", () => {
     const database = new Database(":memory:");
     databases.push(database);
-    // The 0.11.0 migration comes right before the 0.12.0 detail level and the 0.14.0 chat table.
-    const v011 = SHARE_MIGRATIONS.length - 3;
+    // The 0.11.0 migration comes right before the 0.12.0 detail level and the 0.14.0 chat table and flag.
+    const v011 = SHARE_MIGRATIONS.length - 4;
     for (const migration of SHARE_MIGRATIONS.slice(0, v011)) database.exec(migration);
     const insert = database.prepare(`INSERT INTO guest_sessions (
       token_hash, proxy_hash, share_id, guest_id, participant_ref, created_at, expires_at
@@ -129,6 +130,25 @@ describe("persistent share store", () => {
     expect(tables).not.toContain("share_audit");
     expect(tables).not.toContain("session_share_scrub");
     expect(database.prepare("SELECT guest_id FROM guest_sessions").all()).toEqual([{ guest_id: "guest-a" }]);
+  });
+
+  it("0.14.0 turns reviewer chat off for shares stored before it", () => {
+    const database = new Database(":memory:");
+    databases.push(database);
+    for (const migration of SHARE_MIGRATIONS.slice(0, -1)) database.exec(migration);
+    database.prepare(`INSERT INTO persistent_shares (
+      id, thread_id, title, mode, tunnel_mode, public_url, access_code, access_code_salt, access_code_hash,
+      started_at, review_ref, detail_level
+    ) VALUES ('share_old', 'thr_old', 'Old', 'review', 'custom', 'https://x.test/s/share_old/', '', ?, ?, 100, 'review_old', 'messages')`)
+      .run(Buffer.alloc(0), Buffer.alloc(0));
+    database.exec(SHARE_MIGRATIONS.at(-1)!);
+    const store = createShareStore(database);
+    expect(store.get("share_old")?.guestChat).toBe(false);
+    store.save(persistentShare({ mode: "review", guestChat: true }));
+    expect(store.get("share_one")?.guestChat).toBe(true);
+    // A restore saves the row again and keeps the flag it was created with.
+    store.save({ ...store.get("share_old")!, title: "Old again" });
+    expect(store.get("share_old")).toMatchObject({ guestChat: false, title: "Old again" });
   });
 
   it("0.12.0 leaves older shares without a detail level; 0.13.0 saves messages and ignores a stored level", () => {
@@ -287,12 +307,21 @@ describe("guest chat store", () => {
     expect(store.listChatMessages("share_one")).toEqual([]);
   });
 
-  it("keeps the newest messages up to the cap", () => {
+  it("keeps every accepted message and refuses new ones at the cap", () => {
     const { store, add } = chatSetup();
-    for (let index = 0; index < MAX_CHAT_MESSAGES_PER_SHARE + 3; index += 1) add("guest-ada", `m${index}`);
+    for (let index = 0; index < MAX_CHAT_MESSAGES_PER_SHARE; index += 1) {
+      expect(add("guest-ada", `m${index}`).status).toBe("created");
+    }
+    const admit = vi.fn(() => true);
+    expect(add("guest-grace", "One too many", { admit })).toEqual({ status: "full" });
+    // A full chat spends no rate-limit slot.
+    expect(admit).not.toHaveBeenCalled();
+    // A retry of a stored message still finds it.
+    expect(add("guest-ada", "m0", { clientId: "c1" }).status).toBe("existing");
     const messages = store.listChatMessages("share_one");
     expect(messages).toHaveLength(MAX_CHAT_MESSAGES_PER_SHARE);
-    expect(messages[0]!.text).toBe("m3");
+    expect(messages[0]!.text).toBe("m0");
+    expect(messages.at(-1)!.text).toBe(`m${MAX_CHAT_MESSAGES_PER_SHARE - 1}`);
   });
 
   it("deletes chat with the share, on delete, expiry and orphan cleanup", () => {

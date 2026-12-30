@@ -169,6 +169,13 @@ export class GuestAccessEndedError extends Error {
   }
 }
 
+/** Thrown when a share already holds its most chat messages. The guest server answers 409. */
+export class GuestChatFullError extends Error {
+  constructor() {
+    super("This chat is full.");
+  }
+}
+
 /** A way-in listener, or the owner's loopback listener. */
 type Listener = TunnelMode | "local";
 
@@ -198,8 +205,9 @@ export interface GuestShareRegistration {
   uploadScreenshot?(input: { token: string; url: string; kind: "element" | "viewport"; mime: "image/png" | "image/webp" | "image/jpeg"; screenshot: string }, stillAllowed: StillAllowed): Promise<void>;
   /**
    * Store one reviewer chat message and show it to every guest. Returns
-   * null when `admit()` refused it. Throws GuestAccessEndedError once
-   * `stillAllowed()` is false.
+   * null when `admit()` refused it. Throws GuestChatFullError when the share
+   * holds its most messages, and GuestAccessEndedError once `stillAllowed()`
+   * is false.
    */
   postMessage?(input: GuestChatInput, stillAllowed: StillAllowed): Promise<GuestMessage | null>;
   /** Moves only this guest's own preview. Other guests and the owner keep theirs. */
@@ -1193,6 +1201,10 @@ export async function createGuestServer(
     } catch (error) {
       if (error instanceof GuestAccessEndedError) {
         sendJson(response, 401, { error: error.message });
+        return;
+      }
+      if (error instanceof GuestChatFullError) {
+        sendJson(response, 409, { error: error.message });
         return;
       }
       if (error instanceof z.ZodError || error instanceof SyntaxError || error instanceof URIError) {
