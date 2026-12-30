@@ -28,7 +28,6 @@ import {
 import type { PinpointAnnotation, rpcContract } from "./server";
 import { Icon, type IconName } from "./components/ui/icon";
 import { Button } from "./components/ui/button";
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "./components/ui/dialog";
 import * as sessions from "./lib/session-registry";
 import type { PinpointSession } from "./lib/session-registry";
 import { decideProtocolAction } from "./lib/protocol";
@@ -46,7 +45,7 @@ import { annotationConversation, guestLabel } from "./lib/annotation-conversatio
 import { replyPlaceholderFor } from "./lib/reply-policy";
 import { normalizeBrowserUrl, samePage } from "./lib/browser-url";
 import { LIVE_TARGET_HEARTBEAT_MS } from "./lib/live-target";
-import type { GuestRow, GuestPermissions, GuestFeedback } from "./lib/guest-review";
+import type { GuestRow, GuestPermissions } from "./lib/guest-review";
 
 interface PinpointConfig {
   defaultUrl: string;
@@ -76,9 +75,7 @@ export interface ViewRow {
   url: string;
   authoredByAgent: boolean;
   authoredByGuest: boolean;
-  guestPending: boolean;
   guestCanDelete: boolean;
-  guestFeedback: GuestFeedback | null;
   /** Read-time defaults (fix / suggestion) — rows never store an absence. */
   intent: AnnotationIntent;
   severity: AnnotationSeverity;
@@ -146,9 +143,7 @@ function view(r: PinpointAnnotation | GuestRow): ViewRow {
     url: a.url ?? "",
     authoredByAgent: conversation.authoredByAgent,
     authoredByGuest,
-    guestPending: r.guestPending === true,
     guestCanDelete: "guestCanDelete" in r && r.guestCanDelete,
-    guestFeedback: owner?.guestFeedback ?? null,
     intent: intentOf(owner?.annotation ?? {}),
     severity: severityOf(owner?.annotation ?? {}),
     kind: a.kind,
@@ -215,10 +210,11 @@ const screenshotUploadMessageSchema = z.object({
   screenshot: z.string().check(z.maxLength(2 * 1024 * 1024)), url: z.string(),
 });
 type PreviewShot = z.infer<typeof screenshotUploadMessageSchema>;
-type PendingPreviewAction =
+// A request from the preview page. It runs at once: there is no second confirm.
+type PreviewAction =
   | { kind: "capture"; payload: PickPayload }
-  | { kind: "approve" | "dismiss" | "reply"; id: string; text: string }
-  | { kind: "approve-guest"; id: string; feedback: GuestFeedback };
+  | { kind: "approve" | "dismiss" | "delete"; id: string }
+  | { kind: "reply"; id: string; text: string };
 type PendingScreenshot = {
   threadId: string; url: string; expiresAt: number; shot?: PreviewShot;
   capture: Promise<string | null> | null; uploading: boolean;
@@ -255,7 +251,7 @@ const pickerMessageSchema = z.discriminatedUnion("type", [
     source: z.literal("bb-pinpoint"),
     type: z.literal("intent"),
     id: z.string(),
-    action: z.enum(["reply", "delete", "approve", "dismiss", "edit-guest", "approve-guest"]),
+    action: z.enum(["reply", "delete", "approve", "dismiss"]),
     text: z.optional(z.string()),
   }),
 ]);
@@ -402,43 +398,9 @@ export function PinpointPanel({
     return typeof raw === "string" && raw ? normalizeBrowserUrl(raw) : null;
   }, [params]);
   const [cfg, setCfg] = useState<PinpointConfig | null>(null);
-  const [deleteId, setDeleteId] = useState<string | null>(null);
-  const [deleting, setDeleting] = useState(false);
-  const deleteTriggerRef = useRef<HTMLElement | null>(null);
-  const cancelDeleteRef = useRef<HTMLButtonElement | null>(null);
-  const requestRemove = useCallback((id: string) => {
-    deleteTriggerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    setDeleteId(id);
-  }, []);
-  const [pendingPreview, setPendingPreview] = useState<PendingPreviewAction | null>(null);
-  const pendingPreviewRef = useRef<PendingPreviewAction | null>(null);
-  const [sendingPreview, setSendingPreview] = useState(false);
-  const previewCancelRef = useRef<HTMLButtonElement | null>(null);
-  const previewTriggerRef = useRef<HTMLElement | null>(null);
-  const [editGuestId, setEditGuestId] = useState<string | null>(null);
-  const clearGuestEditRequest = useCallback(() => setEditGuestId(null), []);
   const pendingScreenshots = useRef(new Map<string, PendingScreenshot>());
-  const clearPreviewRequest = useCallback(() => {
-    const pending = pendingPreviewRef.current;
-    if (pending?.kind === "capture" && pending.payload.clientId) {
-      const request = pendingScreenshots.current.get(pending.payload.clientId);
-      if (!request?.capture) pendingScreenshots.current.delete(pending.payload.clientId);
-    }
-    pendingPreviewRef.current = null;
-    setPendingPreview(null);
-  }, []);
-  const requestPreviewAction = useCallback((action: PendingPreviewAction) => {
-    if (pendingPreviewRef.current || deleteId) return;
-    if (action.kind === "capture" && action.payload.clientId && action.payload.screenshotExpected !== false) {
-      const requests = pendingScreenshots.current;
-      for (const [id, request] of requests) if (request.expiresAt < Date.now()) requests.delete(id);
-      if (requests.size >= 8) requests.delete(requests.keys().next().value!);
-      requests.set(action.payload.clientId, { threadId, url: action.payload.url, expiresAt: Date.now() + 60_000, capture: null, uploading: false });
-    }
-    previewTriggerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    pendingPreviewRef.current = action;
-    setPendingPreview(action);
-  }, [deleteId, threadId]);
+  // Set after `act` below. The message listener calls it through this ref.
+  const runPreviewAction = useRef<(action: PreviewAction) => void>(() => {});
   const [draftUrl, setDraftUrl] = useState("");
   const [url, setUrl] = useState("");
   // The page actually showing in the iframe. Diverges from `url` when the user
@@ -482,7 +444,7 @@ export function PinpointPanel({
     moved: boolean;
   } | null>(null);
   const [panelOpen, setPanelOpen] = useState(false);
-  const [tab, setTab] = useState<null | "guest" | "open" | "review" | "closed">(null);
+  const [tab, setTab] = useState<null | "open" | "review" | "closed">(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [showMarkers, setShowMarkers] = useState(true);
   const [captureScreenshots, setCaptureScreenshots] = useState(
@@ -524,12 +486,11 @@ export function PinpointPanel({
   );
   const [showDone, setShowDone] = useState(false);
   const [flyaways, setFlyaways] = useState<
-    { id: number; bucket: "guest" | "open" | "review" | "closed"; delta: number }[]
+    { id: number; bucket: "open" | "review" | "closed"; delta: number }[]
   >([]);
   const flyIdRef = useRef(0);
   const prevCountsRef = useRef<{
     url: string;
-    guest: number;
     open: number;
     review: number;
     closed: number;
@@ -910,7 +871,7 @@ export function PinpointPanel({
         if (reviewPermissions && !reviewPermissions.capture) return;
         if (!samePage(m.payload.url, session.currentUrl)) return;
         setPicking(false);
-        requestPreviewAction({ kind: "capture", payload: m.payload });
+        runPreviewAction.current({ kind: "capture", payload: m.payload });
       } else if (m.type === "screenshot-upload") {
         const request = pendingScreenshots.current.get(m.clientId);
         if (!request || request.expiresAt < Date.now() || !samePage(m.url, request.url) || request.shot) return;
@@ -919,22 +880,14 @@ export function PinpointPanel({
       } else if (m.type === "intent") {
         const row = rows.find((entry) => entry.annotation.id === m.id &&
           (!("threadId" in entry) || entry.threadId === threadId) && samePage(entry.annotation.url ?? "", session.currentUrl));
-        if (!row || pendingPreviewRef.current || deleteId) return;
-        if (row.guestPending && m.action === "approve") return;
+        if (!row) return;
         if (reviewPermissions && (
           (m.action === "delete" && (!reviewPermissions.delete || !("guestCanDelete" in row) || !row.guestCanDelete)) ||
           (m.action === "reply" && !reviewPermissions.reply) ||
           (m.action !== "delete" && m.action !== "reply")
         )) return;
-        if (m.action === "delete") requestRemove(m.id);
-        else if (m.action === "edit-guest" || m.action === "approve-guest") {
-          if (!row.guestPending || !("guestFeedback" in row) || !row.guestFeedback) return;
-          if (m.action === "edit-guest") {
-            setPanelOpen(true); setSettingsOpen(false); setTab("guest"); setEditGuestId(m.id);
-          } else requestPreviewAction({ kind: "approve-guest", id: m.id, feedback: row.guestFeedback });
-        } else if (m.action !== "reply" || m.text?.trim()) {
-          requestPreviewAction({ kind: m.action, id: m.id, text: m.action === "reply" ? m.text! : row.annotation.comment });
-        }
+        if (m.action !== "reply") runPreviewAction.current({ kind: m.action, id: m.id });
+        else if (m.text?.trim()) runPreviewAction.current({ kind: "reply", id: m.id, text: m.text });
       }
     };
     window.addEventListener("message", onMsg);
@@ -944,10 +897,7 @@ export function PinpointPanel({
     recordVisit,
     refresh,
     rows,
-    deleteId,
-    requestPreviewAction,
     uploadQueuedScreenshot,
-    requestRemove,
     rpc,
     showNotice,
     threadId,
@@ -1057,7 +1007,7 @@ export function PinpointPanel({
 
   // A count button with nothing in it shouldn't open an empty list — shake the
   // 0 instead (a subtle "no"). The bumped nonce restarts the CSS animation.
-  const openTab = (bucket: "guest" | "open" | "review" | "closed", count: number) => {
+  const openTab = (bucket: "open" | "review" | "closed", count: number) => {
     setSettingsOpen(false);
     if (count === 0) {
       setShake((s) => ({ bucket, n: (s?.n ?? 0) + 1 }));
@@ -1122,58 +1072,41 @@ export function PinpointPanel({
       refresh();
     }
   };
-  const approveGuest = async (id: string, feedback: GuestFeedback) => {
-    try {
-      if (reviewPermissions) throw new Error("Only the BB owner can approve guest feedback.");
-      const result = await rpc.call("approveGuestFeedback", { id, ...feedback });
-      if (result.warning) showNotice(result.warning);
-      return true;
-    } catch (cause) {
-      showNotice(cause instanceof Error ? cause.message : "Guest feedback was not approved.");
-      return false;
-    } finally { refresh(); }
-  };
-  const confirmRemove = async (id: string) => {
-    setDeleting(true);
+  const remove = async (id: string) => {
     try {
       await rpc.call("remove", { id });
-      setDeleteId(null);
     } catch (e) {
       showNotice(
         e instanceof Error && e.message ? e.message : "Action failed. Try again.",
       );
     } finally {
-      setDeleting(false);
       refresh();
     }
   };
-  const confirmPreviewAction = async () => {
-    const pending = pendingPreviewRef.current;
-    if (!pending || sendingPreview) return;
-    setSendingPreview(true);
+  const capture = async (payload: PickPayload) => {
+    const clientId = payload.clientId;
+    if (clientId && payload.screenshotExpected !== false) {
+      const requests = pendingScreenshots.current;
+      for (const [id, request] of requests) if (request.expiresAt < Date.now()) requests.delete(id);
+      if (requests.size >= 8) requests.delete(requests.keys().next().value!);
+      requests.set(clientId, { threadId, url: payload.url, expiresAt: Date.now() + 60_000, capture: null, uploading: false });
+    }
+    const result = submitPick(payload);
+    const request = clientId ? pendingScreenshots.current.get(clientId) : undefined;
+    if (request) request.capture = result.then((captured) => captured.captureId).catch(() => null);
     try {
-      if (pending.kind === "capture") {
-        const result = submitPick(pending.payload);
-        const clientId = pending.payload.clientId;
-        const request = clientId ? pendingScreenshots.current.get(clientId) : undefined;
-        if (request) {
-          request.expiresAt = Date.now() + 60_000;
-          request.capture = result.then((captured) => captured.captureId).catch(() => null);
-        }
-        await result;
-        if (clientId) uploadQueuedScreenshot(clientId);
-      } else if (pending.kind === "approve-guest") {
-        if (!await approveGuest(pending.id, pending.feedback)) return;
-      } else {
-        const saved = await act(pending.id, pending.kind === "reply" ? "feedback" : pending.kind, pending.kind === "reply" ? { note: pending.text } : undefined);
-        if (!saved) return;
-      }
-      clearPreviewRequest();
+      await result;
+      if (clientId) uploadQueuedScreenshot(clientId);
     } catch (cause) {
       showNotice(cause instanceof Error ? cause.message : "Feedback was not sent.");
-    } finally { setSendingPreview(false); }
+    }
   };
-  useEffect(() => { clearPreviewRequest(); }, [clearPreviewRequest, threadId, url]);
+  runPreviewAction.current = (action) => {
+    if (action.kind === "capture") void capture(action.payload);
+    else if (action.kind === "delete") void remove(action.id);
+    else if (action.kind === "reply") void act(action.id, "feedback", { note: action.text });
+    else void act(action.id, action.kind);
+  };
   // Answer an agent question (waiting-input) from the panel card. The
   // feedback action reopens with the note appended and re-dispatches to the
   // routing row's assignedThreadId (the thread that asked) when it still
@@ -1216,7 +1149,6 @@ export function PinpointPanel({
           authoredByAgent: a.authoredByAgent,
           authoredByGuest: a.authoredByGuest,
           guestCanDelete: a.guestCanDelete,
-          guestPending: a.guestPending,
         }))
       : [];
     win.postMessage({ __pinpoint: true, cmd: "annotations", items }, "*");
@@ -1338,22 +1270,20 @@ export function PinpointPanel({
   // Scope the panel + counts to the page in view, matching the markers, so
   // "3 open" means three on this page — not across every page you've visited.
   const pageRows = vrows.filter((r) => samePage(r.url, currentUrl));
-  const guestList = pageRows.filter((r) => r.guestPending);
   const openList = pageRows.filter(
-    (r) => !r.guestPending && (r.status === "open" || r.status === "dispatched" || r.status === "waiting-input"),
+    (r) => r.status === "open" || r.status === "dispatched" || r.status === "waiting-input",
   );
-  // Finished agent work only; guest requests and questions have separate stages.
-  const reviewList = pageRows.filter((r) => !r.guestPending && r.status === "ready");
+  // Finished agent work only; questions stay in the open stage.
+  const reviewList = pageRows.filter((r) => r.status === "ready");
   const closedList = pageRows.filter(
-    (r) => !r.guestPending && (r.status === "approved" || r.status === "dismissed"),
+    (r) => r.status === "approved" || r.status === "dismissed",
   );
   const tabList =
-    tab === "guest" ? guestList : tab === "open" ? openList : tab === "review" ? reviewList : closedList;
+    tab === "open" ? openList : tab === "review" ? reviewList : closedList;
 
   useEffect(() => {
     const cur = {
       url: currentUrl,
-      guest: guestList.length,
       open: openList.length,
       review: reviewList.length,
       closed: closedList.length,
@@ -1366,10 +1296,10 @@ export function PinpointPanel({
     if (!prev || prev.url !== cur.url) return;
     const spawned: {
       id: number;
-      bucket: "guest" | "open" | "review" | "closed";
+      bucket: "open" | "review" | "closed";
       delta: number;
     }[] = [];
-    (["guest", "open", "review", "closed"] as const).forEach((b) => {
+    (["open", "review", "closed"] as const).forEach((b) => {
       const delta = cur[b] - prev[b];
       if (delta !== 0) {
         flyIdRef.current += 1;
@@ -1377,9 +1307,9 @@ export function PinpointPanel({
       }
     });
     if (spawned.length) setFlyaways((f) => [...f, ...spawned]);
-  }, [guestList.length, openList.length, reviewList.length, closedList.length, currentUrl]);
+  }, [openList.length, reviewList.length, closedList.length, currentUrl]);
 
-  const flyFor = (bucket: "guest" | "open" | "review" | "closed", color: string) =>
+  const flyFor = (bucket: "open" | "review" | "closed", color: string) =>
     flyaways
       .filter((f) => f.bucket === bucket)
       .map((f) => (
@@ -1394,7 +1324,7 @@ export function PinpointPanel({
         </span>
       ));
 
-  const toolbarWidth = Math.min(352, Math.max(44, browserW - FAB_MARGIN * 2));
+  const toolbarWidth = Math.min(308, Math.max(44, browserW - FAB_MARGIN * 2));
   const toolbarLeft = fabPos ? Math.max(FAB_MARGIN, Math.min(fabPos.x + 44 - toolbarWidth, browserW - toolbarWidth - FAB_MARGIN)) : 0;
 
   return (
@@ -1587,7 +1517,7 @@ export function PinpointPanel({
               >
                 {tabList.length === 0 ? (
                   <p className="px-1 py-4 text-center text-[12px] text-neutral-500">
-                    {tab === "guest" ? "No guest feedback." : tab === "open"
+                    {tab === "open"
                       ? "No open comments."
                       : tab === "review"
                         ? "Nothing awaiting review."
@@ -1600,9 +1530,6 @@ export function PinpointPanel({
                         key={r.id}
                         row={r}
                         reviewPermissions={reviewPermissions}
-                        onApproveGuest={(feedback) => approveGuest(r.id, feedback)}
-                        editRequested={editGuestId === r.id}
-                        onEditStarted={clearGuestEditRequest}
                         learningEnabled={cfg?.clasiLearning === true}
                         onApprove={(learning) =>
                           void act(r.id, "approve", { learning, approvedLearning: r.proposedLearning })
@@ -1612,7 +1539,7 @@ export function PinpointPanel({
                         }
                         onSend={() => void act(r.id, "redispatch")}
                         onReply={(text) => void reply(r.id, text)}
-                        onDelete={() => requestRemove(r.id)}
+                        onDelete={() => void remove(r.id)}
                         onReveal={() => reveal(r)}
                         loadThumb={() =>
                           rpc
@@ -1713,17 +1640,6 @@ export function PinpointPanel({
                   <span key={shake?.bucket === "open" ? `s${shake.n}` : "open"} className={`absolute right-1 top-0.5 text-[9px] font-semibold leading-none tabular-nums ${shake?.bucket === "open" ? "pp-shake" : ""}`}>{openList.length}</span>
                 </button>
                 <button
-                  aria-label="Guest feedback"
-                  aria-description="Guest comments waiting for your approval before processing"
-                  aria-pressed={tab === "guest"}
-                  title="Guest feedback"
-                  onClick={() => openTab("guest", guestList.length)}
-                  className={`pp-toolbar-button relative flex min-w-0 flex-1 items-center justify-center border-l border-neutral-800 transition-colors hover:bg-neutral-800 [&_svg]:size-4 ${tab === "guest" ? "bg-neutral-800" : ""} ${guestList.length ? "text-sky-400" : "text-neutral-500"}`}
-                >
-                  <Icon name="Guests" aria-hidden />
-                  <span key={shake?.bucket === "guest" ? `s${shake.n}` : "guest"} className={`absolute right-1 top-0.5 text-[9px] font-semibold leading-none tabular-nums ${shake?.bucket === "guest" ? "pp-shake" : ""}`}>{guestList.length}</span>
-                </button>
-                <button
                   aria-label="Agent feedback"
                   aria-description="Finished agent work waiting for your review"
                   aria-pressed={tab === "review"}
@@ -1779,16 +1695,14 @@ export function PinpointPanel({
                 <span className="min-w-0 flex-1" />
                 <span className="min-w-0 flex-1" />
                 <span className="relative min-w-0 flex-1">{flyFor("open", "text-white")}</span>
-                <span className="relative min-w-0 flex-1">{flyFor("guest", "text-sky-400")}</span>
                 <span className="relative min-w-0 flex-1">{flyFor("review", "text-amber-500")}</span>
                 <span className="relative min-w-0 flex-1">{flyFor("closed", "text-neutral-400")}</span>
                 <span className="min-w-0 flex-1" />
                 <span className="min-w-0 flex-1" />
               </div>
             ) : null}
-            {!panelOpen && (guestList.length > 0 || openList.length > 0 || reviewList.length > 0) ? (
+            {!panelOpen && (openList.length > 0 || reviewList.length > 0) ? (
               <div className="pointer-events-none absolute -right-1.5 -top-1.5 z-40 flex flex-col items-end">
-                {guestList.length > 0 ? <span aria-label={`${guestList.length} guest feedback`} className="relative z-10 inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-sky-800 px-1.5 text-[10px] font-bold leading-none tabular-nums text-white shadow-sm ring-2 ring-neutral-900">{guestList.length}</span> : null}
                 {openList.length > 0 ? (
                   <span
                     aria-label={`${openList.length} unaddressed`}
@@ -1811,40 +1725,6 @@ export function PinpointPanel({
         ) : null}
       </div>
 
-      <Dialog open={deleteId !== null} onOpenChange={(open) => { if (!open && !deleting) setDeleteId(null); }}>
-        <DialogContent hideCloseButton onOpenAutoFocus={(event) => { event.preventDefault(); cancelDeleteRef.current?.focus(); }} onAfterCloseAutoFocus={() => deleteTriggerRef.current?.focus()}>
-          <DialogHeader>
-            <DialogTitle>Delete feedback?</DialogTitle>
-            <DialogDescription>
-              “{rows.find((row) => row.annotation.id === deleteId)?.annotation.comment.slice(0, 160) || deleteId}” and its screenshots will be permanently removed.
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter className="flex-row justify-end">
-            <Button ref={cancelDeleteRef} autoFocus data-overlay-initial-focus variant="outline" disabled={deleting} onClick={() => setDeleteId(null)}>Cancel</Button>
-            <Button variant="destructive" disabled={deleting || deleteId === null} onClick={() => { if (deleteId) void confirmRemove(deleteId); }}>{deleting ? "Deleting…" : "Delete"}</Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-      <Dialog open={pendingPreview !== null} onOpenChange={(open) => { if (!open && !sendingPreview) clearPreviewRequest(); }}>
-        <DialogContent hideCloseButton onOpenAutoFocus={(event) => { event.preventDefault(); previewCancelRef.current?.focus(); }} onAfterCloseAutoFocus={() => previewTriggerRef.current?.focus()}>
-          <DialogHeader>
-            <DialogTitle>{pendingPreview?.kind === "capture" ? "Send feedback?" : pendingPreview?.kind === "reply" ? "Send reply?" : pendingPreview?.kind === "approve-guest" ? "Approve guest feedback?" : pendingPreview?.kind === "approve" ? "Approve feedback?" : "Dismiss feedback?"}</DialogTitle>
-            <DialogDescription>{pendingPreview?.kind === "approve" ? "Approve this fix only. No learning will be saved." : pendingPreview?.kind === "approve-guest" ? "Send this guest feedback to the agent for processing. This does not approve finished work or save learning." : "This request came from the preview page. Confirm it here in BB."}</DialogDescription>
-          </DialogHeader>
-          {pendingPreview ? <div className="max-h-[40dvh] space-y-2 overflow-y-auto break-words text-sm">
-            <p className="break-all text-xs text-muted-foreground">{pendingPreview.kind === "capture" ? pendingPreview.payload.url : currentUrl}</p>
-            {pendingPreview.kind === "approve-guest" ? <>
-              {pendingPreview.feedback.capture ? <><p className="whitespace-pre-wrap">{pendingPreview.feedback.capture.comment}</p>{pendingPreview.feedback.capture.textNew !== null ? <pre className="whitespace-pre-wrap break-words">{pendingPreview.feedback.capture.textNew}</pre> : null}</> : null}
-              {pendingPreview.feedback.messages.map((message) => <p key={message.id} className="whitespace-pre-wrap">{message.content}</p>)}
-            </> : <p className="whitespace-pre-wrap">{pendingPreview.kind === "capture" ? pendingPreview.payload.comment : pendingPreview.text}</p>}
-            {pendingPreview.kind === "capture" && pendingPreview.payload.kind === "text-edit" ? <div className="space-y-2"><p className="text-xs text-muted-foreground">Replace</p><pre className="whitespace-pre-wrap break-words">{pendingPreview.payload.textOld}</pre><p className="text-xs text-muted-foreground">With</p><pre className="whitespace-pre-wrap break-words">{pendingPreview.payload.textNew}</pre></div> : null}
-          </div> : null}
-          <DialogFooter className="flex-row justify-end">
-            <Button ref={previewCancelRef} autoFocus data-overlay-initial-focus variant="outline" disabled={sendingPreview} onClick={clearPreviewRequest}>Cancel</Button>
-            <Button disabled={sendingPreview} onClick={() => void confirmPreviewAction()}>{sendingPreview ? "Saving…" : pendingPreview?.kind === "approve" || pendingPreview?.kind === "approve-guest" ? "Approve" : pendingPreview?.kind === "dismiss" ? "Dismiss" : "Send"}</Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
     </div>
   );
 }
@@ -1853,9 +1733,6 @@ export function FeedbackRow({
   row,
   learningEnabled = false,
   reviewPermissions,
-  onApproveGuest,
-  editRequested = false,
-  onEditStarted,
   onApprove,
   onRetryLearning,
   onSend,
@@ -1867,9 +1744,6 @@ export function FeedbackRow({
   row: ViewRow;
   learningEnabled?: boolean;
   reviewPermissions?: GuestPermissions;
-  onApproveGuest?: (feedback: GuestFeedback) => Promise<boolean>;
-  editRequested?: boolean;
-  onEditStarted?: () => void;
   onApprove: (learningOptIn: boolean) => void;
   onRetryLearning: () => void;
   onSend: () => void;
@@ -1878,23 +1752,9 @@ export function FeedbackRow({
   onReveal: () => void;
   loadThumb?: () => Promise<{ mime: string; data: string } | null>;
 }) {
-  const dim = !row.guestPending && (row.status === "approved" || row.status === "dismissed");
+  const dim = row.status === "approved" || row.status === "dismissed";
   const msgs = row.thread;
   const firstHumanIndex = msgs.findIndex((message) => message.role === "human");
-  const [editingGuest, setEditingGuest] = useState(false);
-  const [guestDraft, setGuestDraft] = useState(row.guestFeedback);
-  const [approvingGuest, setApprovingGuest] = useState(false);
-  const cardRef = useRef<HTMLLIElement>(null);
-  useEffect(() => {
-    if (editRequested) { setEditingGuest(true); onEditStarted?.(); }
-  }, [editRequested, onEditStarted]);
-  useEffect(() => {
-    if (!editingGuest) setGuestDraft(row.guestFeedback);
-  }, [row.guestFeedback?.revision, editingGuest]);
-  useEffect(() => {
-    if (editingGuest) cardRef.current?.querySelector<HTMLTextAreaElement>("[data-guest-editor]")?.focus();
-  }, [editingGuest]);
-  const cancelGuestEdit = () => { setGuestDraft(row.guestFeedback); setEditingGuest(false); };
   // Learning opt-in (R12): UNCHECKED by default — approving without ticking
   // it writes nothing anywhere (AE4).
   const [learnOptIn, setLearnOptIn] = useState(false);
@@ -1923,7 +1783,6 @@ export function FeedbackRow({
   }, [row.id, hasShot]);
   return (
     <li
-      ref={cardRef}
       className="group cursor-pointer rounded-lg bg-[#161616] p-2.5"
       onClick={onReveal}
       title="Scroll to this comment in the page"
@@ -1939,16 +1798,11 @@ export function FeedbackRow({
               {row.textOld ?? ""}
             </span>
             <span className="mx-1 text-neutral-500">→</span>
-            {editingGuest && guestDraft?.capture && row.kind === "text-edit" ? (
-              <GuestTextEditor value={guestDraft.capture.textNew ?? ""} label="Edit proposed text" maxLength={500} onCancel={cancelGuestEdit}
-                onChange={(value) => setGuestDraft({ ...guestDraft, capture: { ...guestDraft.capture!, textNew: value } })} />
-            ) : <span className={dim ? "text-neutral-400" : "text-neutral-100"}>{row.textNew ?? ""}</span>}
+            <span className={dim ? "text-neutral-400" : "text-neutral-100"}>{row.textNew ?? ""}</span>
           </div>
         </div>
       ) : null}
       {msgs.map((m, i) => {
-        const pendingMessage = m.id ? guestDraft?.messages.find((message) => message.id === m.id) : null;
-        const pendingCapture = !m.id ? guestDraft?.capture : null;
         return m.role === "agent" ? (
           <div
             key={i}
@@ -1974,17 +1828,9 @@ export function FeedbackRow({
             <span className="text-[9px] font-semibold uppercase tracking-wider text-[#8a8a8a]">
               {m.guest ? `${guestLabel(m.guestRef)}${m.ownerEdited ? " · edited" : ""}` : "You"}
             </span>
-            {editingGuest && (pendingMessage || pendingCapture) ? (
-              <GuestTextEditor value={pendingMessage?.content ?? pendingCapture!.comment} label={pendingMessage ? "Edit guest reply" : "Edit guest comment"} onCancel={cancelGuestEdit}
-                onChange={(value) => {
-                  if (!guestDraft) return;
-                  setGuestDraft(pendingMessage
-                    ? { ...guestDraft, messages: guestDraft.messages.map((message) => message.id === pendingMessage.id ? { ...message, content: value } : message) }
-                    : { ...guestDraft, capture: { ...guestDraft.capture!, comment: value } });
-                }} />
-            ) : <p className={`mt-0.5 whitespace-pre-wrap text-[13px] leading-snug ${dim ? "text-neutral-400" : "text-[#f0f0f0]"}`}>
+            <p className={`mt-0.5 whitespace-pre-wrap text-[13px] leading-snug ${dim ? "text-neutral-400" : "text-[#f0f0f0]"}`}>
               {m.content || <span className="text-neutral-500">(no comment)</span>}
-            </p>}
+            </p>
             {thumb && i === firstHumanIndex ? (
               <img
                 src={`data:${thumb.mime};base64,${thumb.data}`}
@@ -1996,13 +1842,13 @@ export function FeedbackRow({
           </div>
         );
       })}
-      {!row.guestPending && row.status === "ready" && row.receipt ? (
+      {row.status === "ready" && row.receipt ? (
         <ReceiptSection
           receipt={row.receipt}
           warning={row.receiptAnchorWarning}
         />
       ) : null}
-      {!reviewPermissions && !row.guestPending && row.proposedLearning ? (
+      {!reviewPermissions && row.proposedLearning ? (
         <LearningSection
           row={row}
           enabled={learningEnabled}
@@ -2011,22 +1857,7 @@ export function FeedbackRow({
           onRetry={onRetryLearning}
         />
       ) : null}
-      {!reviewPermissions && row.guestPending ? (
-        <div className="mt-2 flex items-center gap-1.5" onClick={(event) => event.stopPropagation()}>
-          <ActionButton icon="Trash2" label="Delete" onClick={onDelete} disabled={approvingGuest} />
-          <button type="button" aria-label={editingGuest ? "Cancel edit" : "Edit"} title={editingGuest ? "Cancel edit" : "Edit"}
-            disabled={approvingGuest} onClick={() => editingGuest ? cancelGuestEdit() : setEditingGuest(true)}
-            className="inline-flex h-8 min-w-0 flex-1 items-center justify-center gap-2 rounded-2xl border border-[#262626] bg-[#171717] px-3 text-[12px] text-neutral-300 hover:bg-neutral-800 [&_svg]:size-3.5">
-            <Icon name={editingGuest ? "X" : "Edit"} aria-hidden />{editingGuest ? "Cancel" : "Edit"}
-          </button>
-          <ActionButton icon="Check" label="Approve guest feedback" accent disabled={approvingGuest || !guestDraft || !onApproveGuest}
-            onClick={() => {
-              if (!guestDraft || !onApproveGuest || approvingGuest) return;
-              setApprovingGuest(true);
-              void onApproveGuest(guestDraft).then((ok) => { if (ok) setEditingGuest(false); }).finally(() => setApprovingGuest(false));
-            }} />
-        </div>
-      ) : <ReplyBox
+      <ReplyBox
         onReply={onReply}
         onDelete={onDelete}
         allowReply={!reviewPermissions || reviewPermissions.reply}
@@ -2035,7 +1866,7 @@ export function FeedbackRow({
       >
         {!reviewPermissions && row.status === "ready" ? <ActionButton icon="Check" label="Approve" accent onClick={() => onApprove(learningEnabled && learnOptIn)} /> : null}
         {!reviewPermissions && row.status === "open" && row.lastError ? <ActionButton icon="RotateCcw" label="Retry send" onClick={onSend} /> : null}
-      </ReplyBox>}
+      </ReplyBox>
       {row.status === "open" && row.lastError ? (
         <div className="mt-1.5 rounded-md bg-red-950 px-2 py-1.5">
           <p className="text-[11px] leading-snug text-red-400">
@@ -2192,38 +2023,8 @@ function ReceiptSection({
   );
 }
 
-function GuestTextEditor({ value, onChange, label, onCancel, maxLength = 4_000 }: {
-  value: string; onChange: (value: string) => void; label: string; onCancel: () => void; maxLength?: number;
-}) {
-  const input = useRef<HTMLTextAreaElement>(null);
-  const resize = useCallback(() => {
-    const node = input.current;
-    if (!node) return;
-    node.style.height = "32px";
-    const height = node.scrollHeight + 2;
-    node.style.height = `${Math.min(160, Math.max(32, height))}px`;
-    node.style.overflowY = height > 160 ? "auto" : "hidden";
-  }, []);
-  useEffect(resize, [resize, value]);
-  useEffect(() => {
-    const node = input.current;
-    if (!node) return;
-    let width = node.clientWidth;
-    const observer = new ResizeObserver(() => {
-      if (node.clientWidth !== width) { width = node.clientWidth; resize(); }
-    });
-    observer.observe(node);
-    return () => observer.disconnect();
-  }, [resize]);
-  return <textarea ref={input} data-guest-editor aria-label={label} value={value} maxLength={maxLength} rows={1}
-    onChange={(event) => onChange(event.target.value)}
-    onClick={(event) => event.stopPropagation()}
-    onKeyDown={(event) => { event.stopPropagation(); if (event.key === "Escape") { event.preventDefault(); onCancel(); } }}
-    className="mt-1 block max-h-40 w-full min-w-0 resize-none overflow-y-auto rounded-md border border-neutral-700 bg-[#171717] px-2 py-1.5 text-[13px] leading-snug text-neutral-100 outline-none focus:border-neutral-500" />;
-}
-
-// Follow-up stays available after guest approval. Sending appends the note,
-// reopens if needed, and re-dispatches; guest replies remain held.
+// Follow-up stays available on every card. Sending appends the note,
+// reopens if needed, and re-dispatches.
 function ReplyBox({
   onReply,
   onDelete,

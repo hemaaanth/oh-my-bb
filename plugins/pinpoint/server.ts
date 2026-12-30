@@ -10,7 +10,6 @@
 //     bb tool (pinpoint_resolve) OR the universal `bb pinpoint ready` CLI;
 //   * the panel is the approve / re-feedback surface.
 import { existsSync, readFileSync } from "node:fs";
-import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -25,7 +24,7 @@ import {
 import {
   guestCaptureInputSchema, guestCaptureReceiptSchema, guestReviewScopeSchema,
   guestRowInputSchema, guestRowSchema, preparedGuestResourceSchema, publicGuestAnnotationSchema,
-  guestFeedbackSchema, guestActorSchema, guestPassScopeShape, type GuestFeedback,
+  guestActorSchema, guestPassScopeShape,
   type GuestActor, type GuestReviewScope, type GuestRow,
 } from "./lib/guest-review";
 import { GuestScreenshotGrants } from "./lib/guest-screenshots";
@@ -265,8 +264,6 @@ const rowSchema = z.object({
   screenshots: z.array(z.enum(screenshotKinds)),
   createdAt: z.number(),
   updatedAt: z.number(),
-  guestPending: z.boolean(),
-  guestFeedback: guestFeedbackSchema.nullable(),
 });
 const agentProfileSpawnOutputSchema = z.object({
   threadId: z.string(),
@@ -416,10 +413,6 @@ export const rpcContract = defineRpcContract({
     output: z.object({ ok: z.literal(true) }),
   },
   ...guestRpcContract,
-  approveGuestFeedback: {
-    input: guestFeedbackSchema.extend({ id: z.string() }).strict(),
-    output: z.object({ row: rowSchema, warning: z.string().optional() }),
-  },
   uploadScreenshot: {
     input: z.object({
       threadId: z.string(), clientId: z.string().regex(/^pp_[a-z0-9]{4,24}$/),
@@ -959,17 +952,10 @@ export const PICKER_JS = `
       del.innerHTML='<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2m2 0v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/></svg>';
       del.onclick=function(){ post({type:'intent',id:viewData.id,action:'delete'}); closePopup(); };
       if(!PP.reviewPermissions||(PP.reviewPermissions.delete&&viewData.guestCanDelete))row.appendChild(del);
-      if(!PP.reviewPermissions&&!viewData.guestPending&&viewData.status==='ready'){
+      if(!PP.reviewPermissions&&viewData.status==='ready'){
         var ap=document.createElement('button'); ap.type='button'; ap.className='pp-act ok'; ap.title='Approve'; ap.setAttribute('aria-label','Approve'); ap.innerHTML=CHK;
         ap.onclick=function(){ post({type:'intent',id:viewData.id,action:'approve'}); closePopup(); };
         row.appendChild(ap);
-      }
-      if(!PP.reviewPermissions&&viewData.guestPending){
-        var edit=document.createElement('button'); edit.type='button'; edit.className='pp-act'; edit.style.flex='1'; edit.style.width='auto'; edit.title='Edit'; edit.setAttribute('aria-label','Edit'); edit.textContent='Edit';
-        edit.onclick=function(){ post({type:'intent',id:viewData.id,action:'edit-guest'}); closePopup(); }; row.appendChild(edit);
-        var approve=document.createElement('button'); approve.type='button'; approve.className='pp-act ok'; approve.title='Approve guest feedback'; approve.setAttribute('aria-label','Approve guest feedback'); approve.innerHTML=CHK;
-        approve.onclick=function(){ post({type:'intent',id:viewData.id,action:'approve-guest'}); closePopup(); }; row.appendChild(approve);
-        pop.appendChild(row); document.documentElement.appendChild(pop); positionPopup(); return;
       }
     }
     var ta=document.createElement('textarea'); ta.rows=1; ta.placeholder=viewData?(viewData.status==='waiting-input'?'Answer…':'Add feedback…'):'What should change?'; row.appendChild(ta);
@@ -1333,7 +1319,6 @@ export default async function plugin(bb: BbPluginApi) {
   function toOut(
     row: DbRow,
     kinds?: ScreenshotKind[],
-    includeGuestFeedback = true,
   ): z.infer<typeof rowSchema> {
     const reviewState = reviewStateSchema.parse(row.review_state);
     const routing = routingFor(row);
@@ -1354,45 +1339,21 @@ export default async function plugin(bb: BbPluginApi) {
           : (kinds ?? screenshotKindsFor(db, row.id)),
       createdAt: row.created_at,
       updatedAt: row.updated_at,
-      guestPending: guestPendingFor(row, annotation),
-      guestFeedback: includeGuestFeedback ? guestFeedbackFor(row, annotation) : null,
     };
   }
 
-  function heldForOwner(row: DbRow): boolean {
-    return annotationFor(row).pinpoint.guestReview?.pendingOwnerDispatch === true;
-  }
-  function guestPendingFor(row: DbRow, annotation = annotationFor(row)): boolean {
-    return (row.review_state === "open" && annotation.pinpoint.guestReview?.pendingOwnerDispatch === true) ||
-      annotation.thread.some((message) => message.guest && message.pendingOwnerDispatch);
-  }
-  function guestFeedbackFor(row: DbRow, annotation = annotationFor(row)): GuestFeedback | null {
-    if (!guestPendingFor(row, annotation)) return null;
-    const capture = annotation.pinpoint.guestReview?.pendingOwnerDispatch
-      ? { comment: annotation.comment, textNew: annotation.kind === "text-edit" ? annotation.textNew ?? null : null } : null;
-    const messages = annotation.thread.filter((message) => message.guest && message.pendingOwnerDispatch)
-      .map(({ id, content }) => ({ id, content }));
-    const revision = createHash("sha256").update(JSON.stringify({ id: row.id, capture, messages })).digest("hex");
-    return { revision, capture, messages };
-  }
+  // Rows from 0.3.2 and older can carry the guest text an owner edited during
+  // approval. The agent gets only the approved text.
   function annotationForAgent(row: DbRow): AfsAnnotation {
     const annotation = annotationFor(row);
     if (!annotation.pinpoint.guestOriginal &&
-        !annotation.thread.some((message) => message.guestOriginalContent !== undefined || (message.guest && message.pendingOwnerDispatch))) return annotation;
+        !annotation.thread.some((message) => message.guestOriginalContent !== undefined)) return annotation;
     const { guestOriginal: _original, ...context } = annotation.pinpoint;
-    const thread: AfsAnnotation["thread"] = [];
-    for (const message of annotation.thread) {
-      if (message.guest && message.pendingOwnerDispatch) continue;
-      if (message.guestOriginalContent === undefined) thread.push(message);
-      else {
-        const { guestOriginalContent: _originalContent, ...visible } = message;
-        thread.push(visible);
-      }
-    }
-    return { ...annotation, pinpoint: annotation.pinpoint.guestOriginal ? context : annotation.pinpoint, thread };
+    const thread = annotation.thread.map(({ guestOriginalContent: _originalContent, ...visible }) => visible);
+    return { ...annotation, pinpoint: context, thread };
   }
   function toAgentOut(row: DbRow, kinds?: ScreenshotKind[]) {
-    return { ...toOut(row, kinds, false), annotation: annotationForAgent(row), guestPending: false };
+    return { ...toOut(row, kinds), annotation: annotationForAgent(row) };
   }
   function guestScopedRow(scope: GuestReviewScope, id: string): DbRow {
     const target = new URL(scope.url);
@@ -1408,10 +1369,11 @@ export default async function plugin(bb: BbPluginApi) {
     const source = annotationFor(row).pinpoint.guestReview;
     return !source || source.reviewRef === actor.reviewRef;
   }
+  // A guest may delete only its own feedback, and only while it is still open.
   function canGuestDelete(row: DbRow, actor: GuestActor): boolean {
     const source = annotationFor(row).pinpoint.guestReview;
-    return row.review_state === "open" && source?.pendingOwnerDispatch === true &&
-      source.reviewRef === actor.reviewRef && source.participantRef === actor.participantRef;
+    return row.review_state === "open" &&
+      source?.reviewRef === actor.reviewRef && source.participantRef === actor.participantRef;
   }
   // A guest sees only guest replies from its own review. Older replies without a
   // review fall back to the row's review, so replies on owner rows stay hidden.
@@ -1432,7 +1394,8 @@ export default async function plugin(bb: BbPluginApi) {
       summary: row.summary,
       screenshots: annotation.kind === "text-edit" ? [] : kinds,
       createdAt: row.created_at,
-      guestPending: guestPendingFor(row, annotation),
+      // Nothing is held for the owner any more. The field stays for Session Share 0.14.1 and older.
+      guestPending: false,
       guestCanDelete: canGuestDelete(row, actor),
       authoredByGuest: annotation.pinpoint.guestReview !== undefined,
     };
@@ -1446,23 +1409,20 @@ export default async function plugin(bb: BbPluginApi) {
   const activeByThread = new Map<string, { agent: number; user: number }>();
   const INBOX_BUCKETS = `
        COALESCE(SUM(CASE WHEN review_state='open' THEN 1 ELSE 0 END),0) AS open,
-       COALESCE(SUM(CASE WHEN review_state IN ('ready','waiting-input') THEN 1 ELSE 0 END),0) AS blocked,
-       COALESCE(SUM(CASE WHEN review_state='open' AND json_valid(payload)
-         THEN CASE WHEN json_extract(payload,'$.pinpoint.guestReview.pendingOwnerDispatch')=1 THEN 1 ELSE 0 END
-         ELSE 0 END),0) AS held`;
-  function cacheActive(threadId: string, row: { open: number; blocked: number; held: number }) {
-    const agent = row.open - row.held;
-    const user = row.blocked + row.held;
+       COALESCE(SUM(CASE WHEN review_state IN ('ready','waiting-input') THEN 1 ELSE 0 END),0) AS blocked`;
+  function cacheActive(threadId: string, row: { open: number; blocked: number }) {
+    const agent = row.open;
+    const user = row.blocked;
     if (agent > 0 || user > 0) activeByThread.set(threadId, { agent, user });
     else activeByThread.delete(threadId);
   }
   function refreshActive(threadId: string) {
     const row = db.prepare(`SELECT ${INBOX_BUCKETS} FROM annotations WHERE thread_id=?`)
-      .get(threadId) as { open: number; blocked: number; held: number };
+      .get(threadId) as { open: number; blocked: number };
     cacheActive(threadId, row);
   }
   for (const row of db.prepare(`SELECT thread_id AS t, ${INBOX_BUCKETS} FROM annotations GROUP BY thread_id`)
-    .all() as { t: string; open: number; blocked: number; held: number }[]) cacheActive(row.t, row);
+    .all() as { t: string; open: number; blocked: number }[]) cacheActive(row.t, row);
 
   function publishChange(row: DbRow): void {
     refreshActive(row.thread_id);
@@ -1480,16 +1440,12 @@ export default async function plugin(bb: BbPluginApi) {
   function resolveOutcome(
     input: Parameters<typeof applyResolveOutcome>[1],
   ): ReturnType<typeof applyResolveOutcome> {
-    const row = getRow(input.id);
-    if (row && heldForOwner(row)) return { ok: false, error: "Guest feedback needs owner approval in Guest feedback." };
     const result = applyResolveOutcome(db, input);
     if (result.ok) publishChange(result.row);
     return result;
   }
 
   function approveAnnotation(id: string): MutationResult {
-    const row = getRow(id);
-    if (row && guestPendingFor(row)) return { ok: false, error: "Approve the pending guest feedback for processing before completing this item." };
     const result = storeApprove(db, id);
     if (result.ok) publishChange(result.row);
     return result;
@@ -1519,6 +1475,11 @@ export default async function plugin(bb: BbPluginApi) {
   ): Promise<{ ok: true } | { ok: false; error: string }> {
     const result = storeRemove(db, id);
     if (!result.ok) return result;
+    await afterDelete(result);
+    return { ok: true };
+  }
+  async function afterDelete(result: Extract<ReturnType<typeof storeRemove>, { ok: true }>): Promise<void> {
+    const id = result.row.id;
     publishChange(result.row);
     const workflow = workflowStateFor(
       reviewStateSchema.catch("open").parse(result.row.review_state),
@@ -1542,7 +1503,6 @@ export default async function plugin(bb: BbPluginApi) {
         bb.log.warn(`delete cancellation for ${id} failed: ${String(cause)}`);
       }
     }
-    return { ok: true };
   }
 
   // Rows for a project as the frontend/CLI shape, filtered by the UI workflow
@@ -1550,16 +1510,14 @@ export default async function plugin(bb: BbPluginApi) {
   function listForProject(
     projectId: string,
     workflowState?: WorkflowState,
-    includeHeld = false,
   ): z.infer<typeof rowSchema>[] {
     const dbRows = db
       .prepare(
         `SELECT * FROM annotations WHERE project_id=? ORDER BY created_at DESC`,
       )
       .all(projectId) as DbRow[];
-    const visible = includeHeld ? dbRows : dbRows.filter((row) => !heldForOwner(row));
-    const kinds = screenshotKindsForMany(db, visible.map((r) => r.id));
-    const rows = visible.map((r) => includeHeld ? toOut(r, kinds.get(r.id) ?? []) : toAgentOut(r, kinds.get(r.id) ?? []));
+    const kinds = screenshotKindsForMany(db, dbRows.map((r) => r.id));
+    const rows = dbRows.map((r) => toAgentOut(r, kinds.get(r.id) ?? []));
     if (workflowState)
       return rows.filter((r) => r.workflowState === workflowState);
     // Default = the agent's inbox. waiting-input and ready are the USER's
@@ -2039,7 +1997,6 @@ export default async function plugin(bb: BbPluginApi) {
   async function dispatch(id: string, followUp = false): Promise<DispatchOutcome> {
     const row = getRow(id);
     if (!row) return "missing";
-    if (heldForOwner(row)) return "not-staged";
     // Follow-ups (replies, feedback) go back to the thread already working
     // this item; a full re-dispatch (conversation embedded by messageFor)
     // only happens when that thread is gone.
@@ -2323,7 +2280,7 @@ export default async function plugin(bb: BbPluginApi) {
     if (guestActor && !projectId) throw new Error("The review thread is unavailable.");
     const normalizedInput = input.kind === "text-edit" ? { ...input, screenshotExpected: false } : input;
     const annotation = createAfsAnnotation(id, normalizedInput, now);
-    if (guestActor) annotation.pinpoint.guestReview = { ...guestActor, pendingOwnerDispatch: true };
+    if (guestActor) annotation.pinpoint.guestReview = { ...guestActor };
     db.transaction(() => {
       stillAllowed?.();
       db.prepare(
@@ -2352,8 +2309,7 @@ export default async function plugin(bb: BbPluginApi) {
     const created = getRow(id)!;
     publishChange(created);
     const createdOut = toOut(created);
-    // A guest may store feedback, never choose a provider, spawn, send or learn.
-    if (guestActor) return { row: createdOut, dispatched: false, captureId: id };
+    // Guest feedback goes to the agent like the owner's. Guests still never choose a provider or learn.
     const { autoDispatch } = await settings.get();
     let dispatched = false;
     try { dispatched = autoDispatch ? (await dispatch(id)) === "sent" : false; }
@@ -2413,57 +2369,6 @@ export default async function plugin(bb: BbPluginApi) {
       passes.revoke(reviewRef);
       return { ok: true as const };
     },
-    async approveGuestFeedback(input) {
-      const approved = db.transaction(() => {
-        const row = getRow(input.id);
-        if (!row) throw new Error("Feedback is no longer available.");
-        const annotation = annotationFor(row);
-        const pending = guestFeedbackFor(row, annotation);
-        if (!pending || pending.revision !== input.revision) throw new Error("Guest feedback changed. Review the latest comments before approving.");
-        if (Boolean(input.capture) !== Boolean(pending.capture) ||
-            input.messages.length !== pending.messages.length ||
-            input.messages.some((message, index) => message.id !== pending.messages[index]!.id)) {
-          throw new Error("Approval must include the exact pending guest feedback.");
-        }
-        if (input.capture && annotation.kind !== "text-edit" && (!input.capture.comment.trim() || input.capture.textNew !== null)) {
-          throw new Error("Guest feedback needs a comment, not a text edit.");
-        }
-        if (input.capture && annotation.kind === "text-edit" && input.capture.textNew === null) throw new Error("A text edit needs its proposed text.");
-        const captureChanged = input.capture && pending.capture &&
-          (input.capture.comment !== pending.capture.comment || input.capture.textNew !== pending.capture.textNew);
-        let index = 0;
-        const edited: AfsAnnotation = {
-          ...annotation,
-          ...(input.capture ? { comment: input.capture.comment, ...(annotation.kind === "text-edit" ? { textNew: input.capture.textNew! } : {}) } : {}),
-          pinpoint: {
-            ...annotation.pinpoint,
-            ...(input.capture && annotation.pinpoint.guestReview ? {
-              guestReview: { ...annotation.pinpoint.guestReview, pendingOwnerDispatch: false },
-            } : {}),
-            ...(captureChanged ? { guestOriginal: annotation.pinpoint.guestOriginal ?? pending.capture! } : {}),
-          },
-          thread: annotation.thread.map((message) => {
-            if (!message.guest || !message.pendingOwnerDispatch) return message;
-            const content = input.messages[index++]!.content;
-            return {
-              ...message, content, pendingOwnerDispatch: false,
-              ...(content !== message.content ? { guestOriginalContent: message.guestOriginalContent ?? message.content } : {}),
-            };
-          }),
-        };
-        storeWriteAnnotation(db, row, edited, reviewStateSchema.parse(row.review_state), row.summary);
-        const reopened = storeReopen(db, row.id);
-        if (!reopened.ok) throw new Error(reopened.error);
-        return reopened.row;
-      })();
-      publishChange(approved);
-      const outcome = await dispatch(input.id, true);
-      const latest = getRow(input.id);
-      if (!latest) throw new Error("Feedback was deleted during approval.");
-      const warning = outcome === "failed" ? "Feedback approved, but the agent could not be reached. Retry from this card." :
-        outcome === "busy" ? "Feedback approved. A delivery is already in progress." : undefined;
-      return { row: toOut(latest), ...(warning ? { warning } : {}) };
-    },
     async captureGuest(input, context) {
       const ticket = passes.check(context, input);
       const target = new URL(input.url);
@@ -2490,24 +2395,31 @@ export default async function plugin(bb: BbPluginApi) {
     },
     async replyGuest(input, context) {
       passes.check(context, input);
+      // Like the owner's feedback: store the reply, reopen the item, send it to the agent.
       const updated = db.transaction(() => {
         const row = guestScopedRow(input, input.id);
         const annotation = appendThreadMessage(annotationFor(row), "human", input.text.trim(), Date.now(), input.reviewRef, input.participantRef);
-        return storeWriteAnnotation(db, row, annotation, reviewStateSchema.parse(row.review_state), row.summary);
+        storeWriteAnnotation(db, row, annotation, reviewStateSchema.parse(row.review_state), row.summary);
+        const reopened = storeReopen(db, row.id);
+        if (!reopened.ok) throw new Error(reopened.error);
+        return reopened.row;
       })();
       publishChange(updated);
+      try { await dispatch(updated.id, true); }
+      catch (error) { bb.log.error(`guest reply dispatch failed for ${updated.id}: ${String(error)}`); }
       return { ok: true as const };
     },
     async deleteGuest(input, context) {
       passes.check(context, input);
       const result = db.transaction(() => {
         const row = guestScopedRow(input, input.id);
-        if (!canGuestDelete(row, input)) throw new Error("Only your own feedback awaiting owner review can be deleted.");
+        if (!canGuestDelete(row, input)) throw new Error("Only your own open feedback can be deleted.");
         return storeRemove(db, row.id);
       })();
       if (!result.ok) throw new Error(result.error);
       guestScreenshots.revoke(input.id);
-      publishChange(result.row);
+      // The item may already be with the agent, so tell it, as an owner delete does.
+      await afterDelete(result);
       return { ok: true as const };
     },
     async screenshotGuest(input, context) {
@@ -2673,8 +2585,6 @@ export default async function plugin(bb: BbPluginApi) {
         }
         case "feedback":
         case "redispatch": {
-          const current = getRow(input.id);
-          if (current && guestPendingFor(current)) throw new Error("Review the pending Guest feedback before sending more work.");
           const reopened = reopenAnnotation(input.id, input.note);
           if (!reopened.ok) throw new Error(reopened.error);
           const outcome = await dispatch(input.id, input.action === "feedback");
@@ -3002,10 +2912,6 @@ export default async function plugin(bb: BbPluginApi) {
           isError: true,
           content: [{ type: "text", text: `No such Pinpoint item: ${id}` }],
         };
-      if (heldForOwner(r)) return {
-        isError: true,
-        content: [{ type: "text", text: "Guest feedback needs owner approval in Guest feedback." }],
-      };
       const projectId = await projectFor(ctx);
       if (!projectId || (r.project_id && r.project_id !== projectId))
         return {
@@ -3069,11 +2975,7 @@ export default async function plugin(bb: BbPluginApi) {
       switch (cmd) {
         case "list": {
           if (!projectId) return err("no project context (pass --thread or run inside a thread)");
-          const rows = listForProject(
-            projectId,
-            flag("status") as WorkflowState | undefined,
-            !cliCtx.threadId,
-          );
+          const rows = listForProject(projectId, flag("status") as WorkflowState | undefined);
           if (!rows.length) return ok("(no matching feedback)\n");
           return ok(
             rows
@@ -3114,7 +3016,6 @@ export default async function plugin(bb: BbPluginApi) {
         case "show": {
           const r = getRow(positional[0] ?? "");
           if (!r) return err(`no such item: ${positional[0] ?? ""}`);
-          if (cliCtx.threadId && heldForOwner(r)) return err("Guest feedback needs owner approval in Guest feedback.");
           // The CLI surfaces screenshot PRESENCE only (already in the row's
           // `screenshots` field); pixels come from the pinpoint_show tool.
           const kinds =

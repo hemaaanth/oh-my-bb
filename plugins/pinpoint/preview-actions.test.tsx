@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { afterEach, expect, it, vi } from "vitest";
@@ -9,7 +9,7 @@ import { disposeAll } from "./lib/session-registry";
 
 afterEach(() => { cleanup(); disposeAll(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
-it("requires BB confirmation for a scoped preview approval and never treats it as learning consent", async () => {
+it("runs a scoped preview approval at once and never treats it as learning consent", async () => {
   vi.stubGlobal("matchMedia", (query: string) => ({
     matches: query === "(max-width: 767px)", media: query, onchange: null,
     addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent() { return true; },
@@ -37,7 +37,7 @@ it("requires BB confirmation for a scoped preview approval and never treats it a
   });
   const app = await loadPluginApp(() => import("./app"));
   const panel = app.tabs.find((tab) => tab.id === "browser")!;
-  const rpc = Object.fromEntries(["config", "list", "setLiveTarget", "clearLiveTarget", "update", "remove"].map((method) => [method, (input: unknown) => harness.behavior.callRpc(method, input)]));
+  const rpc = Object.fromEntries(["config", "list", "setLiveTarget", "clearLiveTarget", "update", "remove", "capture"].map((method) => [method, (input: unknown) => harness.behavior.callRpc(method, input)]));
   const slot = renderSlot(panel, { threadId: "thread-test", environment: null, params: { url: "https://preview.example.test/" } }, { rpc });
   const stored = async (threadId: string) => rpcContract.list.output.parse(await harness.behavior.callRpc("list", { threadId })).rows[0]!;
   try {
@@ -53,17 +53,16 @@ it("requires BB confirmation for a scoped preview approval and never treats it a
     expect(screen.queryByRole("dialog")).toBeNull();
     expect((await stored("other-thread")).workflowState).toBe("ready");
     await send({ type: "intent", id: row.annotation.id, action: "approve" });
-    let dialog = await screen.findByRole("dialog");
-    expect((await stored("thread-test")).workflowState).toBe("ready");
-    fireEvent.click(await within(dialog).findByRole("button", { name: "Cancel" }));
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    expect((await stored("thread-test")).workflowState).toBe("ready");
-    await send({ type: "intent", id: row.annotation.id, action: "approve" });
-    dialog = await screen.findByRole("dialog");
-    fireEvent.click(await within(dialog).findByRole("button", { name: "Approve", exact: true }));
+    // The approval acts at once. There is no confirm dialog.
+    expect(screen.queryByRole("dialog")).toBeNull();
     await waitFor(async () => expect((await stored("thread-test")).workflowState).toBe("approved"));
     expect((await stored("other-thread")).workflowState).toBe("ready");
     expect(learning).not.toHaveBeenCalled();
+    await send({ type: "pick", payload: { url: "https://preview.example.test/", comment: "Make the header calmer" } });
+    // A pick is saved at once. There is no confirm dialog.
+    expect(screen.queryByRole("dialog")).toBeNull();
+    await waitFor(async () => expect(rpcContract.list.output.parse(await harness.behavior.callRpc("list", { threadId: "thread-test" })).rows
+      .some((item) => item.annotation.comment === "Make the header calmer")).toBe(true));
   } finally {
     await act(async () => { slot.unmount(); });
     await harness.lifecycle.dispose();

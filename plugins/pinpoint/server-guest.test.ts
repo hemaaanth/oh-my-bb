@@ -3,7 +3,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import plugin, { guestRpcContract, rpcContract } from "./server";
 import { GuestScreenshotGrants } from "./lib/guest-screenshots";
 import { SCREENSHOT_UPLOAD_WINDOW_MS } from "./lib/store";
-import type { GuestFeedback } from "./lib/guest-review";
 import { GUEST_PASS_TTL_MS, MAX_ACTIVE_GUEST_PASSES } from "./lib/guest-pass";
 
 const scope = { isolationVersion: 1, threadId: "thread-test", url: "https://preview.example.test/pricing", reviewRef: "synthetic-review", participantRef: "synthetic-participant" } as const;
@@ -52,72 +51,63 @@ async function host(get = async () => ({ projectId: "project-test", environmentI
   } };
   const rows = async () => rpcContract.list.output.parse(await harness.behavior.callRpc("list", { threadId: scope.threadId })).rows;
   const guestRows = async (extra = {}) => rpcContract.listGuest.output.parse(await behavior.callRpc("listGuest", { ...scope, ...extra })).rows;
-  const approve = async (id: string, changes: Partial<GuestFeedback> = {}) => {
-    const pending = (await rows()).find((row) => row.annotation.id === id)?.guestFeedback;
-    if (!pending) throw new Error("Fixture has no pending guest feedback.");
-    return harness.behavior.callRpc("approveGuestFeedback", { id, ...pending, ...changes });
-  };
-  return { ...harness, behavior, raw, send, integration, rows, guestRows, approve, db: bb.storage.database() };
+  return { ...harness, behavior, raw, send, integration, rows, guestRows, db: bb.storage.database() };
 }
 
 describe("guest feedback execution boundary", () => {
-  it("holds captures outside agent tools and CLI until the owner's exact approval, regardless of global auto-dispatch", async () => {
+  it("sends a guest capture to the agent like owner feedback, without learning or completion rights", async () => {
     const h = await host();
     for (const integration of ["agents", "providerUsage", "clasi"]) await h.behavior.callRpc("setIntegration", { integration, enabled: true });
     const receipt = rpcContract.captureGuest.output.parse(await h.behavior.callRpc("captureGuest", capture));
-    expect((await h.rows())[0]).toMatchObject({ guestPending: true, workflowState: "open" });
-    expect(await h.behavior.callAgentTool("pinpoint_list", {})).not.toContain(capture.comment);
-    expect(JSON.stringify(await h.behavior.callAgentTool("pinpoint_show", { id: receipt.captureId }))).not.toContain(capture.comment);
-    expect((await h.behavior.runCli(["show", receipt.captureId], { threadId: scope.threadId })).exitCode).toBe(1);
-    await h.behavior.callAgentTool("pinpoint_resolve", { id: receipt.captureId, outcome: "ready", summary: "not authorized" });
-    expect((await h.rows())[0]!.workflowState).toBe("open");
-    expect(h.send).not.toHaveBeenCalled();
-    expect(h.integration).not.toHaveBeenCalled();
-    expect(h.inspection.sdk.callsTo("threads.spawn")).toHaveLength(0);
-    await expect(h.behavior.callRpc("update", { id: receipt.captureId, action: "redispatch" })).rejects.toThrow();
-    await h.approve(receipt.captureId);
+    expect((await h.rows())[0]).toMatchObject({ workflowState: "dispatched" });
     expect(h.send).toHaveBeenCalledTimes(1);
     expect(JSON.stringify(h.send.mock.calls)).toContain(capture.comment);
-    expect((await h.rows())[0]!.guestPending).toBe(false);
+    expect(await h.behavior.callAgentTool("pinpoint_list", {})).toContain(capture.comment);
+    expect((await h.guestRows())[0]).toMatchObject({ guestPending: false, guestCanDelete: true });
+    expect(JSON.stringify(await h.behavior.callAgentTool("pinpoint_show", { id: receipt.captureId }))).toContain(capture.comment);
+    expect(h.integration).not.toHaveBeenCalled();
+  });
+
+  it("follows global auto-dispatch for guest captures", async () => {
+    const send = vi.fn(async () => ({}));
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "pinpoint", appUrl: "https://bb.example.test", settings: { autoDispatch: false, relayMode: "thread" },
+      sdk: { threads: { get: async () => ({ projectId: "project-test", environmentId: null }), send } },
+    });
+    await plugin(bb);
+    disposals.push(() => harness.lifecycle.dispose());
+    const { reviewRef, pass } = rpcContract.issueGuestPass.output.parse(await harness.behavior.callRpc("issueGuestPass", {
+      threadId: scope.threadId, previewOrigin: new URL(scope.url).origin, deadline: Date.now() + 30_000,
+    }, sessionShare));
+    await harness.behavior.callRpc("captureGuest", { ...capture, reviewRef, pass }, sessionShare);
+    const [row] = rpcContract.list.output.parse(await harness.behavior.callRpc("list", { threadId: scope.threadId })).rows;
+    expect(row).toMatchObject({ workflowState: "open" });
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("sends a guest reply to the agent and reopens finished work, without granting completion or learning", async () => {
+    const h = await host();
+    await h.behavior.callRpc("setIntegration", { integration: "clasi", enabled: true });
+    const owner = rpcContract.capture.output.parse(await h.behavior.callRpc("capture", { threadId: scope.threadId, url: scope.url, comment: "Owner request" }));
+    const id = owner.captureId;
+    expect(h.send).toHaveBeenCalledTimes(1);
+    await h.behavior.callAgentTool("pinpoint_resolve", { id, outcome: "ready", summary: "Ready for the owner" });
+    await h.behavior.callRpc("replyGuest", { ...scope, id, text: "A guest requests another change" });
+    expect((await h.rows())[0]).toMatchObject({ workflowState: "dispatched" });
+    expect(h.send).toHaveBeenCalledTimes(2);
+    expect(JSON.stringify(h.send.mock.calls[1])).toContain("A guest requests another change");
+    await h.behavior.callAgentTool("pinpoint_resolve", { id, outcome: "ready", summary: "Revised" });
+    await h.behavior.callRpc("update", { id, action: "approve" });
+    expect((await h.rows())[0]!.workflowState).toBe("approved");
+    await h.behavior.callRpc("replyGuest", { ...scope, id, text: "One more guest comment" });
+    expect((await h.rows())[0]!.workflowState).toBe("dispatched");
+    expect(h.send).toHaveBeenCalledTimes(3);
+    // A reply on an owner row is not the guest's own feedback.
     expect((await h.guestRows())[0]!.guestCanDelete).toBe(false);
     expect(h.integration).not.toHaveBeenCalled();
   });
 
-  it("withholds guest replies, including one arriving during owner routing, without reopening or sending", async () => {
-    let block = false;
-    const entered = Promise.withResolvers<void>();
-    const gate = Promise.withResolvers<void>();
-    const h = await host(async () => {
-      if (block) { entered.resolve(); await gate.promise; }
-      return { projectId: "project-test", environmentId: null };
-    });
-    const own = rpcContract.capture.output.parse(await h.behavior.callRpc("capture", { threadId: scope.threadId, url: scope.url, comment: "Owner feedback" }));
-    const id = own.captureId;
-    await h.behavior.callRpc("replyGuest", { ...scope, id, text: "Guest reply awaiting approval" });
-    expect(h.send).toHaveBeenCalledTimes(1);
-    expect((await h.rows())[0]).toMatchObject({ workflowState: "dispatched", guestPending: true });
-    const show = () => h.behavior.callAgentTool("pinpoint_show", { id });
-    expect(JSON.stringify(await show())).not.toContain("Guest reply awaiting approval");
-    block = true;
-    const dispatch = h.approve(id);
-    await entered.promise;
-    await h.behavior.callRpc("replyGuest", { ...scope, id, text: "Racing guest reply stays private" });
-    gate.resolve();
-    await dispatch;
-    expect(h.send).toHaveBeenCalledTimes(2);
-    const delivered = JSON.stringify(h.send.mock.calls[1]);
-    expect(delivered).toContain("Guest reply awaiting approval");
-    expect(delivered).not.toContain("Racing guest reply stays private");
-    expect(JSON.stringify(await show())).not.toContain("Racing guest reply stays private");
-    expect((await h.rows())[0]!.guestPending).toBe(true);
-    expect((await h.guestRows())[0]!.guestCanDelete).toBe(false);
-    block = false;
-    await h.approve(id);
-    expect(JSON.stringify(h.send.mock.calls[2])).toContain("Racing guest reply stays private");
-    expect((await h.rows())[0]!.guestPending).toBe(false);
-  });
-
-  it("limits deletion to the originating participant's held capture and revokes its screenshot receipt", async () => {
+  it("limits deletion to the originating participant's open capture and revokes its screenshot receipt", async () => {
     const h = await host();
     const receipt = rpcContract.captureGuest.output.parse(await h.behavior.callRpc("captureGuest", capture));
     const id = receipt.captureId;
@@ -129,7 +119,25 @@ describe("guest feedback execution boundary", () => {
     await h.behavior.callRpc("deleteGuest", { ...scope, id });
     expect(await h.rows()).toEqual([]);
     await expect(h.behavior.callRpc("uploadGuestScreenshot", { ...uploadScope(), isolationVersion: 1, token: receipt.screenshotUpload!.token, kind: "element", mime: "image/png", screenshot: "dGVzdA==" })).rejects.toThrow();
-    expect(h.send).not.toHaveBeenCalled();
+  });
+
+  it("refuses to delete guest feedback that is no longer open", async () => {
+    const h = await host();
+    const receipt = rpcContract.captureGuest.output.parse(await h.behavior.callRpc("captureGuest", capture));
+    await h.behavior.callRpc("update", { id: receipt.captureId, action: "dismiss" });
+    expect((await h.guestRows())[0]!.guestCanDelete).toBe(false);
+    await expect(h.behavior.callRpc("deleteGuest", { ...scope, id: receipt.captureId })).rejects.toThrow("Only your own open feedback");
+    expect(await h.rows()).toHaveLength(1);
+  });
+
+  it("keeps the captured old text when a guest proposes new copy", async () => {
+    const h = await host();
+    const receipt = rpcContract.captureGuest.output.parse(await h.behavior.callRpc("captureGuest", {
+      ...capture, kind: "text-edit", comment: "", textOld: "Original page copy", textNew: "Guest replacement",
+    }));
+    expect(receipt.screenshotUpload).toBeNull();
+    expect((await h.rows())[0]!.annotation).toMatchObject({ textOld: "Original page copy", textNew: "Guest replacement" });
+    expect(JSON.stringify(h.send.mock.calls)).toContain("Guest replacement");
   });
 
   it("binds uploads to canonical collision-safe captures and prevents overwrite, expiry and scope confusion", async () => {
@@ -166,90 +174,6 @@ describe("guest feedback execution boundary", () => {
     const publicText = JSON.stringify(rows);
     for (const value of ["Private surrounding context", "private-component.tsx", "Private implementation receipt", "Prefer quiet secondary buttons.", scope.reviewRef, scope.participantRef, "assignedThreadId", "projectId"]) expect(publicText).not.toContain(value);
     expect(rows.find((row) => row.annotation.id === owner.captureId)).toMatchObject({ guestCanDelete: false, authoredByGuest: false });
-  });
-
-  it("approves edited guest text atomically, rejects stale batches, and keeps originals out of agent and guest projections", async () => {
-    const h = await host();
-    const receipt = rpcContract.captureGuest.output.parse(await h.behavior.callRpc("captureGuest", { ...capture, comment: "Raw opening suggestion" }));
-    const id = receipt.captureId;
-    const stale = (await h.rows())[0]!.guestFeedback!;
-    await h.behavior.callRpc("replyGuest", { ...scope, id, text: "Raw guest follow-up" });
-    await expect(h.behavior.callRpc("approveGuestFeedback", { id, ...stale })).rejects.toThrow();
-    expect(h.send).not.toHaveBeenCalled();
-    const pending = (await h.rows())[0]!.guestFeedback!;
-    await expect(h.approve(id, { messages: [] })).rejects.toThrow();
-    expect((await h.rows())[0]!.annotation.comment).toBe("Raw opening suggestion");
-    await h.approve(id, {
-      capture: { comment: "Owner-approved opening", textNew: null },
-      messages: pending.messages.map((message) => ({ ...message, content: "Owner-approved follow-up" })),
-    });
-    const stored = (await h.rows())[0]!;
-    expect(stored.annotation.comment).toBe("Owner-approved opening");
-    expect(stored.annotation.pinpoint.guestOriginal?.comment).toBe("Raw opening suggestion");
-    expect(stored.annotation.thread[0]).toMatchObject({ content: "Owner-approved follow-up", guestOriginalContent: "Raw guest follow-up", pendingOwnerDispatch: false });
-    const sent = JSON.stringify(h.send.mock.calls);
-    const agent = JSON.stringify(await h.behavior.callAgentTool("pinpoint_show", { id }));
-    for (const output of [sent, agent, JSON.stringify(await h.guestRows())]) {
-      expect(output).not.toContain("Raw opening suggestion");
-      expect(output).not.toContain("Raw guest follow-up");
-    }
-    expect(sent).toContain("Owner-approved opening");
-    expect(sent).toContain("Owner-approved follow-up");
-    expect((await h.guestRows())[0]!.annotation.pinpoint.ownerEdited).toBe(true);
-    expect((await h.guestRows())[0]!.annotation.thread[0]!.ownerEdited).toBe(true);
-  });
-
-  it("requires a fresh guest approval after comments on ready and completed work, without granting completion or learning", async () => {
-    const h = await host();
-    await h.behavior.callRpc("setIntegration", { integration: "clasi", enabled: true });
-    const owner = rpcContract.capture.output.parse(await h.behavior.callRpc("capture", { threadId: scope.threadId, url: scope.url, comment: "Owner request" }));
-    const id = owner.captureId;
-    await h.behavior.callAgentTool("pinpoint_resolve", { id, outcome: "ready", summary: "Ready for the owner" });
-    await h.behavior.callRpc("replyGuest", { ...scope, id, text: "A guest requests another change" });
-    expect((await h.rows())[0]).toMatchObject({ workflowState: "ready", guestPending: true });
-    for (const action of ["approve", "feedback", "redispatch"]) {
-      await expect(h.behavior.callRpc("update", { id, action })).rejects.toThrow();
-    }
-    expect(h.send).toHaveBeenCalledTimes(1);
-    expect(h.integration).not.toHaveBeenCalled();
-    await h.approve(id);
-    expect((await h.rows())[0]).toMatchObject({ workflowState: "dispatched", guestPending: false });
-    await h.behavior.callAgentTool("pinpoint_resolve", { id, outcome: "ready", summary: "Revised" });
-    await h.behavior.callRpc("update", { id, action: "approve" });
-    expect((await h.rows())[0]!.workflowState).toBe("approved");
-    await h.behavior.callRpc("replyGuest", { ...scope, id, text: "One more guest comment" });
-    expect((await h.rows())[0]).toMatchObject({ workflowState: "approved", guestPending: true });
-    expect(h.send).toHaveBeenCalledTimes(2);
-    await h.approve(id);
-    expect((await h.rows())[0]).toMatchObject({ workflowState: "dispatched", guestPending: false });
-    expect(h.send).toHaveBeenCalledTimes(3);
-    expect(h.integration).not.toHaveBeenCalled();
-  });
-
-  it("lets the owner revise proposed guest copy without losing the captured old text", async () => {
-    const h = await host();
-    const receipt = rpcContract.captureGuest.output.parse(await h.behavior.callRpc("captureGuest", {
-      ...capture, kind: "text-edit", comment: "", textOld: "Original page copy", textNew: "Raw guest replacement",
-    }));
-    expect(receipt.screenshotUpload).toBeNull();
-    await h.approve(receipt.captureId, { capture: { comment: "", textNew: "Owner-approved replacement" } });
-    const row = (await h.rows())[0]!;
-    expect(row.annotation).toMatchObject({ textOld: "Original page copy", textNew: "Owner-approved replacement" });
-    expect(row.annotation.pinpoint.guestOriginal?.textNew).toBe("Raw guest replacement");
-    expect(JSON.stringify(h.send.mock.calls)).not.toContain("Raw guest replacement");
-    expect(JSON.stringify(h.send.mock.calls)).toContain("Owner-approved replacement");
-  });
-
-  it("includes an unprocessed original capture when a guest comments again after dismissal", async () => {
-    const h = await host();
-    const receipt = rpcContract.captureGuest.output.parse(await h.behavior.callRpc("captureGuest", capture));
-    const id = receipt.captureId;
-    await h.behavior.callRpc("update", { id, action: "dismiss" });
-    await h.behavior.callRpc("replyGuest", { ...scope, id, text: "Please reconsider this request" });
-    expect((await h.rows())[0]!.guestFeedback?.capture?.comment).toBe(capture.comment);
-    await h.approve(id);
-    expect((await h.rows())[0]).toMatchObject({ guestPending: false, workflowState: "dispatched" });
-    expect(h.send).toHaveBeenCalledTimes(1);
   });
 
   it("fails closed when the owning thread cannot be resolved", async () => {
@@ -361,7 +285,7 @@ describe("guest caller and pass boundary", () => {
     const view = async (review: typeof inA) => rpcContract.listGuest.output.parse(await h.behavior.callRpc("listGuest", review)).rows;
     const [rowA] = await view(inA);
     expect(rowA!.annotation.thread.map((message) => message.content)).toEqual(["Review A reply"]);
-    expect(rowA!.guestPending).toBe(true);
+    expect(rowA!.guestPending).toBe(false);
     const [rowB] = await view(inB);
     expect(rowB!.annotation.comment).toBe("Owner feedback");
     expect(rowB!.annotation.thread).toEqual([]);
@@ -523,14 +447,13 @@ describe("guest caller and pass boundary", () => {
     await expect(issue(h)).resolves.toMatchObject({ reviewRef: expect.any(String) });
   });
 
-  it("keeps review A's owner-row reply from review B after the owner approves it", async () => {
+  it("keeps review A's owner-row reply from review B after it reaches the agent", async () => {
     const h = await host();
     const owner = rpcContract.capture.output.parse(await h.behavior.callRpc("capture", { threadId: scope.threadId, url: scope.url, comment: "Owner feedback" }));
     const a = await issue(h);
     const b = await issue(h);
     await h.behavior.callRpc("replyGuest", { ...scope, reviewRef: a.reviewRef, pass: a.pass, id: owner.captureId, text: "Review A reply" });
-    await h.approve(owner.captureId);
-    expect((await h.rows())[0]!.guestPending).toBe(false);
+    expect(JSON.stringify(h.send.mock.calls.at(-1))).toContain("Review A reply");
     const replies = async (review: typeof a) => rpcContract.listGuest.output.parse(await h.behavior.callRpc("listGuest", { ...scope, reviewRef: review.reviewRef, pass: review.pass }))
       .rows[0]!.annotation.thread.filter((message) => message.content === "Review A reply");
     expect(await replies(a)).toHaveLength(1);

@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { afterEach, expect, it, vi } from "vitest";
@@ -7,7 +7,7 @@ import plugin, { rpcContract } from "./server";
 
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
-it("mobile deletion starts on Cancel, preserves feedback on dismissal, and deletes only after confirmation", async () => {
+it("deletes feedback from its card at once, with no confirm dialog", async () => {
   vi.stubGlobal("matchMedia", (query: string) => ({
     matches: query === "(max-width: 767px)", media: query, onchange: null,
     addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {}, dispatchEvent() { return true; },
@@ -32,24 +32,10 @@ it("mobile deletion starts on Cancel, preserves feedback on dismissal, and delet
     const launcher = await screen.findByRole("button", { name: "Pinpoint feedback" });
     fireEvent.keyDown(launcher, { key: "Enter" });
     fireEvent.click(screen.getByRole("button", { name: "Agent feedback" }));
-    const trigger = await screen.findByRole("button", { name: "Delete", exact: true });
-    trigger.focus(); fireEvent.click(trigger);
-    let dialog = await screen.findByRole("dialog");
-    await waitFor(() => expect(document.activeElement).toBe(within(dialog).getByRole("button", { name: "Cancel" })));
-    expect(dialog.textContent).toContain("Align the account buttons");
     expect(await stored()).toHaveLength(1);
-    fireEvent.keyDown(document, { key: "Escape" });
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    expect(document.activeElement).toBe(trigger);
-    expect(await stored()).toHaveLength(1);
-    fireEvent.click(trigger);
-    dialog = await screen.findByRole("dialog");
-    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    expect(await stored()).toHaveLength(1);
-    fireEvent.click(trigger);
-    dialog = await screen.findByRole("dialog");
-    fireEvent.click(within(dialog).getByRole("button", { name: "Delete", exact: true }));
+    fireEvent.click(await screen.findByRole("button", { name: "Delete", exact: true }));
+    // Delete acts at once. There is no confirm dialog.
+    expect(screen.queryByRole("dialog")).toBeNull();
     await waitFor(async () => expect(await stored()).toHaveLength(0));
   } finally {
     await act(async () => { slot.unmount(); });

@@ -18,9 +18,9 @@ Clasi learning requires both the global opt-in and approval of the exact text on
 
 Source distribution does not publish comments, screenshots, settings, or approvals. Shared-review consumers own guest authentication, scope, expiry, CSRF, and allowed actions. Guest calls must come from Session Share 0.4.0 or later and carry a pass for that review. Guests cannot move the owner's Pinpoint panel. Guest learning approval is not accepted by the standalone client.
 
-Guest comments wait in a separate Guest feedback view. The owner can edit the pending text before approving it for agent processing with the checkmark. Later guest comments wait for fresh owner approval. Agent feedback counts only finished agent work awaiting review. Sharing and global immediate dispatch do not grant guest agent, completion, or learning authority. Guest controls are limited to capture, reply, and deletion of their own feedback before owner adoption.
+Reviewer guest feedback goes to the agent like the owner's, with no owner approval step. Viewer guests cannot send feedback. Agent feedback counts only finished agent work awaiting review. Guests cannot approve or complete work, or save learning. Guest controls are limited to capture, reply, and deletion of their own open feedback.
 
-Preview pages run in an opaque sandbox without BB login cookies. Actions requested inside the page need confirmation in BB. The resource bridge is limited to the selected app. Protected Connect URLs, sign-in flows, write APIs, and undeclared external services may not work. Older Session Share preview servers must adopt isolation contract version 1 before their embedded previews can load.
+Preview pages run in an opaque sandbox without BB login cookies. Actions sent from inside the page run at once, with no second confirm. The resource bridge is limited to the selected app. Protected Connect URLs, sign-in flows, write APIs, and undeclared external services may not work. Older Session Share preview servers must adopt isolation contract version 1 before their embedded previews can load.
 
 ## Requirements
 

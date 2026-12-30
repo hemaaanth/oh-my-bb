@@ -281,7 +281,6 @@ describe("guest chat store", () => {
     expect(add("guest-grace", "Two")).toMatchObject({ status: "created", message: { name: "Grace", tone: 1 } });
     expect(add("guest-ada", "Three")).toMatchObject({ status: "created", message: { name: "Ada", tone: 0 } });
     expect(store.listChatMessages("share_one").map((message) => message.text)).toEqual(["One", "Two", "Three"]);
-    expect(store.getChatMessage("gm_1")).toMatchObject({ name: "Ada", text: "One" });
   });
 
   it("stores a repeated client id once and does not count it again", () => {
@@ -329,7 +328,6 @@ describe("guest chat store", () => {
     add("guest-ada", "Gone with the share");
     store.delete("share_one");
     expect(store.listChatMessages("share_one")).toEqual([]);
-    expect(store.getChatMessage("gm_1")).toBeNull();
 
     store.save(persistentShare({ id: "share_two", threadId: "thr_two", mode: "review", expiresAt: 50 }));
     store.addGuest({ id: "guest-two", shareId: "share_two", name: "Lin", role: "reviewer", createdAt: 1, redeemedAt: null, inviteHash: hashSecret("invite-two") });

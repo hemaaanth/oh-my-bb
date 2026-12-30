@@ -555,20 +555,19 @@ describe("guest page layout", () => {
       expect(paneSwitch.nextElementSibling!.classList.contains("meta")).toBe(true);
       expect(document.querySelector(".shell > .pane-switch")).toBeNull();
       expect(document.querySelectorAll(".pane-switch")).toHaveLength(1);
-      // The accessible name is the visible label (label-in-name). CSS hides one span, so the
-      // name is "Conversation" on wide screens and "Chat" on phones.
+      // One label everywhere: "Chat", never "Conversation".
       const conversationButton = document.getElementById("show-conversation")!;
       expect(conversationButton.hasAttribute("aria-label")).toBe(false);
       expect(conversationButton.querySelector("[aria-hidden]")).toBeNull();
-      expect(conversationButton.querySelector(".full")!.textContent).toBe("Conversation");
-      expect(conversationButton.querySelector(".short")!.textContent).toBe("Chat");
+      expect(conversationButton.textContent).toBe("Chat");
+      expect(document.querySelector(".conversation-pane")!.getAttribute("aria-label")).toBe("Chat");
+      expect(document.body.innerHTML).not.toContain(">Conversation<");
       expect(document.getElementById("show-preview")!.textContent).toBe("Preview");
       expect(paneSwitch.textContent).not.toContain("\u00b7");
       const css = document.querySelector("style")!.textContent!;
       expect(css).toContain("@media(max-width:1023.98px){body.review .session-title{flex:1}body.review .pane-switch{display:inline-flex}");
       expect(css).not.toMatch(/\.pane-switch\{[^}]*border-bottom/);
-      expect(css).toContain(".pane-switch .short{display:none}");
-      expect(css).toContain(".pane-switch .full{display:none}.pane-switch .short{display:inline}");
+      expect(css).not.toContain(".pane-switch .short");
       document.getElementById("show-conversation")!.click();
       expect(document.body.dataset.pane).toBe("conversation");
       expect(document.getElementById("show-conversation")!.getAttribute("aria-pressed")).toBe("true");

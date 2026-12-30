@@ -48,13 +48,6 @@ export const guestCaptureReceiptSchema = z.object({
   screenshotUpload: z.object({ token: z.string(), expiresAt: z.number() }).nullable(),
 }).strict();
 
-export const guestFeedbackSchema = z.object({
-  revision: z.string(),
-  capture: z.object({ comment: z.string().max(4_000), textNew: z.string().max(500).nullable() }).strict().nullable(),
-  messages: z.array(z.object({ id: z.string(), content: z.string().trim().min(1).max(4_000) }).strict()),
-}).strict();
-export type GuestFeedback = z.infer<typeof guestFeedbackSchema>;
-
 // A whitelist, not a redacted owner-row copy. Nested private extensions are stripped.
 export const publicGuestAnnotationSchema = afsAnnotationSchema.pick({
   id: true, comment: true, elementPath: true, timestamp: true,
@@ -73,6 +66,7 @@ export const guestRowSchema = z.object({
   annotation: publicGuestAnnotationSchema,
   workflowState: workflowStateSchema,
   summary: z.string().nullable(), screenshots: z.array(z.enum(["element", "viewport"])),
+  // guestPending is always false since 0.3.3. It stays for Session Share 0.14.1 and older.
   createdAt: z.number(), guestPending: z.boolean(), guestCanDelete: z.boolean(),
   authoredByGuest: z.boolean(),
 }).strict();

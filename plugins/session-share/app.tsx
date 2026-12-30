@@ -11,7 +11,6 @@ import {
   useBbNavigate,
   useRpc,
   type PluginPendingInteractionProps,
-  type PluginTimelineRendererProps,
 } from "@get-bb/plugin-sdk/app";
 import { ActivityMotion } from "@/components/ui/activity-motion";
 import { Button } from "@/components/ui/button";
@@ -824,41 +823,9 @@ function PublicShareConfirm({ interaction, submit }: PluginPendingInteractionPro
   );
 }
 
-/** The message id a reviewer-message row holds. The text stays in Session Share. */
-function guestMessageId(payload: unknown): string | null {
-  const id = (payload as { messageId?: unknown } | null)?.messageId;
-  return typeof id === "string" ? id : null;
-}
-
-/** The full text of one reviewer message, read from Session Share's store. */
-export function GuestMessageBody({ payload }: Pick<PluginTimelineRendererProps, "payload">) {
-  const rpc = useRpc<typeof rpcContract>();
-  const messageId = guestMessageId(payload);
-  const [state, setState] = useState<{ text: string } | "gone" | "loading">("loading");
-  useEffect(() => {
-    if (!messageId) {
-      setState("gone");
-      return;
-    }
-    let live = true;
-    rpc.call("chatMessage", { messageId }).then(
-      (result) => { if (live) setState(result.message ? { text: result.message.text } : "gone"); },
-      () => { if (live) setState("gone"); },
-    );
-    return () => { live = false; };
-  }, [messageId]);
-  if (state === "loading") return null;
-  if (state === "gone") return <p className="px-3 py-2 text-sm text-muted-foreground">Removed when the share ended.</p>;
-  return <p className="whitespace-pre-wrap break-words px-3 py-2 text-sm text-foreground">{state.text}</p>;
-}
-
 /** Session Share answers this row at once, so it shows only its title meanwhile. */
 function GuestMessagePending({ interaction }: PluginPendingInteractionProps) {
   return <p className="px-3 py-2 text-sm text-muted-foreground">{interaction.title}</p>;
-}
-
-function GuestMessageRow({ payload }: PluginTimelineRendererProps) {
-  return <GuestMessageBody payload={payload} />;
 }
 
 export default definePluginApp((app) => {
@@ -873,9 +840,10 @@ export default definePluginApp((app) => {
   });
   // Must match PUBLIC_CONFIRM_RENDERER in server.ts.
   app.slots.pendingInteraction({ id: "public-share-confirm", component: PublicShareConfirm });
-  // Must match GUEST_MESSAGE_RENDERER in server.ts.
+  // Must match GUEST_MESSAGE_RENDERER in server.ts. No timeline renderer on
+  // purpose: without one, and without a detail, BB draws the answered row as
+  // one line with no expand arrow.
   app.slots.pendingInteraction({ id: "guest-message", component: GuestMessagePending });
-  app.slots.experimental_timelineRenderer({ kind: "session-share/guest-message", component: GuestMessageRow });
   app.slots.experimental_appOverlay({ id: "session-share", component: SessionShareOverlay });
   app.slots.experimental_threadContextCardRow({
     id: "share",

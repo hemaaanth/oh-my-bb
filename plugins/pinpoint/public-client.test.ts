@@ -196,18 +196,11 @@ describe("public Pinpoint client", () => {
         },
       }),
     );
-    await vi.waitFor(() => {
-      expect(document.querySelector('[role="dialog"]')).not.toBeNull();
-    });
-    expect(fetchMock.mock.calls.filter(([url]) => url === "./api/feedback")).toHaveLength(0);
-    const send = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')).find((button) => button.textContent === "Send")!;
-    send.click();
+    // The pick is sent at once. There is no confirm dialog.
     await vi.waitFor(() => {
       expect(fetchMock.mock.calls.filter(([url]) => url === "./api/feedback")).toHaveLength(1);
     });
-    await vi.waitFor(() => {
-      expect(document.querySelector('[role="dialog"]')).toBeNull();
-    });
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
     window.dispatchEvent(
       new MessageEvent("message", {
         source: iframe.contentWindow,
@@ -223,7 +216,7 @@ describe("public Pinpoint client", () => {
     );
     // A preview cannot request an action on an annotation that was not sent
     // to this thread and page, even with the current picker handshake token.
-    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    await new Promise((resolve) => setTimeout(resolve, 20));
     expect(fetchMock.mock.calls.filter(([url]) => url === "./api/feedback")).toHaveLength(1);
     publicReview.unmount();
   });

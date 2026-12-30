@@ -8,7 +8,7 @@ Open Pinpoint from a thread's panel launcher. Pick an element, select text, or e
 
 BB 0.52.0 or later and Plugin SDK 0.6.255 or later. No API key or other Oh My BB package is required. Dispatch uses the thread's configured BB agent. Its normal provider costs and permissions still apply.
 
-Preview pages run in an opaque-origin sandbox. They cannot use the BB page's origin or storage. Feedback requested from inside a preview must be confirmed in BB.
+Preview pages run in an opaque-origin sandbox. They cannot use the BB page's origin or storage. Feedback sent from inside a preview runs at once, with no second confirm.
 
 ## Package-local development
 
@@ -27,7 +27,7 @@ Settings → Pinpoint keeps Default URL, Where picks go, and immediate dispatch 
 
 More → Setup guide opens a guide dialog. The same guide is reachable from the working panel's settings menu. The browser panel intentionally fills its thread panel; it is a navigation and inspection surface, not a 760px settings page. The setup guide is available without a sidebar rail page.
 
-The floating toolbar preserves picking, question mode, screenshot preference, text-edit confirmation, numbered pins, three review inboxes, and per-page history. Opening a menu does not dispatch a pick or save a learning. Deletion asks for confirmation naming the feedback; Cancel comes first.
+The floating toolbar preserves picking, question mode, screenshot preference, text-edit confirmation, numbered pins, three review inboxes, and per-page history. Opening a menu does not dispatch a pick or save a learning. Delete removes the feedback at once.
 
 ## Optional integrations
 
@@ -55,7 +55,7 @@ Legacy saved preferences and consent text are retained. An unsaved legacy consen
 
 The authenticated address-bar route creates a random, expiring resource capability for one thread and one selected app origin. The resource route accepts GET only. It does not forward browser cookies, Authorization, upstream Set-Cookie, or off-origin redirects. Every resource response carries a CSP sandbox header, including when opened outside its iframe. The iframe also omits `allow-same-origin` and popup escape permissions.
 
-Picking, screenshots, text editing, numbered pins, same-origin links, SPA navigation, and the panel's Back and Forward controls remain available. Send, reply, approve, dismiss, and delete requests from the reviewed document are untrusted. BB checks the source frame, current thread and page, then shows its own confirmation. The picker handshake token is not proof of user intent. Approving a fix from the preview never approves a learning.
+Picking, screenshots, text editing, numbered pins, same-origin links, SPA navigation, and the panel's Back and Forward controls remain available. Send, reply, approve, dismiss, and delete requests from the reviewed document are untrusted input. BB checks the source frame, the current thread and page, and the guest's permissions, then runs the request at once. There is no second confirm, so a script on the reviewed page can act like a click in the panel. Approving a fix from the preview never approves a learning.
 
 The resource bridge is not a general authenticated browser. POST APIs, WebSockets/HMR, sign-in flows, and undeclared third-party asset origins may not work. BB login cookies are never forwarded to preserve a preview login. For a protected BB Connect app, use its localhost URL from its owning thread when available. Pinpoint shows this workaround when the BB Connect sign-in page responds with HTTP 401; it never forwards login cookies. The known BB app origins and its server port cannot be preview targets.
 
@@ -69,11 +69,11 @@ The preview bootstrap uses BB's `auth: local` gate. Screenshot writes use authen
 
 Optional sharing consumers use authenticated plugin RPCs. `prepareGuestProxy` and the standalone controller require isolation contract version 1; legacy callers fail closed. The consumer must apply the returned CSP and other safety headers to its own HTTP responses, keep the iframe opaque, and enforce guest authentication, thread/page scope, expiry, CSRF, and action permissions on its server. It must reject learning approval and retry inputs, not rely on the guest UI to hide them. Never expose a BB plugin HTTP token to a guest or reviewed page. See [the guest preview contract](docs/guest-preview-contract.md) for the breaking change and migration checklist. Headers on Pinpoint's own route cannot protect another plugin's response.
 
-Guest feedback and replies wait in the separate **Guest feedback** toolbar view. The owner can Delete, Edit the pending guest text, or use the checkmark to approve that exact batch for agent processing. Editing alone saves and sends nothing. A newer guest comment invalidates an older approval snapshot. Every later guest reply returns to Guest feedback, including replies on finished or approved work. **Agent feedback** counts only finished agent work awaiting review; its checkmark approves completion, not another agent run.
+Reviewer guest feedback goes to the agent like the owner's feedback. A guest capture follows the immediate-dispatch setting. A guest reply stores the note, reopens the item if needed, and sends it to the agent, like the owner's reply. There is no owner approval step. Viewer guests cannot send feedback. Guests cannot approve, dismiss or complete work, and cannot save learning. **Agent feedback** counts only finished agent work awaiting review; its checkmark approves completion, not another agent run.
 
-The four toolbar views are ordered **User feedback → Guest feedback → Agent feedback → Closed**. Matching Hugeicons person, group, bot and circled-check glyphs each have the same count badge. User feedback is the open-work queue, including questions awaiting an answer and guest requests already approved for processing. Guest feedback holds unapproved guest input. Agent feedback holds finished work for owner review. Closed contains approved or dismissed items. These are queues, not four mandatory sequential steps.
+The three toolbar views are ordered **User feedback → Agent feedback → Closed**. Matching Hugeicons person, bot and circled-check glyphs each have the same count badge. User feedback is the open-work queue, including guest feedback and questions awaiting an answer. Agent feedback holds finished work for owner review. Closed contains approved or dismissed items. These are queues, not mandatory sequential steps.
 
-Global immediate dispatch does not authorize a guest to start an agent, send a message, complete work, or save learning. Held input is withheld from agent tools and delivery. Owner-edited guest text is labeled as edited. The original stays private and is excluded from guest and agent projections. Guest deletion is limited to the originating participant's own capture before owner adoption. The guest consumer uses dedicated scoped RPCs, a minimal public row projection, a fixed-library RPC, and short-lived screenshot receipts instead of owner APIs or HTTP forwarding. Pinpoint accepts guest RPCs only from the Session Share plugin, requires a short-lived hashed guest pass bound to the thread, preview origin and review on every guest call, and keeps each review's guest rows and replies away from other reviews. Guests cannot move the owner's Pinpoint panel. Use Session Share 0.4.0 or later with Pinpoint 0.3.0.
+Guest deletion is limited to the originating participant's own open capture. Rows held for approval by 0.3.2 show as open in 0.3.3; reply to one to send it to the agent. The guest consumer uses dedicated scoped RPCs, a minimal public row projection, a fixed-library RPC, and short-lived screenshot receipts instead of owner APIs or HTTP forwarding. Pinpoint accepts guest RPCs only from the Session Share plugin, requires a short-lived hashed guest pass bound to the thread, preview origin and review on every guest call, and keeps each review's guest rows and replies away from other reviews. Guests cannot move the owner's Pinpoint panel. Use Session Share 0.4.0 or later with Pinpoint 0.3.0.
 
 The selected app can read feedback intentionally rendered in its pins and popups. App paths are not a secrecy boundary against scripts on that same selected origin. Keep secrets out of feedback.
 
