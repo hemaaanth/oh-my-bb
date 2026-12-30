@@ -2254,9 +2254,9 @@ export default async function plugin(bb: BbPluginApi) {
       share.ready
         ? "  Access: one personal invite link per guest. Run `bb session-share guest --name <name>` to add one."
         : "  Access: add guests once the share is Ready.",
-      `  ${share.ready ? "Ready" : "Preparing…"} · ${expiry}`,
+      `  Status: ${share.ready ? "Ready" : "Preparing…"}, ${expiry}`,
       ...guests.map((guest) =>
-        `  Guest: ${guest.name} (${guest.role}) · ${guest.redeemedAt ? "joined" : "link not opened yet"} · ${guest.id}`),
+        `  Guest: ${guest.name} (${guest.role}), ${guest.redeemedAt ? "joined" : "link not opened yet"}, id ${guest.id}`),
     ].join("\n");
   }
 

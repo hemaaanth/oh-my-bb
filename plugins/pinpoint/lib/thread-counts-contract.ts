@@ -10,7 +10,7 @@ export function formatPinCountsSummary(counts: ThreadPinCounts): string {
   if (counts.open > 0) parts.push(`${counts.open} open`);
   if (counts.ready > 0) parts.push(`${counts.ready} review`);
   if (counts.waitingInput > 0) parts.push(`${counts.waitingInput} waiting`);
-  return parts.join(" · ") || `${counts.total}`;
+  return parts.join(", ") || `${counts.total}`;
 }
 
 function isInt(value: unknown): value is number {

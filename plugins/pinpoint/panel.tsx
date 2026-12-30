@@ -1826,7 +1826,7 @@ export function FeedbackRow({
         ) : (
           <div key={i} className="relative mt-1.5 px-2 py-1.5">
             <span className="text-[9px] font-semibold uppercase tracking-wider text-[#8a8a8a]">
-              {m.guest ? `${guestLabel(m.guestRef)}${m.ownerEdited ? " · edited" : ""}` : "You"}
+              {m.guest ? `${guestLabel(m.guestRef)}${m.ownerEdited ? " (edited)" : ""}` : "You"}
             </span>
             <p className={`mt-0.5 whitespace-pre-wrap text-[13px] leading-snug ${dim ? "text-neutral-400" : "text-[#f0f0f0]"}`}>
               {m.content || <span className="text-neutral-500">(no comment)</span>}

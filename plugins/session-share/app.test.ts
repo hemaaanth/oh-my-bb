@@ -120,9 +120,9 @@ describe("Session Share modal", () => {
     const input = slot.inspection.rpcCalls.find(call => call.method === "start")?.input as Record<string, unknown>;
     expect(input).toMatchObject({ mode: "view" });
     expect(input).not.toHaveProperty("detailLevel");
-    const status = slot.getByText(/^View · /);
-    expect(status.textContent).not.toMatch(/Messages|Tools|Changes/);
-    expect(status.textContent!.split(" · ")).toHaveLength(2);
+    const status = slot.getByText("View");
+    expect(status.parentElement!.textContent).not.toMatch(/Messages|Tools|Changes/);
+    expect(status.parentElement!.textContent).not.toContain("·");
   });
 
   it("blocks sharing and links the setup guide when the custom hostname or token is missing", async () => {
@@ -155,8 +155,8 @@ describe("Session Share modal", () => {
     const share = makeShare({ mode: "view" });
     const { app, slot } = await mount({ status: input => ({ ...configuration, share: rpcContract.status.input.parse(input).threadId === "thread-1" ? share : makeShare({ mode: "review" }) }) }, { context: { threadId: "thread-2" } });
     await openSharing(app);
-    expect(slot.queryByText(/^Review · /)).toBeNull();
-    expect(slot.getByText(/^View · /)).toBeTruthy();
+    expect(slot.queryByText("Review")).toBeNull();
+    expect(slot.getByText("View")).toBeTruthy();
     expect(slot.getByRole("textbox", { name: "Guest name" })).toBeTruthy();
     expect(slot.inspection.rpcCalls.some(call => call.method === "reviewTarget")).toBe(false);
   });
@@ -214,7 +214,7 @@ describe("Session Share modal", () => {
     fireEvent.click(slot.getByRole("alertdialog").querySelectorAll("button")[1]!);
     await advance();
     expect(revoke).toHaveBeenCalledWith({ shareId: "share-1" });
-    expect(slot.getByText(/^Review · /)).toBeTruthy();
+    expect(slot.getByText("Review")).toBeTruthy();
   });
 
   it("adds a named guest and shows the guest's link once", async () => {

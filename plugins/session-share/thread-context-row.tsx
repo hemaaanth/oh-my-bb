@@ -45,7 +45,7 @@ export default function ShareThreadContextCardRow({
       icon="session-share/share"
       label="Session share"
       trailing={trailing}
-      title={`${share.title} · ${trailing}`}
+      title={`${share.title} (${trailing})`}
       onClick={() => {
         const returnFocusTo =
           document.activeElement instanceof HTMLElement ? document.activeElement : null;

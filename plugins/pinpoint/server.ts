@@ -942,7 +942,7 @@ export const PICKER_JS = `
           ag.appendChild(ab); ag.appendChild(ap); convo.appendChild(ag);
         } else {
           var hu=document.createElement('div'); hu.className='human';
-          var hb=document.createElement('b'); hb.textContent=mm.guest?(mm.ownerEdited?'Guest · edited':'Guest'):'You';
+          var hb=document.createElement('b'); hb.textContent=mm.guest?(mm.ownerEdited?'Guest (edited)':'Guest'):'You';
           var hp=document.createElement('p'); hp.textContent=mm.content;
           hu.appendChild(hb); hu.appendChild(hp); convo.appendChild(hu);
         }

@@ -242,7 +242,7 @@ describe("Pinpoint native Browser toolbar and thread context slots", () => {
       },
     );
     const cardBtn = await cardSlot.findByRole("button", { name: /Pinpoint/i });
-    expect(cardSlot.container.textContent).toContain("1 open · 2 review");
+    expect(cardSlot.container.textContent).toContain("1 open, 2 review");
     fireEvent.click(cardBtn);
     expect(openTabs).toHaveLength(1);
   });

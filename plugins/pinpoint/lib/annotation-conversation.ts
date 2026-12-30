@@ -44,10 +44,10 @@ export function annotationConversation(input: {
 }
 
 /**
- * A short guest tag for owner views, such as "Guest · 3fa9c1". Session Share
+ * A short guest tag for owner views, such as "Guest 3fa9c1". Session Share
  * shows the same tag in its guest list. Guest ids look like `guest-<hex>`.
  */
 export function guestLabel(ref: string | undefined): string {
   if (!ref) return "Guest";
-  return `Guest · ${ref.replace(/^guest-/, "").slice(0, 6)}`;
+  return `Guest ${ref.replace(/^guest-/, "").slice(0, 6)}`;
 }

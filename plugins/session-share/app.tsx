@@ -126,6 +126,15 @@ function SectionHeading({ children }: { children: React.ReactNode }) {
   );
 }
 
+// Same look as the settings list badge.
+function StatusPill({ children }: { children: React.ReactNode }) {
+  return (
+    <span className="shrink-0 whitespace-nowrap rounded-sm border border-border bg-muted/40 px-1.5 py-0.5 text-2xs leading-none text-subtle-foreground">
+      {children}
+    </span>
+  );
+}
+
 function CopyField({
   label,
   value,
@@ -555,23 +564,12 @@ function SessionSharePanel({ threadId, onClose }: { threadId: string; onClose():
       <div className="min-h-0 space-y-4 overflow-y-auto p-4">
         <section className="space-y-1.5">
           <SectionHeading>Status</SectionHeading>
-          <div className="flex items-center gap-2 text-xs">
-            <span
-              className={cn(
-                "size-2 rounded-full",
-                share.ready
-                  ? "bg-success shadow-[0_0_0_4px_color-mix(in_srgb,var(--success)_12%,transparent)]"
-                  : "bg-muted-foreground/50",
-              )}
-            />
-            <span className="font-medium text-foreground">
+          <div className="flex items-center gap-1.5 text-xs">
+            <span className="mr-auto font-medium text-foreground">
               {share.ready ? "Live" : "Preparing"}
             </span>
-            <span className="ml-auto whitespace-nowrap text-muted-foreground">
-              {share.mode === "review" ? "Review" : "View"}
-              {" · "}
-              {remainingLabel}
-            </span>
+            <StatusPill>{share.mode === "review" ? "Review" : "View"}</StatusPill>
+            <StatusPill>{remainingLabel}</StatusPill>
           </div>
         </section>
 
@@ -619,7 +617,6 @@ function SessionSharePanel({ threadId, onClose }: { threadId: string; onClose():
         <section className="space-y-1.5">
           <SectionHeading>Status</SectionHeading>
           <div className="flex items-center gap-2 text-xs">
-            <span className="size-2 rounded-full bg-muted-foreground/50" />
             <span className="font-medium text-foreground">
               {pending.error ? "Did not start" : "Waiting for your OK"}
             </span>

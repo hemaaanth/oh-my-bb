@@ -64,7 +64,7 @@ export function ShareRowMetadataBadge({
   return (
     <span
       className="inline-flex shrink-0 items-center gap-0.5 text-muted-foreground"
-      title={`Session Share: ${modeLabel}${share.ready ? "" : " · preparing"}`}
+      title={`Session Share: ${modeLabel}${share.ready ? "" : ", preparing"}`}
     >
       <HostIcon name="session-share/share" className="size-3 shrink-0" aria-hidden />
       <span>{label}</span>
