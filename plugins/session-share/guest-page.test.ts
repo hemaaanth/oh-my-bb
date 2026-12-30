@@ -579,11 +579,14 @@ describe("guest page layout", () => {
       expect(button.textContent).toBe("Latest");
       expect(button.querySelector("svg[aria-hidden=true]")).not.toBeNull();
       expect(button.hasAttribute("style")).toBe(false);
-      // A sibling of the scroller in the pane, so it never adds height to the conversation.
-      expect(button.parentElement!.classList.contains("conversation-pane")).toBe(true);
+      // A sibling of the scroller, so it never adds height to the conversation.
+      // The composer sits below this wrapper, so the button floats above it.
+      expect(button.parentElement!.classList.contains("conversation-body")).toBe(true);
+      expect(button.parentElement!.parentElement!.classList.contains("conversation-pane")).toBe(true);
       expect(button.previousElementSibling!.id).toBe("conversation");
+      expect(button.parentElement!.nextElementSibling!.id).toBe("composer");
       const css = document.querySelector("style")!.textContent!;
-      expect(css).toContain(".conversation-pane{position:relative;");
+      expect(css).toContain(".conversation-body{position:relative;");
       expect(css).toMatch(/\.new-activity\{position:absolute;bottom:[^}]*left:50%;[^}]*translate:-50% 0;/);
       expect(css).not.toMatch(/\.new-activity\{[^}]*(flex:none|margin:)/);
       // Hidden until there is something new below.
@@ -592,6 +595,171 @@ describe("guest page layout", () => {
       button.classList.remove("hidden");
       button.click();
       expect(button.classList.contains("hidden")).toBe(true);
+    } finally {
+      dom.window.close();
+    }
+  });
+});
+
+describe("guest page chat", () => {
+  type Post = { headers: Record<string, string>; body: { text: string; clientId: string } };
+
+  function openChat(canMessage: boolean, reply: (post: Post) => { status: number; body: unknown } = () => ({ status: 200, body: { message: {} } })) {
+    const posts: Post[] = [];
+    let stateCalls = 0;
+    const messages: unknown[] = [
+      { id: "m1", role: "user", text: "Hi", html: "<p>Hi</p>", createdAt: 1 },
+      { id: "gm_a", role: "guest", name: "Ada", tone: 0, text: "<b>not html</b>\nline two", html: "", createdAt: 2 },
+    ];
+    const dom: { window: Window & typeof globalThis } = new JSDOM(renderGuestPage(true), {
+      url: "https://share.example.test/s/share_x/",
+      runScripts: "dangerously",
+      pretendToBeVisual: true,
+      beforeParse(window: Window & typeof globalThis) {
+        window.matchMedia = (() => ({ matches: false })) as never;
+        window.scrollTo = vi.fn() as never;
+        Object.assign(window, { PinpointPublicReview: { mount: () => {}, unmount: () => {}, updateState: () => {} } });
+        window.fetch = (async (input: string, init?: { method?: string; headers?: Record<string, string>; body?: string }) => {
+          const json = (status: number, body: unknown) =>
+            new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+          if (String(input).endsWith("api/message")) {
+            const post = { headers: init!.headers!, body: JSON.parse(init!.body!) };
+            posts.push(post);
+            const result = reply(post);
+            if (result.status === 200) {
+              messages.push({ id: `gm_${posts.length}`, role: "guest", name: "Grace", tone: 1, text: post.body.text, html: "", createdAt: 10 + posts.length });
+            }
+            return json(result.status, result.body);
+          }
+          stateCalls += 1;
+          return json(200, {
+            share: { title: "Shared", mode: "review", expiresAt: 0, threadId: "thr_x" },
+            thread: { status: "idle" },
+            guest: { name: "Grace", role: canMessage ? "reviewer" : "viewer", permissions: {}, canMessage },
+            csrfToken: "csrf-1",
+            proxyToken: "p",
+            messages: [...messages],
+            maxSeq: 1,
+            expiresIn: "1h",
+          });
+        }) as never;
+      },
+    });
+    return { dom, posts, stateCalls: () => stateCalls };
+  }
+
+  it("shows a named plain-text bubble for each guest message", async () => {
+    const { dom } = openChat(false);
+    try {
+      await settle();
+      const document = dom.window.document;
+      const card = document.getElementById("message-gm_a")!;
+      expect(card.className).toBe("message guest t0");
+      expect(card.querySelector(".name")!.textContent).toBe("Ada");
+      const body = card.querySelector(".body")!;
+      // Text, never markup.
+      expect(body.querySelector("b")).toBeNull();
+      expect(body.textContent).toBe("<b>not html</b>\nline two");
+      expect(card.hasAttribute("style")).toBe(false);
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  it("shows no composer to a viewer", async () => {
+    const { dom } = openChat(false);
+    try {
+      await settle();
+      const composer = dom.window.document.getElementById("composer")!;
+      expect(composer.classList.contains("hidden")).toBe(true);
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  it("sends on Enter, adds a line on Shift+Enter, and shows the new bubble", async () => {
+    const { dom, posts } = openChat(true);
+    try {
+      await settle();
+      const window = dom.window;
+      const document = window.document;
+      const composer = document.getElementById("composer")!;
+      const text = document.getElementById("composer-text") as HTMLTextAreaElement;
+      const send = document.getElementById("composer-send") as HTMLButtonElement;
+      expect(composer.classList.contains("hidden")).toBe(false);
+      expect(text.getAttribute("maxlength")).toBe("2000");
+      expect(send.disabled).toBe(true);
+      text.value = "Looks good";
+      text.dispatchEvent(new window.Event("input", { bubbles: true }));
+      expect(send.disabled).toBe(false);
+      const shift = new window.KeyboardEvent("keydown", { key: "Enter", shiftKey: true, bubbles: true, cancelable: true });
+      text.dispatchEvent(shift);
+      expect(shift.defaultPrevented).toBe(false);
+      expect(posts).toHaveLength(0);
+      const enter = new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+      text.dispatchEvent(enter);
+      expect(enter.defaultPrevented).toBe(true);
+      await settle();
+      expect(posts).toHaveLength(1);
+      expect(posts[0]!.headers["x-share-csrf"]).toBe("csrf-1");
+      expect(posts[0]!.headers["content-type"]).toBe("application/json");
+      // The page sends only text and an id. The server sets the name.
+      expect(Object.keys(posts[0]!.body).sort()).toEqual(["clientId", "text"]);
+      expect(posts[0]!.body.text).toBe("Looks good");
+      expect(posts[0]!.body.clientId).toMatch(/^[0-9a-f]{24}$/);
+      expect(text.value).toBe("");
+      await settle();
+      const mine = document.getElementById("message-gm_1")!;
+      expect(mine.querySelector(".name")!.textContent).toBe("Grace");
+      expect(mine.classList.contains("t1")).toBe(true);
+      expect(document.querySelectorAll("[style]")).toHaveLength(0);
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  it("keeps the text and the same id after a failed send, and shows the error", async () => {
+    let fail = true;
+    const { dom, posts } = openChat(true, () => (fail ? { status: 429, body: { error: "Too many messages. Try again in a minute." } } : { status: 200, body: {} }));
+    try {
+      await settle();
+      const window = dom.window;
+      const document = window.document;
+      const text = document.getElementById("composer-text") as HTMLTextAreaElement;
+      const form = document.getElementById("composer") as HTMLFormElement;
+      text.value = "Retry me";
+      text.dispatchEvent(new window.Event("input", { bubbles: true }));
+      form.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
+      await settle();
+      const error = document.getElementById("composer-error")!;
+      expect(error.classList.contains("hidden")).toBe(false);
+      expect(error.textContent).toBe("Too many messages. Try again in a minute.");
+      expect(text.value).toBe("Retry me");
+      fail = false;
+      form.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
+      await settle();
+      expect(posts).toHaveLength(2);
+      expect(posts[1]!.body.clientId).toBe(posts[0]!.body.clientId);
+      expect(text.value).toBe("");
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  it("redraws when only a guest message is new", async () => {
+    const { dom, posts } = openChat(true);
+    try {
+      await settle();
+      const window = dom.window;
+      const document = window.document;
+      const text = document.getElementById("composer-text") as HTMLTextAreaElement;
+      text.value = "First";
+      text.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+      await settle();
+      await settle();
+      // maxSeq stayed 1, but the bubble still shows.
+      expect(posts).toHaveLength(1);
+      expect(document.getElementById("message-gm_1")).not.toBeNull();
     } finally {
       dom.window.close();
     }

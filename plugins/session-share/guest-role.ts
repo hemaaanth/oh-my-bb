@@ -18,6 +18,8 @@ export const GUEST_ACTIONS = [
   "reply",
   /** Delete the guest's own pending annotation. */
   "delete",
+  /** Send a chat message to the shared thread. */
+  "message",
 ] as const;
 export type GuestAction = (typeof GUEST_ACTIONS)[number];
 

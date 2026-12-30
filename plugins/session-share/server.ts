@@ -23,8 +23,10 @@ import {
 import {
   createGuestServer,
   GuestAccessEndedError,
+  GuestChatFullError,
   type StillAllowed,
   hashSecret,
+  type GuestChatInput,
   type GuestMessage,
   type GuestNavigation,
   type GuestServerHandle,
@@ -37,10 +39,11 @@ import { renderSharedMarkdown, shareText } from "./markdown.js";
 import { completeWords, redactSecrets } from "./redact.js";
 import { checkedImage, imageSources, type ImageSource, type SharedImage } from "./shared-images.js";
 import { startCloudflareTunnel, type TunnelHandle } from "./tunnel.js";
-import { createFollower, FOLLOWED_EVENT_TYPES, type FollowedConversation, type FollowedEvent, type Follower, type FollowerListener } from "./follower.js";
+import { createFollower, mergeChat, FOLLOWED_EVENT_TYPES, type FollowedConversation, type FollowedEvent, type Follower, type FollowerListener } from "./follower.js";
 import {
   SHARE_MIGRATIONS,
   createShareStore,
+  type ChatMessage,
   type PersistentShare,
   type ShareGuest,
 } from "./share-store.js";
@@ -74,6 +77,8 @@ interface ActiveShare {
   cutOffGuests(): Promise<boolean>;
   /** The share's live-update follower. Every share has one. */
   follower: Follower;
+  /** Aborts the share's reviewer-message rows in the owner chat. */
+  ownerRows: AbortController;
 }
 
 interface TunnelState {
@@ -87,6 +92,54 @@ interface TunnelState {
 const pinpointGuestPassOutputSchema = z.object({ reviewRef: z.string(), pass: z.string(), expiresAt: z.number() });
 const pinpointOkOutputSchema = z.object({ ok: z.literal(true) });
 export const PUBLIC_CONFIRM_RENDERER = "public-share-confirm";
+/** The owner-chat row for one reviewer message. */
+export const GUEST_MESSAGE_RENDERER = "guest-message";
+/** A reviewer message row's title shows at most this many characters. */
+export const GUEST_MESSAGE_TITLE_MAX = 60;
+/** BB refuses a row label longer than this, counted in UTF-16 code units. */
+export const GUEST_MESSAGE_LABEL_UNITS = 80;
+/** How often, and how long apart, a new owner row is looked up so it can be answered. */
+const OWNER_ROW_LOOKUPS = 50;
+const OWNER_ROW_LOOKUP_MS = 20;
+/** Row accents per guest tone. The guest page uses the same colours. */
+export const GUEST_TONE_TINTS: ReadonlyArray<{ light: string; dark: string }> = [
+  { light: "#2563eb", dark: "#60a5fa" },
+  { light: "#7c3aed", dark: "#a78bfa" },
+  { light: "#0f766e", dark: "#2dd4bf" },
+  { light: "#b45309", dark: "#fbbf24" },
+  { light: "#be123c", dark: "#fb7185" },
+  { light: "#0369a1", dark: "#38bdf8" },
+];
+
+const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+/**
+ * "<Name>: <first words>", on one line. A long line is cut at a whole
+ * character, never inside an emoji or a surrogate pair, and ends with an
+ * ellipsis. The result has at most GUEST_MESSAGE_TITLE_MAX characters and
+ * GUEST_MESSAGE_LABEL_UNITS UTF-16 units.
+ */
+export function chatRowTitle(name: string, text: string): string {
+  const line = `${name}: ${text}`.replace(/\s+/g, " ").trim();
+  const parts = Array.from(graphemes.segment(line), (part) => part.segment);
+  if (parts.length <= GUEST_MESSAGE_TITLE_MAX && line.length <= GUEST_MESSAGE_LABEL_UNITS) return line;
+  let cut = "";
+  for (const [index, part] of parts.entries()) {
+    if (index >= GUEST_MESSAGE_TITLE_MAX - 1 || cut.length + part.length + 1 > GUEST_MESSAGE_LABEL_UNITS) break;
+    cut += part;
+  }
+  return `${cut.trimEnd()}\u2026`;
+}
+
+/** A stored chat message as guests see it. */
+function chatGuestMessage(message: ChatMessage): GuestMessage {
+  return { id: message.id, role: "guest", text: message.text, html: "", createdAt: message.createdAt, name: message.name, tone: message.tone };
+}
+
+/** True for a child thread whose parent agent hears about new rows. */
+function wakesParent(thread: { parentThreadId?: string | null; parentNotifications?: string }): boolean {
+  return Boolean(thread.parentThreadId) && thread.parentNotifications !== "off";
+}
 const PUBLIC_CONFIRM_TIMEOUT_MS = 5 * 60_000;
 /** Thread statuses in which the newest agent reply may still be streaming. */
 const RUNNING_STATUSES = new Set(["pending", "starting", "active", "stopping"]);
@@ -373,6 +426,12 @@ export default async function plugin(bb: BbPluginApi) {
   const database = bb.storage.database();
   bb.storage.migrate(database, [...SHARE_MIGRATIONS]);
   const shareStore = createShareStore(database);
+  try {
+    // Chat of a share whose row went away in a crash goes too.
+    shareStore.deleteOrphanChat();
+  } catch (error) {
+    bb.log.warn(`could not clean up old reviewer messages: ${String(error)}`);
+  }
   // ---- Revokes ---------------------------------------------------------------
   // One queue for what a stop leaves behind: the stored row and the Pinpoint
   // pass. Access is already closed when an entry is added. Each entry is also
@@ -806,7 +865,7 @@ export default async function plugin(bb: BbPluginApi) {
    * One follower per shared thread. Every guest stream of the share joins it,
    * so BB reads do not grow with the number of guests.
    */
-  function threadFollower(threadId: string, view: ShareView): Follower {
+  function threadFollower(threadId: string, view: ShareView, chatMessages?: () => GuestMessage[]): Follower {
     const toEvents = (rows: Awaited<ReturnType<typeof bb.sdk.threads.events.list>>): FollowedEvent[] =>
       rows.map((row) => ({ seq: row.seq, type: row.type, data: row.data }));
     return createFollower({
@@ -843,6 +902,7 @@ export default async function plugin(bb: BbPluginApi) {
         view.imageEpoch += 1;
         view.images = new Map();
       },
+      chatMessages,
     }, {
       log: (message) => bb.log.warn(`${message} (thread ${threadId})`),
     });
@@ -1109,6 +1169,7 @@ export default async function plugin(bb: BbPluginApi) {
       clearTimeout(current.expiryTimer ?? undefined);
       current.endGuestActions();
       current.follower.stop();
+      current.ownerRows.abort();
     }
     if (shareIdByThread.get(threadId) === shareId) {
       shareIdByThread.delete(threadId);
@@ -1234,6 +1295,18 @@ export default async function plugin(bb: BbPluginApi) {
    */
   function persistentShareIsCurrent(share: PersistentShare): boolean {
     return !removedWayIn(share) && !share.passwordShare && (share.expiresAt === null || share.expiresAt > Date.now());
+  }
+
+  /** A share whose chat text the owner may still read: live, stored, not revoked or expired. */
+  function chatShareLive(shareId: string): boolean {
+    const live = shares.get(shareId);
+    if (!live || live.status.expiresAt !== null && live.status.expiresAt <= Date.now()) return false;
+    try {
+      const stored = storedShare(shareId);
+      return Boolean(stored && persistentShareIsCurrent(stored));
+    } catch {
+      return false;
+    }
   }
 
   function currentThreadShare(threadId: string): ShareStatus | null {
@@ -1537,7 +1610,75 @@ export default async function plugin(bb: BbPluginApi) {
       // Live updates for every share. A review share shows the conversation
       // beside the preview.
       const view: ShareView = { renderMessage, images: new Map(), imageEpoch: 0 };
-      const follower = threadFollower(input.threadId, view);
+      // Reviewer chat, oldest first. The store keeps it while the share is
+      // live, so a restored share shows it again.
+      // Reviewers may write only on a share created with chat. A share stored
+      // before 0.14.0 has no flag, so an upgrade never turns writing on.
+      const guestChat = input.mode === "review" && (restored ? restored.guestChat : true);
+      const chat: GuestMessage[] = guestChat
+        ? shareStore.listChatMessages(shareId).map(chatGuestMessage)
+        : [];
+      // Aborts the owner-row work of this share when it stops.
+      const ownerRows = new AbortController();
+      const follower = threadFollower(input.threadId, view, () => chat);
+      // Show one reviewer message in the owner's chat as an answered form
+      // row. The row holds only the message id; the text stays in the store.
+      const postOwnerRow = async (message: ChatMessage): Promise<void> => {
+        const signal = ownerRows.signal;
+        const row = new AbortController();
+        const stop = () => row.abort();
+        signal.addEventListener("abort", stop, { once: true });
+        let answered = false;
+        try {
+          const latest = await bb.sdk.threads.get({ threadId: input.threadId, signal });
+          // A row would wake the parent agent of a child thread. Guests still see the message.
+          if (wakesParent(latest)) return;
+          if (signal.aborted) return;
+          const title = chatRowTitle(message.name, message.text);
+          const payload = { messageId: message.id };
+          const pending = bb.ui.requestInput({
+            threadId: input.threadId,
+            rendererId: GUEST_MESSAGE_RENDERER,
+            title,
+            payload,
+            timeoutMs: 60_000,
+            presentation: {
+              label: { pending: title, completed: title },
+              icon: { glyph: "MessageSquare" },
+              tint: GUEST_TONE_TINTS[message.tone % GUEST_TONE_TINTS.length]!,
+            },
+            describeSubmission: () => ({ title, payload }),
+          }, { signal: row.signal });
+          void pending.catch(() => {});
+          for (let attempt = 0; attempt < OWNER_ROW_LOOKUPS && !answered && !signal.aborted; attempt += 1) {
+            const listed: unknown = await bb.sdk.threads.interactions.list({ threadId: input.threadId, signal });
+            const rows = (Array.isArray(listed) ? listed : []) as Array<{
+              id: string; origin?: { kind?: string; rendererId?: string }; payload?: { kind?: string; data?: unknown };
+            }>;
+            const mine = rows.find((item) => item.origin?.kind === "plugin"
+              && item.origin.rendererId === GUEST_MESSAGE_RENDERER
+              && (item.payload?.data as { messageId?: unknown } | undefined)?.messageId === message.id);
+            if (mine) {
+              await bb.sdk.threads.interactions.respond({ threadId: input.threadId, interactionId: mine.id, value: { ok: true } });
+              answered = true;
+            } else {
+              await delay(OWNER_ROW_LOOKUP_MS, undefined, { signal });
+            }
+          }
+          // A row that was never found must not wait as a form.
+          if (!answered) row.abort();
+          const outcome = await pending;
+          if (outcome.outcome !== "submitted" && !signal.aborted) {
+            bb.log.warn(`reviewer message row for shared session ${shareId} ended: ${outcome.reason}`);
+          }
+        } catch (error) {
+          if (!signal.aborted) bb.log.warn(`could not show a reviewer message in the owner chat for shared session ${shareId}: ${String(error)}`);
+        } finally {
+          // A failed list or respond must not leave the row waiting as a form either.
+          if (!answered) row.abort();
+          signal.removeEventListener("abort", stop);
+        }
+      };
       if (previewUrl && !restored) {
         // A new review gets its pass now, so a refused preview fails here, not for guests.
         await currentPass();
@@ -1604,7 +1745,7 @@ export default async function plugin(bb: BbPluginApi) {
             return {
               share: publicShare,
               thread: { status: latestThread?.status ?? conversationState.status },
-              messages: guestMessages(conversationState.messages),
+              messages: mergeChat(guestMessages(conversationState.messages), chat),
               maxSeq: conversationState.maxSeq,
               pinpointRows,
               navigation: (() => { const own = navigationFor(participantRef); return own ? { ...own } : null; })(),
@@ -1612,6 +1753,34 @@ export default async function plugin(bb: BbPluginApi) {
             };
           });
         },
+        ...(guestChat ? {
+          async postMessage(message: GuestChatInput, stillAllowed: StillAllowed): Promise<GuestMessage | null> {
+            const allowed = guestAllowed(stillAllowed);
+            // No await before the write: each check holds when the row is stored.
+            if (disposed || !shares.has(shareId) || (status.expiresAt !== null && status.expiresAt <= Date.now()) || !allowed()) {
+              throw new GuestAccessEndedError();
+            }
+            const result = shareStore.addChatMessage({
+              id: `gm_${randomBytes(12).toString("base64url")}`,
+              shareId,
+              guestId: message.guestId,
+              clientId: message.clientId,
+              text: redactSecrets(message.text),
+              createdAt: Date.now(),
+              admit: message.admit,
+            });
+            if (result.status === "gone") throw new GuestAccessEndedError();
+            if (result.status === "full") throw new GuestChatFullError();
+            if (result.status === "refused") return null;
+            const shown = chatGuestMessage(result.message);
+            if (result.status === "created") {
+              chat.push(shown);
+              follower.chatChanged();
+              void postOwnerRow(result.message);
+            }
+            return shown;
+          },
+        } : {}),
         navigate(url, participantRef, stillAllowed) {
           // A move belongs to the epoch it arrived in. The guest server binds
           // the request before it reads the body; this binds direct calls.
@@ -1790,6 +1959,7 @@ export default async function plugin(bb: BbPluginApi) {
         startedAt,
         expiresAt,
         reviewRef,
+        guestChat,
       });
       const expiryTimer = expiresAt === null ? null : armExpiry(shareId, expiresAt);
       status.ready = tunnelState.ready;
@@ -1809,6 +1979,7 @@ export default async function plugin(bb: BbPluginApi) {
         },
         cutOffGuests: renewPass,
         follower,
+        ownerRows,
       });
       shareIdByThread.set(input.threadId, shareId);
       bb.log.info(`sharing thread ${status.threadId}`);
@@ -1940,6 +2111,7 @@ export default async function plugin(bb: BbPluginApi) {
       // subscription. None may outlive the plugin.
       share.endGuestActions();
       share.follower.stop();
+      share.ownerRows.abort();
     }
     shares.clear();
     shareIdByThread.clear();
@@ -2025,6 +2197,14 @@ export default async function plugin(bb: BbPluginApi) {
     },
     removeGuest(input) {
       return removeGuest(input);
+    },
+    chatMessage({ messageId }, context) {
+      // Only the owner's own app reads the text. Other plugins see the row id
+      // in interaction events, and an id is not a credential.
+      if (context.experimental_caller.kind !== "client") return { message: null };
+      const message = shareStore.getChatMessage(messageId);
+      if (!message || !chatShareLive(message.shareId)) return { message: null };
+      return { message: { name: message.name, text: message.text, tone: message.tone } };
     },
     // Revokes skip the owner queue. See stopShare.
     revoke({ shareId }) {

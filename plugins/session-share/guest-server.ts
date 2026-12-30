@@ -28,6 +28,16 @@ const MAX_GUEST_SHARES = 200;
 const redeemBodySchema = z.object({ invite: z.string().min(1).max(128) });
 const INVITE_FAILED_MESSAGE = "This invite link was already used or is not valid. Ask the owner for a new link.";
 const navigationBodySchema = z.object({ url: z.string().url() }).strict();
+/** The longest reviewer chat message, in characters. */
+export const MAX_CHAT_TEXT = 2_000;
+/** Each guest may send this many chat messages per minute. */
+export const CHAT_RATE_LIMIT = 10;
+const CHAT_RATE_WINDOW_MS = 60_000;
+// Only text and a page-made id. The sender's name always comes from the guest record.
+const messageBodySchema = z.object({
+  text: z.string().max(MAX_CHAT_TEXT),
+  clientId: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
+}).strict();
 const feedbackBodySchema = z.object({
   comment: z.string().max(4_000).optional(),
   messageId: z.string().nullable().optional(),
@@ -66,14 +76,35 @@ const SHARE_PATH_PATTERN = /^\/s\/([^/]+)(?:\/(.*))?$/;
 
 export interface GuestMessage {
   id: string;
-  /** Plain user and agent messages only. */
-  role: "user" | "assistant";
+  /** Plain user and agent messages, and reviewer chat messages as `guest`. */
+  role: "user" | "assistant" | "guest";
   /** The shared text, after card and secret removal. */
   text: string;
+  /** Empty for a guest message. The page shows its text as plain text. */
   html: string;
   createdAt: number;
   /** How many images `api/image` serves for this message. */
   images?: number;
+  /** A guest message's sender, from the guest record. */
+  name?: string;
+  /** A guest message's colour, 0 to 5. */
+  tone?: number;
+}
+
+/** A reviewer chat message as the page sends it, after the guest server checked it. */
+export interface GuestChatInput {
+  /** Trimmed, 1 to MAX_CHAT_TEXT characters. Not redacted yet. */
+  text: string;
+  /** The page's id for this send. A retry with the same id stores nothing new. */
+  clientId: string;
+  /** The signed-in guest. The name comes from the guest record. */
+  guestId: string;
+  participantRef: string;
+  /**
+   * Counts one new message against the guest's rate limit. Call it only for
+   * a client id that is not stored yet. False means the guest is over the limit.
+   */
+  admit(): boolean;
 }
 
 export interface GuestNavigation {
@@ -138,6 +169,13 @@ export class GuestAccessEndedError extends Error {
   }
 }
 
+/** Thrown when a share already holds its most chat messages. The guest server answers 409. */
+export class GuestChatFullError extends Error {
+  constructor() {
+    super("This chat is full.");
+  }
+}
+
 /** A way-in listener, or the owner's loopback listener. */
 type Listener = TunnelMode | "local";
 
@@ -165,6 +203,13 @@ export interface GuestShareRegistration {
   getState(participantRef: string, stillAllowed: StillAllowed): Promise<GuestState>;
   submitFeedback(input: GuestFeedback, participantRef: string, stillAllowed: StillAllowed): Promise<GuestCaptureResult | void>;
   uploadScreenshot?(input: { token: string; url: string; kind: "element" | "viewport"; mime: "image/png" | "image/webp" | "image/jpeg"; screenshot: string }, stillAllowed: StillAllowed): Promise<void>;
+  /**
+   * Store one reviewer chat message and show it to every guest. Returns
+   * null when `admit()` refused it. Throws GuestChatFullError when the share
+   * holds its most messages, and GuestAccessEndedError once `stillAllowed()`
+   * is false.
+   */
+  postMessage?(input: GuestChatInput, stillAllowed: StillAllowed): Promise<GuestMessage | null>;
   /** Moves only this guest's own preview. Other guests and the owner keep theirs. */
   navigate?(url: string, participantRef: string, stillAllowed: StillAllowed): Promise<GuestNavigation>;
   loadScreenshot?(input: {
@@ -505,6 +550,26 @@ export async function createGuestServer(
       if ((shareId === null || stream.shareId === shareId) && (participantRef === undefined || stream.participantRef === participantRef)) stream.end(true);
     }
   };
+  // Chat send times per share and guest, for the per-minute limit.
+  const chatSends = new Map<string, { shareId: string; guestId: string; at: number[] }>();
+  const dropChatSends = (shareId: string | null, guestId?: string) => {
+    for (const [key, entry] of chatSends) {
+      if ((shareId === null || entry.shareId === shareId) && (guestId === undefined || entry.guestId === guestId)) chatSends.delete(key);
+    }
+  };
+  /** Count one send. False when the guest sent CHAT_RATE_LIMIT in the last minute. */
+  function admitChat(shareId: string, guestId: string): boolean {
+    const key = `${shareId}\u0000${guestId}`;
+    const now = Date.now();
+    const entry = chatSends.get(key) ?? { shareId, guestId, at: [] };
+    entry.at = entry.at.filter((at) => now - at < CHAT_RATE_WINDOW_MS);
+    if (entry.at.length >= CHAT_RATE_LIMIT) return false;
+    entry.at.push(now);
+    chatSends.delete(key);
+    chatSends.set(key, entry);
+    capMap(chatSends, MAX_SESSIONS);
+    return true;
+  }
   let localPort = 0;
   const healthNonces = new Map<string, number>();
 
@@ -948,6 +1013,39 @@ export async function createGuestServer(
         sendJson(response, 200, { navigation });
         return;
       }
+      if (request.method === "POST" && route === "api/message") {
+        if (!share.postMessage || !can("message")) {
+          sendJson(response, 403, { error: "This guest cannot send messages." });
+          return;
+        }
+        const csrf = request.headers["x-share-csrf"];
+        if (typeof csrf !== "string" || csrf !== session.csrfToken) {
+          sendJson(response, 403, { error: "Invalid message session." });
+          return;
+        }
+        const body = messageBodySchema.parse(await readJson(request));
+        const text = body.text.trim();
+        if (!text) {
+          sendJson(response, 400, { error: "Write a message first." });
+          return;
+        }
+        if (!stillAllowed()) throw new GuestAccessEndedError();
+        const guestId = session.guestId;
+        const message = await share.postMessage({
+          text,
+          clientId: body.clientId,
+          guestId,
+          participantRef: session.participantRef,
+          admit: () => admitChat(share.id, guestId),
+        }, stillAllowed);
+        if (!stillAllowed()) throw new GuestAccessEndedError();
+        if (!message) {
+          sendJson(response, 429, { error: "Too many messages. Try again in a minute." });
+          return;
+        }
+        sendJson(response, 200, { message });
+        return;
+      }
       if (request.method === "GET" && route === "api/image") {
         if (!sameOriginRead(request, access.origin)) {
           sendJson(response, 403, { error: "Cross-origin guest action is not allowed." });
@@ -1003,6 +1101,7 @@ export async function createGuestServer(
             // A View share makes every guest a viewer, whatever its stored role.
             role: share.reviewEnabled ? session.role : "viewer",
             permissions: pinpointPermissions(session.role, share.reviewEnabled),
+            canMessage: can("message") && Boolean(share.postMessage),
           },
         });
         return;
@@ -1104,6 +1203,10 @@ export async function createGuestServer(
         sendJson(response, 401, { error: error.message });
         return;
       }
+      if (error instanceof GuestChatFullError) {
+        sendJson(response, 409, { error: error.message });
+        return;
+      }
       if (error instanceof z.ZodError || error instanceof SyntaxError || error instanceof URIError) {
         sendJson(response, 400, { error: "Invalid guest request." });
         return;
@@ -1194,16 +1297,20 @@ export async function createGuestServer(
       // registered share they open nothing.
       shares.delete(shareId);
       dropReceipts(shareId);
+      dropChatSends(shareId);
       endStreams(shareId);
     },
     endGuest(shareId, participantRef) {
       dropReceipts(shareId, participantRef);
+      // A named guest's participant ref is its guest id.
+      dropChatSends(shareId, participantRef);
       endStreams(shareId, participantRef);
     },
     async close() {
       endStreams(null);
       shares.clear();
       receipts.clear();
+      dropChatSends(null);
       // A way in still opening closes too.
       await Promise.all([...new Set([...open.keys(), ...opening.keys()])].map(closeWayIn));
       await stop(localServer);
