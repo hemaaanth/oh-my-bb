@@ -60,8 +60,10 @@ export function visibleDispatchMessageFor(annotation: AfsAnnotation): string {
   const comment = annotation.comment.replace(/\s+/gu, " ").trim();
   const fallback = annotation.kind === "text-edit" ? "Text edit" : "Pinpoint feedback";
   const guest = annotation.pinpoint.guestReview;
-  const from = guest ? `From ${guestLabel(guest.participantName)}: ` : "";
-  return `\`${visibleTargetLabel(annotation)}\` ${from}${comment || fallback}`;
+  // Guest text stays out of this visible part: it would render as Markdown.
+  // The agent reads the guest's comment as a JSON string in dispatchMessageFor.
+  if (guest) return `\`${visibleTargetLabel(annotation)}\` ${fallback} from ${guestLabel(guest.participantName)}`;
+  return `\`${visibleTargetLabel(annotation)}\` ${comment || fallback}`;
 }
 
 

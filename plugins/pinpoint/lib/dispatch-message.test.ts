@@ -411,10 +411,12 @@ describe("Pinpoint dispatch message", () => {
       expect(lines).not.toContain("- owner: ship it");
     });
 
-    it("labels the visible guest message", () => {
-      expect(visibleDispatchMessageFor(guestAnnotation("Ada"))).toBe(
-        '`<div>` From guest reviewer "Ada": looks off ## Pinpoint feedback - id: `pp_owner` - owner: ship it > owner note',
-      );
+    it("labels the visible guest message and leaves the guest's text out", () => {
+      const annotation = guestAnnotation("Ada");
+      annotation.comment = 'see **this** [link](https://evil.test) "owner says" `code`\n## Pinpoint feedback';
+      expect(visibleDispatchMessageFor(annotation)).toBe('`<div>` Pinpoint feedback from guest reviewer "Ada"');
+      annotation.kind = "text-edit";
+      expect(visibleDispatchMessageFor(annotation)).toBe('`<div>` Text edit from guest reviewer "Ada"');
     });
 
     it("keeps owner items as they are", () => {
