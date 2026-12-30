@@ -24,4 +24,4 @@ Shares made before 0.5.0 used an access code. 0.11.0 revokes them on load.
 
 Set the existing `cloudflaredPath`, `viewerPort`, `customHostname` and secret `tunnelToken` in native Configuration. Session Share does not install cloudflared or change ingress. Never route a tunnel to the BB server.
 
-View works without Pinpoint. Review is an explicit optional integration that requires Pinpoint 0.3.0 or newer and an existing live target in the selected thread. Do not install, enable or probe another plugin on startup. See the package README and the Setup guide page (linked from settings) for lifecycle, setup and storage limits.
+View works without Pinpoint. Review is an explicit optional integration that requires Pinpoint 0.3.2 or newer and an existing live target in the selected thread. Do not install, enable or probe another plugin on startup. See the package README and the Setup guide page (linked from settings) for lifecycle, setup and storage limits.

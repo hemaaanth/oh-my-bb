@@ -56,7 +56,7 @@ import { rpcContract } from "./contract.js";
 import { PREVIEW_ERROR_HEADERS } from "./preview-contract.js";
 import plugin, {
   chatRowTitle, CUT_OFF_NOT_CONFIRMED_WARNING, GUEST_TONE_TINTS, MAX_PASS_REVOKES_IN_FLIGHT, MAX_PENDING_PASS_REVOKES, PASS_ISSUE_DEADLINE_MS, PASS_NOT_CONFIRMED_WARNING, PASS_REVOKE_MAX_AGE_MS, PASS_REVOKE_NOT_SAVED_WARNING,
-  PINPOINT_PASS_TTL_MS, REVOKE_NOT_SAVED_WARNING,
+  PINPOINT_PASS_TTL_MS, PINPOINT_REVIEW_MIN_VERSION, PINPOINT_UPDATE_ERROR, pinpointSupportsReview, REVOKE_NOT_SAVED_WARNING,
 } from "./server.js";
 import { createShareStore, MAX_CHAT_MESSAGES_PER_SHARE, SHARE_MIGRATIONS } from "./share-store.js";
 
@@ -678,6 +678,8 @@ describe("persistent session shares", () => {
     revoke?: (reviewRef: string) => Promise<unknown>;
     hostRpc?: HostOptions["experimental_callHostRpc"];
     appUrl?: string;
+    // The installed Pinpoint version. Null leaves Pinpoint out of the plugin list.
+    pinpointVersion?: string | null;
   };
   const GUEST_METHODS = new Set(["listGuest", "captureGuest", "replyGuest", "deleteGuest", "screenshotGuest"]);
 
@@ -692,6 +694,11 @@ describe("persistent session shares", () => {
       },
       environments: { get: async () => ({ hostId: "host_review" }) as never },
       plugins: {
+        list: (async () => ({
+          plugins: options.pinpointVersion === null
+            ? []
+            : [{ id: "pinpoint", enabled: true, version: options.pinpointVersion ?? PINPOINT_REVIEW_MIN_VERSION }],
+        })) as never,
         callRpc: (async ({ method, input }: { method: string; input: PinpointInput }) => {
           calls.push({ method, input });
           if (method === "issueGuestPass") {
@@ -1002,6 +1009,54 @@ describe("persistent session shares", () => {
       expect(await instance.harness.behavior.callRpc("list", null)).toEqual({ shares: [] });
     } finally {
       await instance.harness.lifecycle.dispose();
+    }
+  });
+
+  it("refuses a review on a Pinpoint older than 0.3.2, before the share starts", async () => {
+    for (const version of ["0.3.0", "0.3.1", "0.3.2-beta.1", "0.2.9"]) {
+      tunnel.start.mockClear();
+      const viewerPort = await availablePort();
+      const instance = await reviewHost(async (method) => (method === "liveTarget" ? { url: "http://preview.example.test/" } : { ok: true }), {
+        port: viewerPort, pinpointVersion: version,
+      });
+      try {
+        await plugin(instance.bb);
+        await expect(startReview(instance), version).rejects.toThrow(PINPOINT_UPDATE_ERROR);
+        expect(PINPOINT_UPDATE_ERROR).toBe("Update Pinpoint to 0.3.2 or newer to share a Review.");
+        // Nothing started: no Pinpoint call, no tunnel, no viewer and no stored share.
+        expect(instance.pinpoint).toEqual([]);
+        expect(tunnel.start).not.toHaveBeenCalled();
+        await expect(fetch(`http://127.0.0.1:${viewerPort}/`)).rejects.toThrow();
+        expect(await instance.harness.behavior.callRpc("list", null)).toEqual({ shares: [] });
+      } finally {
+        await instance.harness.lifecycle.dispose();
+      }
+    }
+  });
+
+  it("starts a review on Pinpoint 0.3.2 or newer", async () => {
+    for (const version of [PINPOINT_REVIEW_MIN_VERSION, "0.3.10", "0.4.0", "1.0.0"]) {
+      const instance = await reviewHost(async (method) => (method === "liveTarget" ? { url: "http://preview.example.test/" } : { ok: true }), {
+        pinpointVersion: version,
+      });
+      try {
+        await plugin(instance.bb);
+        const { share } = await startReview(instance);
+        expect(share.id, version).toMatch(/^share_/);
+        expect(callsOf(instance.pinpoint, "issueGuestPass"), version).toHaveLength(1);
+      } finally {
+        await instance.harness.lifecycle.dispose();
+      }
+    }
+  });
+
+  it("compares Pinpoint versions by number", () => {
+    expect(PINPOINT_REVIEW_MIN_VERSION).toBe("0.3.2");
+    for (const version of ["0.3.2", "v0.3.2", "0.3.3", "0.3.10", "0.4.0", "1.0.0", "0.3.3-beta"]) {
+      expect(pinpointSupportsReview(version), version).toBe(true);
+    }
+    for (const version of ["0.3.1", "0.3.0", "0.2.99", "0.3.2-rc.1", "", "latest", "0.3"]) {
+      expect(pinpointSupportsReview(version), version).toBe(false);
     }
   });
 
@@ -2814,6 +2869,7 @@ describe("persistent session shares", () => {
           ...(review ? {
             environments: { get: async () => ({ hostId: "host_review" }) as never },
             plugins: {
+              list: (async () => ({ plugins: [{ id: "pinpoint", enabled: true, version: PINPOINT_REVIEW_MIN_VERSION }] })) as never,
               callRpc: (async ({ method, input }: { method: string; input: PinpointInput }) => {
                 if (method === "issueGuestPass") return { reviewRef: input.reviewRef, pass: "pass_1", expiresAt: Date.now() + 3_600_000 };
                 if (method === "liveTarget") return { url: "http://preview.example.test/" };
@@ -3331,6 +3387,7 @@ describe("persistent session shares", () => {
         },
         environments: { get: async () => ({ hostId: "host_review" }) as never },
         plugins: {
+          list: (async () => ({ plugins: [{ id: "pinpoint", enabled: true, version: PINPOINT_REVIEW_MIN_VERSION }] })) as never,
           callRpc: (async ({ method, input }: { method: string; input: PinpointInput }) => {
             if (method === "issueGuestPass") return { reviewRef: input.reviewRef, pass: "pass_chat", expiresAt: Date.now() + 3_600_000 };
             if (method === "liveTarget") return { url: "http://preview.example.test/" };

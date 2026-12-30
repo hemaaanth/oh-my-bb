@@ -194,6 +194,10 @@ describe("guest preview isolation contract", () => {
     expect(result.headers["content-security-policy"]).toContain("sandbox allow-scripts allow-forms allow-popups;");
     expect(result.headers["content-security-policy"]).not.toContain("allow-same-origin");
     expect(result.headers["referrer-policy"]).toBe("no-referrer");
+    // A CSP path without a trailing slash matches one exact path; resources live under `<proxyBase>/`.
+    expect(result.headers["content-security-policy"]).toContain(`script-src ${input.proxyBase}/ `);
+    expect(result.headers["content-security-policy"]).toContain(`style-src ${input.proxyBase}/ `);
+    expect(result.headers["content-security-policy"]).not.toContain(`${input.proxyBase} `);
     expect(Buffer.from(result.bodyBase64, "base64").toString()).toContain(input.proxyBase + "/.pinpoint/picker-lib.js");
   });
 });

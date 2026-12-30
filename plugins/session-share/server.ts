@@ -393,6 +393,25 @@ export const MAX_PENDING_PASS_REVOKES = 1_000;
  * GUEST_PASS_ISSUE_MAX_WAIT_MS ahead. The call also aborts here.
  */
 export const PASS_ISSUE_DEADLINE_MS = 30_000;
+/**
+ * The oldest Pinpoint a new Review may use. Older ones send a guest preview
+ * CSP that blocks the app's stylesheets and scripts.
+ */
+export const PINPOINT_REVIEW_MIN_VERSION = "0.3.2";
+export const PINPOINT_UPDATE_ERROR = `Update Pinpoint to ${PINPOINT_REVIEW_MIN_VERSION} or newer to share a Review.`;
+
+/** True when a Pinpoint version is at least PINPOINT_REVIEW_MIN_VERSION. A pre-release of the minimum is older. */
+export function pinpointSupportsReview(version: string): boolean {
+  const match = /^v?(\d+)\.(\d+)\.(\d+)(-)?/.exec(version.trim());
+  if (!match) return false;
+  const have = [Number(match[1]), Number(match[2]), Number(match[3])];
+  const need = PINPOINT_REVIEW_MIN_VERSION.split(".").map(Number);
+  for (let index = 0; index < 3; index += 1) {
+    if (have[index] !== need[index]) return have[index]! > need[index]!;
+  }
+  return !match[4];
+}
+
 /** Mirrors Pinpoint's GUEST_PASS_TTL_MS: a pass lives one hour from issue. */
 export const PINPOINT_PASS_TTL_MS = 60 * 60_000;
 /**
@@ -1374,6 +1393,13 @@ export default async function plugin(bb: BbPluginApi) {
 
     let previewUrl: string | null = restored?.previewUrl ?? null;
     if (!restored && input.mode === "review") {
+      // An older Pinpoint would serve the guest preview without its CSS and scripts.
+      const { plugins } = await bb.sdk.plugins.list();
+      const pinpoint = plugins.find((plugin) => plugin.id === "pinpoint");
+      if (pinpoint && !pinpointSupportsReview(pinpoint.version)) {
+        throw new Error(PINPOINT_UPDATE_ERROR);
+      }
+      assertStillStored();
       const target = await bb.sdk.plugins.callRpc({
         pluginId: "pinpoint",
         method: "liveTarget",

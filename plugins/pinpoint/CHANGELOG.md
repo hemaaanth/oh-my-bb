@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.2
+
+- Fix: guest previews with a path-style capability (Session Share) loaded with no CSS or JS. The CSP named `<proxyBase>` without a trailing slash, and a CSP path without `/` matches only that exact path. Resource sources now name `<proxyBase>/`. They cover every resource under the capability and nothing outside it. The owner panel's `?token=` capability keeps its one exact path. Sandbox flags, `base-uri`, `object-src` and BB origin refusal are unchanged.
+
 ## 0.3.1
 
 - Each guest reply stores the guest's `participantRef` as `guestParticipantRef`, next to its `reviewRef`. The owner panel labels guest comments and replies with a short guest tag, such as `Guest · 3fa9c1`. Session Share shows the same tag in its guest list. Guest views never carry the reference. No RPC input changed.

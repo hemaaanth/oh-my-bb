@@ -33,7 +33,7 @@ The pass must be live and bound to that thread and review. Its preview origin mu
 
 The output is `{ isolationVersion: 1, contentType, bodyBase64, headers }`. The receiver must copy **all** returned safety headers to its actual HTTP resource response. They include:
 
-- `Content-Security-Policy: sandbox allow-scripts allow-forms allow-popups` plus resource, connection, form, frame, and base restrictions;
+- `Content-Security-Policy: sandbox allow-scripts allow-forms allow-popups` plus resource, connection, form, frame, and base restrictions. Resource sources name `<proxyBase>/`, so they cover every path under the capability and nothing outside it;
 - anonymous CORS without `Access-Control-Allow-Credentials`;
 - `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, and `X-Content-Type-Options: nosniff`.
 
