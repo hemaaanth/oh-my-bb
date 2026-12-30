@@ -555,9 +555,11 @@ describe("guest page layout", () => {
       expect(paneSwitch.nextElementSibling!.classList.contains("meta")).toBe(true);
       expect(document.querySelector(".shell > .pane-switch")).toBeNull();
       expect(document.querySelectorAll(".pane-switch")).toHaveLength(1);
-      // Accessible names stay "Conversation" and "Preview". Phones show "Chat" for the first.
+      // The accessible name is the visible label (label-in-name). CSS hides one span, so the
+      // name is "Conversation" on wide screens and "Chat" on phones.
       const conversationButton = document.getElementById("show-conversation")!;
-      expect(conversationButton.getAttribute("aria-label")).toBe("Conversation");
+      expect(conversationButton.hasAttribute("aria-label")).toBe(false);
+      expect(conversationButton.querySelector("[aria-hidden]")).toBeNull();
       expect(conversationButton.querySelector(".full")!.textContent).toBe("Conversation");
       expect(conversationButton.querySelector(".short")!.textContent).toBe("Chat");
       expect(document.getElementById("show-preview")!.textContent).toBe("Preview");
