@@ -56,8 +56,19 @@ export function previewResourceUrl(base: string, target: URL): string {
     : `${base}${target.pathname}${target.search}${target.hash}`;
 }
 
+/**
+ * CSP source for the capability. A `?token=` base serves every resource from
+ * one exact path. A path-style base serves resources under `<base>/`, and a
+ * CSP path that does not end in `/` matches only that exact path, so add it.
+ */
+export function previewResourceSource(base: string): string {
+  const path = base.split(/[?#]/)[0]!;
+  if (base.includes("?token=") || path.endsWith("/")) return path;
+  return `${path}/`;
+}
+
 export function previewHeaders(session: Pick<PreviewSession, "origin" | "resourceOrigins">, base: string): Record<string, string> {
-  const resourceBase = base.split("?")[0]!;
+  const resourceBase = previewResourceSource(base);
   const resources = [resourceBase, session.origin, ...session.resourceOrigins].join(" ");
   return {
     "access-control-allow-origin": "*",
