@@ -487,10 +487,6 @@ export function createShareStore(database: Database.Database) {
     listChatMessages(shareId: string): ChatMessage[] {
       return (selectChat.all(shareId) as ChatMessageRow[]).map(chatFromRow);
     },
-    getChatMessage(id: string): ChatMessage | null {
-      const row = selectChatById.get(id) as ChatMessageRow | undefined;
-      return row ? chatFromRow(row) : null;
-    },
     /** Delete chat rows whose share is no longer stored. */
     deleteOrphanChat(): number {
       return removeOrphanChat.run().changes;

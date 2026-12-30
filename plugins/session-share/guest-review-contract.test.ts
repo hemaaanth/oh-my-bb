@@ -21,7 +21,7 @@ describe("guest review projection", () => {
             guestOriginalContent: "PRIVATE_ORIGINAL_REPLY_MARKER", id: "PRIVATE_MESSAGE_MARKER" }],
         },
         workflowState: "open", summary: null, screenshots: [], createdAt: 1,
-        guestPending: true, guestCanDelete: true, authoredByGuest: true,
+        guestPending: false, guestCanDelete: true, authoredByGuest: true,
         projectId: "PRIVATE_PROJECT_MARKER", routing: { assignedThreadId: "PRIVATE_AGENT_MARKER" },
         guestFeedback: { revision: "PRIVATE_OWNER_REVISION_MARKER" },
       }],

@@ -94,8 +94,6 @@ const pinpointOkOutputSchema = z.object({ ok: z.literal(true) });
 export const PUBLIC_CONFIRM_RENDERER = "public-share-confirm";
 /** The owner-chat row for one reviewer message. */
 export const GUEST_MESSAGE_RENDERER = "guest-message";
-/** A reviewer message row's title shows at most this many characters. */
-export const GUEST_MESSAGE_TITLE_MAX = 60;
 /** BB refuses a row label longer than this, counted in UTF-16 code units. */
 export const GUEST_MESSAGE_LABEL_UNITS = 80;
 /** How often, and how long apart, a new owner row is looked up so it can be answered. */
@@ -114,19 +112,17 @@ export const GUEST_TONE_TINTS: ReadonlyArray<{ light: string; dark: string }> = 
 const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
 /**
- * "<Name>: <first words>", on one line. A long line is cut at a whole
- * character, never inside an emoji or a surrogate pair, and ends with an
- * ellipsis. The result has at most GUEST_MESSAGE_TITLE_MAX characters and
- * GUEST_MESSAGE_LABEL_UNITS UTF-16 units.
+ * "<Name>: <note>", on one line. A note too long for BB's label limit is cut
+ * at a whole character, never inside an emoji or a surrogate pair, and ends
+ * with an ellipsis. The full text stays on the guest page.
  */
 export function chatRowTitle(name: string, text: string): string {
   const line = `${name}: ${text}`.replace(/\s+/g, " ").trim();
-  const parts = Array.from(graphemes.segment(line), (part) => part.segment);
-  if (parts.length <= GUEST_MESSAGE_TITLE_MAX && line.length <= GUEST_MESSAGE_LABEL_UNITS) return line;
+  if (line.length <= GUEST_MESSAGE_LABEL_UNITS) return line;
   let cut = "";
-  for (const [index, part] of parts.entries()) {
-    if (index >= GUEST_MESSAGE_TITLE_MAX - 1 || cut.length + part.length + 1 > GUEST_MESSAGE_LABEL_UNITS) break;
-    cut += part;
+  for (const { segment } of graphemes.segment(line)) {
+    if (cut.length + segment.length + 1 > GUEST_MESSAGE_LABEL_UNITS) break;
+    cut += segment;
   }
   return `${cut.trimEnd()}\u2026`;
 }
@@ -397,7 +393,7 @@ export const PASS_ISSUE_DEADLINE_MS = 30_000;
  * The oldest Pinpoint a new Review may use. Older ones send a guest preview
  * CSP that blocks the app's stylesheets and scripts.
  */
-export const PINPOINT_REVIEW_MIN_VERSION = "0.3.2";
+export const PINPOINT_REVIEW_MIN_VERSION = "0.3.3";
 export const PINPOINT_UPDATE_ERROR = `Update Pinpoint to ${PINPOINT_REVIEW_MIN_VERSION} or newer to share a Review.`;
 
 /** True when a Pinpoint version is at least PINPOINT_REVIEW_MIN_VERSION. A pre-release of the minimum is older. */
@@ -1316,18 +1312,6 @@ export default async function plugin(bb: BbPluginApi) {
     return !removedWayIn(share) && !share.passwordShare && (share.expiresAt === null || share.expiresAt > Date.now());
   }
 
-  /** A share whose chat text the owner may still read: live, stored, not revoked or expired. */
-  function chatShareLive(shareId: string): boolean {
-    const live = shares.get(shareId);
-    if (!live || live.status.expiresAt !== null && live.status.expiresAt <= Date.now()) return false;
-    try {
-      const stored = storedShare(shareId);
-      return Boolean(stored && persistentShareIsCurrent(stored));
-    } catch {
-      return false;
-    }
-  }
-
   function currentThreadShare(threadId: string): ShareStatus | null {
     const persistedShare = storedShareByThread(threadId);
     return persistedShare && persistentShareIsCurrent(persistedShare)
@@ -1629,7 +1613,7 @@ export default async function plugin(bb: BbPluginApi) {
           try { page = new URL(row.annotation.url); } catch { return false; }
           page.hash = "";
           if (page.href !== scope.url) return false;
-          row.guestCanDelete = row.guestCanDelete && row.authoredByGuest && row.guestPending;
+          row.guestCanDelete = row.guestCanDelete && row.authoredByGuest;
           return true;
         });
       };
@@ -1648,7 +1632,8 @@ export default async function plugin(bb: BbPluginApi) {
       const ownerRows = new AbortController();
       const follower = threadFollower(input.threadId, view, () => chat);
       // Show one reviewer message in the owner's chat as an answered form
-      // row. The row holds only the message id; the text stays in the store.
+      // row: one line, the name and the note. BB draws no expand arrow
+      // because the row has no detail and no timeline renderer.
       const postOwnerRow = async (message: ChatMessage): Promise<void> => {
         const signal = ownerRows.signal;
         const row = new AbortController();
@@ -1673,7 +1658,7 @@ export default async function plugin(bb: BbPluginApi) {
               icon: { glyph: "MessageSquare" },
               tint: GUEST_TONE_TINTS[message.tone % GUEST_TONE_TINTS.length]!,
             },
-            describeSubmission: () => ({ title, payload }),
+            describeSubmission: () => ({ title }),
           }, { signal: row.signal });
           void pending.catch(() => {});
           for (let attempt = 0; attempt < OWNER_ROW_LOOKUPS && !answered && !signal.aborted; attempt += 1) {
@@ -1866,7 +1851,12 @@ export default async function plugin(bb: BbPluginApi) {
               await withPass((pass) => bb.sdk.plugins.callRpc({
                 pluginId: "pinpoint",
                 method: intent.action === "delete" ? "deleteGuest" : "replyGuest",
-                input: { ...scope, pass, id: intent.id, ...(intent.action === "reply" ? { text: intent.text ?? "" } : {}) },
+                input: {
+                  ...scope,
+                  pass,
+                  id: intent.id,
+                  ...(intent.action === "reply" ? { text: intent.text ?? "", participantName: feedback.guestName } : {}),
+                },
                 outputSchema: pinpointOkOutputSchema,
               }), allowed, scope.pass);
               return;
@@ -1883,6 +1873,7 @@ export default async function plugin(bb: BbPluginApi) {
               input: {
                 ...scope,
                 pass,
+                participantName: feedback.guestName,
                 comment: pick.comment ?? feedback.comment,
                 pathname: page.pathname,
                 title: pick.title ?? null,
@@ -2224,14 +2215,6 @@ export default async function plugin(bb: BbPluginApi) {
     removeGuest(input) {
       return removeGuest(input);
     },
-    chatMessage({ messageId }, context) {
-      // Only the owner's own app reads the text. Other plugins see the row id
-      // in interaction events, and an id is not a credential.
-      if (context.experimental_caller.kind !== "client") return { message: null };
-      const message = shareStore.getChatMessage(messageId);
-      if (!message || !chatShareLive(message.shareId)) return { message: null };
-      return { message: { name: message.name, text: message.text, tone: message.tone } };
-    },
     // Revokes skip the owner queue. See stopShare.
     revoke({ shareId }) {
       let threadId = shares.get(shareId)?.status.threadId;
@@ -2277,9 +2260,9 @@ export default async function plugin(bb: BbPluginApi) {
       share.ready
         ? "  Access: one personal invite link per guest. Run `bb session-share guest --name <name>` to add one."
         : "  Access: add guests once the share is Ready.",
-      `  ${share.ready ? "Ready" : "Preparing…"} · ${expiry}`,
+      `  Status: ${share.ready ? "Ready" : "Preparing…"}, ${expiry}`,
       ...guests.map((guest) =>
-        `  Guest: ${guest.name} (${guest.role}) · ${guest.redeemedAt ? "joined" : "link not opened yet"} · ${guest.id}`),
+        `  Guest: ${guest.name} (${guest.role}), ${guest.redeemedAt ? "joined" : "link not opened yet"}, id ${guest.id}`),
     ].join("\n");
   }
 

@@ -93,7 +93,7 @@ describe("Session Share modal", () => {
       guests: () => ({ guests: [] }),
     });
     await openSharing(app);
-    expect(slot.getByRole("button", { name: "Conversation" }).getAttribute("aria-pressed")).toBe("true");
+    expect(slot.getByRole("button", { name: "Chat" }).getAttribute("aria-pressed")).toBe("true");
     fireEvent.click(slot.getByRole("button", { name: "Start sharing" }));
     await advance();
     expect(slot.inspection.rpcCalls.find(call => call.method === "start")?.input).toMatchObject({ mode: "view" });
@@ -120,9 +120,9 @@ describe("Session Share modal", () => {
     const input = slot.inspection.rpcCalls.find(call => call.method === "start")?.input as Record<string, unknown>;
     expect(input).toMatchObject({ mode: "view" });
     expect(input).not.toHaveProperty("detailLevel");
-    const status = slot.getByText(/^View · /);
-    expect(status.textContent).not.toMatch(/Messages|Tools|Changes/);
-    expect(status.textContent!.split(" · ")).toHaveLength(2);
+    const status = slot.getByText("View");
+    expect(status.parentElement!.textContent).not.toMatch(/Messages|Tools|Changes/);
+    expect(status.parentElement!.textContent).not.toContain("·");
   });
 
   it("blocks sharing and links the setup guide when the custom hostname or token is missing", async () => {
@@ -141,7 +141,7 @@ describe("Session Share modal", () => {
     let share: ShareStatus | null = null;
     const { app, slot } = await mount({ status: () => ({ ...configuration, share }), reviewTarget: () => target.promise, start: () => ({ share: share = makeShare() }), guests: () => ({ guests: [] }) });
     await openSharing(app);
-    fireEvent.click(slot.getByRole("button", { name: "Conversation" }));
+    fireEvent.click(slot.getByRole("button", { name: "Chat" }));
     expect(slot.getByRole("button", { name: "Start sharing" }).hasAttribute("disabled")).toBe(false);
     fireEvent.click(slot.getByRole("button", { name: "Start sharing" }));
     await advance();
@@ -155,8 +155,8 @@ describe("Session Share modal", () => {
     const share = makeShare({ mode: "view" });
     const { app, slot } = await mount({ status: input => ({ ...configuration, share: rpcContract.status.input.parse(input).threadId === "thread-1" ? share : makeShare({ mode: "review" }) }) }, { context: { threadId: "thread-2" } });
     await openSharing(app);
-    expect(slot.queryByText(/^Review · /)).toBeNull();
-    expect(slot.getByText(/^View · /)).toBeTruthy();
+    expect(slot.queryByText("Review")).toBeNull();
+    expect(slot.getByText("View")).toBeTruthy();
     expect(slot.getByRole("textbox", { name: "Guest name" })).toBeTruthy();
     expect(slot.inspection.rpcCalls.some(call => call.method === "reviewTarget")).toBe(false);
   });
@@ -214,7 +214,7 @@ describe("Session Share modal", () => {
     fireEvent.click(slot.getByRole("alertdialog").querySelectorAll("button")[1]!);
     await advance();
     expect(revoke).toHaveBeenCalledWith({ shareId: "share-1" });
-    expect(slot.getByText(/^Review · /)).toBeTruthy();
+    expect(slot.getByText("Review")).toBeTruthy();
   });
 
   it("adds a named guest and shows the guest's link once", async () => {
@@ -438,27 +438,9 @@ describe("Session Share modal", () => {
     expect(panel.experimental_hideFromNavigation).toBe(true);
   });
 
-  it("shows a reviewer message row's full text from the store, and a plain note once it is gone", async () => {
+  it("draws a reviewer message as one line: no timeline renderer, so BB shows no expand arrow", async () => {
     const app = await loadPluginApp(() => import("./app"));
-    const row = app.timelineRenderers.find(({ kind }) => kind === "session-share/guest-message")!;
     expect(app.pendingInteractions.some(({ id }) => id === "guest-message")).toBe(true);
-    const asked: unknown[] = [];
-    const text = "Line one\nLine two <b>not bold</b>";
-    const rpc = {
-      chatMessage: (input: unknown) => {
-        asked.push(input);
-        return { message: (input as { messageId: string }).messageId === "gm_live" ? { name: "Ada", text, tone: 1 } : null };
-      },
-    };
-    const live = renderSlot(row, { payload: { messageId: "gm_live" } } as never, { rpc });
-    await advance();
-    const body = live.container.querySelector("p")!;
-    expect(body.textContent).toBe(text);
-    expect(body.querySelector("b")).toBeNull();
-    live.unmount();
-    const gone = renderSlot(row, { payload: { messageId: "gm_gone" } } as never, { rpc });
-    await advance();
-    expect(gone.container.textContent).toBe("Removed when the share ended.");
-    expect(asked).toEqual([{ messageId: "gm_live" }, { messageId: "gm_gone" }]);
+    expect(app.timelineRenderers).toEqual([]);
   });
 });

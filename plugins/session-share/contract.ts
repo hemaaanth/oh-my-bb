@@ -108,11 +108,6 @@ export const rpcContract = defineRpcContract({
     /** Set when access is closed but Pinpoint did not confirm the cut-off. */
     output: z.object({ removed: z.boolean(), warning: z.string().optional() }),
   },
-  /** One reviewer message for its owner-chat row. Null once the share ended. */
-  chatMessage: {
-    input: z.object({ messageId: z.string().max(64) }).strict(),
-    output: z.object({ message: z.object({ name: z.string(), text: z.string(), tone: z.number().int() }).nullable() }),
-  },
   revoke: {
     input: z.object({ shareId: z.string() }).strict(),
     /** Set when access is closed but the revoke is not yet on disk. */

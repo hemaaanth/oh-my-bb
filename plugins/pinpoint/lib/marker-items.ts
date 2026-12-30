@@ -114,7 +114,6 @@ export function toMarkerItems(rows: readonly PinpointAnnotation[], pageUrl: stri
         authoredByAgent: conversation.authoredByAgent,
         authoredByGuest,
         guestCanDelete: false,
-        guestPending: row.guestPending === true,
       };
     });
 }

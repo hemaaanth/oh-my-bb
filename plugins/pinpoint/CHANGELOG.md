@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.3
+
+- Reviewer guest feedback goes to the agent like the owner's. A guest capture follows the immediate-dispatch setting. A guest reply reopens the item and sends it, like an owner reply. Remove the Guest feedback view, the owner's guest edit and checkmark, and the `approveGuestFeedback` RPC. Rows held by 0.3.2 show as open; reply to one to send it.
+- Remove the second confirm. Send, reply, approve, dismiss and delete from the preview page run at once, in the guest preview and in the owner's panel. Delete on a card runs at once too. Pass, page, permission, CSP, rate-limit and removal checks are unchanged. Viewer guests still cannot send feedback.
+- The agent sees each guest capture and guest reply labelled `guest reviewer "<name>"`. The guest's text is one JSON string, so its newlines and quotes cannot fake a header, a new item or owner text. The short visible part of a guest dispatch shows only the element and the label, not the guest's text. Owner items do not change. Guest RPC inputs take an optional `participantName` (up to 80 characters); Session Share sends the guest's name.
+- A guest may delete its own open feedback, also after the agent has it; the agent is told, as for an owner delete.
+- Fix: the guest preview's toolbar now looks like the one in BB. The guest page's element resets sit in a CSS layer, so Tailwind's borders, colours and padding apply. Pinpoint's own icons are 24px, as BB draws them.
+- Plain text replaces middle dots: guest tags read `Guest 3fa9c1`, an edited guest comment reads `(edited)`, and counts read `1 open, 2 review`.
+- `guestPending` in guest rows is always `false`. It stays for Session Share 0.14.1 and older.
+
 ## 0.3.2
 
 - Fix: guest previews with a path-style capability (Session Share) loaded with no CSS or JS. The CSP named `<proxyBase>` without a trailing slash, and a CSP path without `/` matches only that exact path. Resource sources now name `<proxyBase>/`. They cover every resource under the capability and nothing outside it. The owner panel's `?token=` capability keeps its one exact path. Sandbox flags, `base-uri`, `object-src` and BB origin refusal are unchanged.

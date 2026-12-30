@@ -247,6 +247,11 @@
                 "maxLength": 128,
                 "pattern": "^[A-Za-z0-9._:-]+$"
               },
+              "participantName": {
+                "type": "string",
+                "maxLength": 80,
+                "pattern": "\\S"
+              },
               "isolationVersion": {
                 "type": "number",
                 "const": 1
@@ -511,6 +516,11 @@
                 "maxLength": 128,
                 "pattern": "^[A-Za-z0-9._:-]+$"
               },
+              "participantName": {
+                "type": "string",
+                "maxLength": 80,
+                "pattern": "\\S"
+              },
               "isolationVersion": {
                 "type": "number",
                 "const": 1
@@ -551,6 +561,11 @@
             "minLength": 1,
             "maxLength": 128,
             "pattern": "^[A-Za-z0-9._:-]+$"
+          },
+          "participantName": {
+            "type": "string",
+            "maxLength": 80,
+            "pattern": "\\S"
           },
           "isolationVersion": {
             "type": "number",
@@ -602,6 +617,11 @@
             "minLength": 1,
             "maxLength": 128,
             "pattern": "^[A-Za-z0-9._:-]+$"
+          },
+          "participantName": {
+            "type": "string",
+            "maxLength": 80,
+            "pattern": "\\S"
           },
           "isolationVersion": {
             "type": "number",
@@ -813,6 +833,11 @@
             "maxLength": 128,
             "pattern": "^[A-Za-z0-9._:-]+$"
           },
+          "participantName": {
+            "type": "string",
+            "maxLength": 80,
+            "pattern": "\\S"
+          },
           "isolationVersion": {
             "type": "number",
             "const": 1
@@ -869,6 +894,11 @@
             "minLength": 1,
             "maxLength": 128,
             "pattern": "^[A-Za-z0-9._:-]+$"
+          },
+          "participantName": {
+            "type": "string",
+            "maxLength": 80,
+            "pattern": "\\S"
           },
           "isolationVersion": {
             "type": "number",

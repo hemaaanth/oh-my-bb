@@ -67,14 +67,6 @@ function SessionShareSettings() {
               shares.map((share) => (
                 <SettingsListItem
                   key={share.id}
-                  leading={
-                    <span
-                      className={cn(
-                        "size-2 rounded-full",
-                        share.ready ? "bg-success" : "bg-muted-foreground/50",
-                      )}
-                    />
-                  }
                   title={share.title}
                   badge={share.mode === "review" ? "Pinpoint review" : "View only"}
                   meta={[

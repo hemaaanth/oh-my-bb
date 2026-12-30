@@ -652,6 +652,34 @@ describe("guest server", () => {
     expect(log).not.toHaveBeenCalled();
   });
 
+  it("limits Pinpoint feedback to ten a minute per guest and sends the guest name", async () => {
+    const store = testStore();
+    const server = await createGuestServer({ port: 0, store, log: vi.fn() });
+    handles.push(server);
+    const feedback = vi.fn(async () => undefined);
+    const status = { ...shareStatus("share_feedback_limit", "review"), expiresAt: null };
+    await server.addShare(registration(status, feedback));
+    const cookie = await signIn(server, store, status.id);
+    const state = guestStateSchema.parse(await (await fetch(`${shareUrl(server, status.id)}api/state`, { headers: { cookie } })).json());
+    const send = () => fetch(`${shareUrl(server, status.id)}api/feedback`, {
+      method: "POST",
+      headers: { cookie, "content-type": "application/json", "x-share-csrf": state.csrfToken, origin: server.localUrl },
+      body: JSON.stringify({ comment: "Tighten this copy" }),
+    });
+    for (let index = 0; index < CHAT_RATE_LIMIT; index += 1) expect((await send()).status).toBe(200);
+    const limited = await send();
+    expect(limited.status).toBe(429);
+    expect(await limited.json()).toEqual({ error: "Too many messages. Try again in a minute." });
+    expect(feedback).toHaveBeenCalledTimes(CHAT_RATE_LIMIT);
+    expect(feedback).toHaveBeenCalledWith(expect.objectContaining({ guestName: "Pat reviewer" }), expect.any(String), expect.any(Function));
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 61_000);
+    try {
+      expect((await send()).status).toBe(200);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it("enforces GET-only resource capabilities and fails closed on legacy or unsafe preparation", async () => {
     const store = testStore();
     const server = await createGuestServer({ port: 0, store, log: vi.fn() });

@@ -16,7 +16,7 @@ const participantRef = "synthetic-participant";
 const proxyBase = `https://review.example.test/preview/${"0123456789abcdef".repeat(4)}`;
 const html = Buffer.from("<html><head></head><body><p>synthetic</p></body></html>").toString("base64");
 // Owner-side calls whose names mention guests. They are not guest calls.
-const OWNER_GUEST_ADMIN = ["approveGuestFeedback", "issueGuestPass", "revokeGuestPass"];
+const OWNER_GUEST_ADMIN = ["issueGuestPass", "revokeGuestPass"];
 
 const inputs: { [M in GuestMethod]: (f: Fixture) => Record<string, unknown> } = {
   captureGuest: (f) => ({ isolationVersion: 1, threadId, url, reviewRef: f.reviewRef, participantRef, pass: f.pass, comment: "Synthetic pass check", clientId: "pp_passcheck" }),

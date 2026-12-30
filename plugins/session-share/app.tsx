@@ -11,7 +11,6 @@ import {
   useBbNavigate,
   useRpc,
   type PluginPendingInteractionProps,
-  type PluginTimelineRendererProps,
 } from "@get-bb/plugin-sdk/app";
 import { ActivityMotion } from "@/components/ui/activity-motion";
 import { Button } from "@/components/ui/button";
@@ -124,6 +123,15 @@ function SectionHeading({ children }: { children: React.ReactNode }) {
     <div className="flex h-5 items-center gap-2 text-xs">
       <span className="font-medium text-muted-foreground">{children}</span>
     </div>
+  );
+}
+
+// Same look as the settings list badge.
+function StatusPill({ children }: { children: React.ReactNode }) {
+  return (
+    <span className="shrink-0 whitespace-nowrap rounded-sm border border-border bg-muted/40 px-1.5 py-0.5 text-2xs leading-none text-subtle-foreground">
+      {children}
+    </span>
   );
 }
 
@@ -556,23 +564,12 @@ function SessionSharePanel({ threadId, onClose }: { threadId: string; onClose():
       <div className="min-h-0 space-y-4 overflow-y-auto p-4">
         <section className="space-y-1.5">
           <SectionHeading>Status</SectionHeading>
-          <div className="flex items-center gap-2 text-xs">
-            <span
-              className={cn(
-                "size-2 rounded-full",
-                share.ready
-                  ? "bg-success shadow-[0_0_0_4px_color-mix(in_srgb,var(--success)_12%,transparent)]"
-                  : "bg-muted-foreground/50",
-              )}
-            />
-            <span className="font-medium text-foreground">
+          <div className="flex items-center gap-1.5 text-xs">
+            <span className="mr-auto font-medium text-foreground">
               {share.ready ? "Live" : "Preparing"}
             </span>
-            <span className="ml-auto whitespace-nowrap text-muted-foreground">
-              {share.mode === "review" ? "Review" : "View"}
-              {" · "}
-              {remainingLabel}
-            </span>
+            <StatusPill>{share.mode === "review" ? "Review" : "View"}</StatusPill>
+            <StatusPill>{remainingLabel}</StatusPill>
           </div>
         </section>
 
@@ -620,7 +617,6 @@ function SessionSharePanel({ threadId, onClose }: { threadId: string; onClose():
         <section className="space-y-1.5">
           <SectionHeading>Status</SectionHeading>
           <div className="flex items-center gap-2 text-xs">
-            <span className="size-2 rounded-full bg-muted-foreground/50" />
             <span className="font-medium text-foreground">
               {pending.error ? "Did not start" : "Waiting for your OK"}
             </span>
@@ -665,7 +661,7 @@ function SessionSharePanel({ threadId, onClose }: { threadId: string; onClose():
           <ChoiceButton
             active={mode === "view"}
             disabled={busy}
-            label="Conversation"
+            label="Chat"
             onClick={() => { setMode("view"); announce(""); }}
           />
           <ChoiceButton
@@ -824,41 +820,9 @@ function PublicShareConfirm({ interaction, submit }: PluginPendingInteractionPro
   );
 }
 
-/** The message id a reviewer-message row holds. The text stays in Session Share. */
-function guestMessageId(payload: unknown): string | null {
-  const id = (payload as { messageId?: unknown } | null)?.messageId;
-  return typeof id === "string" ? id : null;
-}
-
-/** The full text of one reviewer message, read from Session Share's store. */
-export function GuestMessageBody({ payload }: Pick<PluginTimelineRendererProps, "payload">) {
-  const rpc = useRpc<typeof rpcContract>();
-  const messageId = guestMessageId(payload);
-  const [state, setState] = useState<{ text: string } | "gone" | "loading">("loading");
-  useEffect(() => {
-    if (!messageId) {
-      setState("gone");
-      return;
-    }
-    let live = true;
-    rpc.call("chatMessage", { messageId }).then(
-      (result) => { if (live) setState(result.message ? { text: result.message.text } : "gone"); },
-      () => { if (live) setState("gone"); },
-    );
-    return () => { live = false; };
-  }, [messageId]);
-  if (state === "loading") return null;
-  if (state === "gone") return <p className="px-3 py-2 text-sm text-muted-foreground">Removed when the share ended.</p>;
-  return <p className="whitespace-pre-wrap break-words px-3 py-2 text-sm text-foreground">{state.text}</p>;
-}
-
 /** Session Share answers this row at once, so it shows only its title meanwhile. */
 function GuestMessagePending({ interaction }: PluginPendingInteractionProps) {
   return <p className="px-3 py-2 text-sm text-muted-foreground">{interaction.title}</p>;
-}
-
-function GuestMessageRow({ payload }: PluginTimelineRendererProps) {
-  return <GuestMessageBody payload={payload} />;
 }
 
 export default definePluginApp((app) => {
@@ -873,9 +837,10 @@ export default definePluginApp((app) => {
   });
   // Must match PUBLIC_CONFIRM_RENDERER in server.ts.
   app.slots.pendingInteraction({ id: "public-share-confirm", component: PublicShareConfirm });
-  // Must match GUEST_MESSAGE_RENDERER in server.ts.
+  // Must match GUEST_MESSAGE_RENDERER in server.ts. No timeline renderer on
+  // purpose: without one, and without a detail, BB draws the answered row as
+  // one line with no expand arrow.
   app.slots.pendingInteraction({ id: "guest-message", component: GuestMessagePending });
-  app.slots.experimental_timelineRenderer({ kind: "session-share/guest-message", component: GuestMessageRow });
   app.slots.experimental_appOverlay({ id: "session-share", component: SessionShareOverlay });
   app.slots.experimental_threadContextCardRow({
     id: "share",

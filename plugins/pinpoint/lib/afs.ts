@@ -59,6 +59,7 @@ export const threadMessageSchema = z.object({
   content: z.string(),
   timestamp: z.number(),
   guest: z.boolean().optional(),
+  // Legacy, read only: 0.3.2 and older held guest replies for owner approval.
   pendingOwnerDispatch: z.boolean().optional(),
   guestOriginalContent: z.string().optional(),
   // Review that sent a guest reply. Guests of other reviews never see it.
@@ -66,6 +67,8 @@ export const threadMessageSchema = z.object({
   // Guest who sent the reply: Session Share's guest id or session reference.
   // Owner views only; guest projections never carry it.
   guestParticipantRef: z.string().optional(),
+  // Guest display name from Session Share. Labels the reply for the agent.
+  guestParticipantName: z.string().optional(),
 });
 
 // Scope classification recorded when an item is resolved (R6): how broad the
@@ -88,7 +91,10 @@ const guestReferenceSchema = z.string().min(1).max(128).regex(/^[A-Za-z0-9._:-]+
 export const guestReviewSchema = z.object({
   reviewRef: guestReferenceSchema,
   participantRef: guestReferenceSchema,
-  pendingOwnerDispatch: z.boolean(),
+  // Guest display name from Session Share. Labels guest items for the agent.
+  participantName: z.string().max(80).regex(/\S/).optional(),
+  // Legacy, read only: 0.3.2 and older held guest captures for owner approval.
+  pendingOwnerDispatch: z.boolean().optional(),
 }).strict();
 
 export const pinpointContextSchema = z.looseObject({
@@ -378,13 +384,19 @@ export function appendThreadMessage(
   timestamp: number,
   guestReviewRef?: string,
   guestParticipantRef?: string,
+  guestParticipantName?: string,
 ): AfsAnnotation {
   const message: ThreadMessage = {
     id: `msg_${timestamp.toString(36)}${Math.random().toString(36).slice(2, 7)}`,
     role,
     content,
     timestamp,
-    ...(guestReviewRef ? { guest: true, pendingOwnerDispatch: true, guestReviewRef, ...(guestParticipantRef ? { guestParticipantRef } : {}) } : {}),
+    ...(guestReviewRef ? {
+      guest: true,
+      guestReviewRef,
+      ...(guestParticipantRef ? { guestParticipantRef } : {}),
+      ...(guestParticipantName ? { guestParticipantName } : {}),
+    } : {}),
   };
   return afsAnnotationSchema.parse({
     ...annotation,

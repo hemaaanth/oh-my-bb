@@ -4,8 +4,8 @@ import { annotationConversation, guestLabel } from "./annotation-conversation";
 describe("Pinpoint annotation conversation projection", () => {
   it("labels a guest by a short id so the owner sees who wrote it", () => {
     expect(guestLabel(undefined)).toBe("Guest");
-    expect(guestLabel("guest-3fa9c1d2e4")).toBe("Guest · 3fa9c1");
-    expect(guestLabel("a1b2c3d4e5")).toBe("Guest · a1b2c3");
+    expect(guestLabel("guest-3fa9c1d2e4")).toBe("Guest 3fa9c1");
+    expect(guestLabel("a1b2c3d4e5")).toBe("Guest a1b2c3");
     expect(annotationConversation({ comment: "Hi", authoredByGuest: true, authorGuestRef: "guest-abcdef12", thread: [] }).messages)
       .toEqual([{ role: "human", content: "Hi", guest: true, guestRef: "guest-abcdef12" }]);
   });

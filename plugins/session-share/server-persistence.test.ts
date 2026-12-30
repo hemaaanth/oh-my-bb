@@ -763,7 +763,7 @@ describe("persistent session shares", () => {
         thread: [],
       },
       workflowState: "open", summary: null, screenshots: [], createdAt: 1,
-      guestPending: true, guestCanDelete: true, authoredByGuest: true,
+      guestPending: false, guestCanDelete: true, authoredByGuest: true,
     };
     const instance = await reviewHost(async (method) => {
       if (method === "liveTarget") return { url: previewUrl };
@@ -886,7 +886,7 @@ describe("persistent session shares", () => {
         thread: [],
       },
       workflowState: "open", summary: null, screenshots: [], createdAt: 1,
-      guestPending: true, guestCanDelete: true, authoredByGuest: true,
+      guestPending: false, guestCanDelete: true, authoredByGuest: true,
     };
     const instance = await reviewHost(async (method) => {
       if (method === "liveTarget") return { url: previewUrl };
@@ -1012,8 +1012,8 @@ describe("persistent session shares", () => {
     }
   });
 
-  it("refuses a review on a Pinpoint older than 0.3.2, before the share starts", async () => {
-    for (const version of ["0.3.0", "0.3.1", "0.3.2-beta.1", "0.2.9"]) {
+  it("refuses a review on a Pinpoint older than 0.3.3, before the share starts", async () => {
+    for (const version of ["0.3.0", "0.3.2", "0.3.3-beta.1", "0.2.9"]) {
       tunnel.start.mockClear();
       const viewerPort = await availablePort();
       const instance = await reviewHost(async (method) => (method === "liveTarget" ? { url: "http://preview.example.test/" } : { ok: true }), {
@@ -1022,7 +1022,7 @@ describe("persistent session shares", () => {
       try {
         await plugin(instance.bb);
         await expect(startReview(instance), version).rejects.toThrow(PINPOINT_UPDATE_ERROR);
-        expect(PINPOINT_UPDATE_ERROR).toBe("Update Pinpoint to 0.3.2 or newer to share a Review.");
+        expect(PINPOINT_UPDATE_ERROR).toBe("Update Pinpoint to 0.3.3 or newer to share a Review.");
         // Nothing started: no Pinpoint call, no tunnel, no viewer and no stored share.
         expect(instance.pinpoint).toEqual([]);
         expect(tunnel.start).not.toHaveBeenCalled();
@@ -1034,7 +1034,7 @@ describe("persistent session shares", () => {
     }
   });
 
-  it("starts a review on Pinpoint 0.3.2 or newer", async () => {
+  it("starts a review on Pinpoint 0.3.3 or newer", async () => {
     for (const version of [PINPOINT_REVIEW_MIN_VERSION, "0.3.10", "0.4.0", "1.0.0"]) {
       const instance = await reviewHost(async (method) => (method === "liveTarget" ? { url: "http://preview.example.test/" } : { ok: true }), {
         pinpointVersion: version,
@@ -1051,11 +1051,11 @@ describe("persistent session shares", () => {
   });
 
   it("compares Pinpoint versions by number", () => {
-    expect(PINPOINT_REVIEW_MIN_VERSION).toBe("0.3.2");
-    for (const version of ["0.3.2", "v0.3.2", "0.3.3", "0.3.10", "0.4.0", "1.0.0", "0.3.3-beta"]) {
+    expect(PINPOINT_REVIEW_MIN_VERSION).toBe("0.3.3");
+    for (const version of ["0.3.3", "v0.3.3", "0.3.4", "0.3.10", "0.4.0", "1.0.0", "0.3.4-beta"]) {
       expect(pinpointSupportsReview(version), version).toBe(true);
     }
-    for (const version of ["0.3.1", "0.3.0", "0.2.99", "0.3.2-rc.1", "", "latest", "0.3"]) {
+    for (const version of ["0.3.2", "0.3.0", "0.2.99", "0.3.3-rc.1", "", "latest", "0.3"]) {
       expect(pinpointSupportsReview(version), version).toBe(false);
     }
   });
@@ -1127,7 +1127,7 @@ describe("persistent session shares", () => {
       thread: [],
     },
     workflowState: "open", summary: null, screenshots: [], createdAt: 1,
-    guestPending: true, guestCanDelete: true, authoredByGuest: true,
+    guestPending: false, guestCanDelete: true, authoredByGuest: true,
   });
   const prepared = (input: PinpointInput & { bodyBase64?: string }) => ({
     isolationVersion: 1, contentType: "text/html", headers: { ...PREVIEW_ERROR_HEADERS }, bodyBase64: input.bodyBase64 ?? "",
@@ -2948,9 +2948,13 @@ describe("persistent session shares", () => {
     it("never sends tool or diff data to a guest, on the first load or the live stream, even when the guest asks", async () => {
       const { instance, setRows, changed } = sharedHost(await availablePort());
       const toolData = (body: string) => {
-        for (const text of ["tool-row", "curl", ".env", "diff", "TOP SECRET", "AWS_ACCESS_KEY_ID", "config.ts", "plain-env-value", "w1", "w2", "w3"]) {
+        for (const text of ["tool-row", "curl", ".env", "diff", "TOP SECRET", "AWS_ACCESS_KEY_ID", "config.ts", "plain-env-value"]) {
           expect(body, text).not.toContain(text);
         }
+        // Check row ids, not the whole body: a random share id or token can contain "w1".
+        const ids = Array.from(body.matchAll(/"id":"([^"]*)"/g), (match) => match[1]);
+        expect(ids.length).toBeGreaterThan(0);
+        for (const id of ["w1", "w2", "w3", "w4"]) expect(ids, id).not.toContain(id);
       };
       try {
         await plugin(instance.bb);
@@ -2985,7 +2989,6 @@ describe("persistent session shares", () => {
         changed("thr_messages_only", ["history-rewritten"]);
         const live = await streamText(share, cookie, "?detail=tools");
         expect(live).toContain("a2");
-        expect(live).not.toContain("w4");
         toolData(live);
         for (const secret of secrets()) expect(live).not.toContain(secret);
         const after = await guestState(share, cookie, "?detail=tools");
@@ -3438,7 +3441,7 @@ describe("persistent session shares", () => {
       expect(short).toBe("Grace: 👍🏽 looks good");
     });
 
-    it("shows a reviewer message in the owner chat as an answered row that holds only its id", async () => {
+    it("shows a reviewer message in the owner chat as one answered line", async () => {
       const { instance, seen, responded } = await chatHost();
       try {
         await plugin(instance.bb);
@@ -3451,8 +3454,9 @@ describe("persistent session shares", () => {
 
         await vi.waitFor(() => expect(responded).toHaveLength(1));
         const title = chatRowTitle("Guest", text);
-        expect([...title]).toHaveLength(60);
+        expect(title.length).toBeLessThanOrEqual(80);
         expect(title.endsWith("\u2026")).toBe(true);
+        expect(text.startsWith(title.slice("Guest: ".length, -1))).toBe(true);
         const row = seen.find((item) => item.rendererId === "guest-message")!;
         expect(row.title).toBe(title);
         expect(row.payload).toEqual({ messageId: message.id });
@@ -3463,9 +3467,6 @@ describe("persistent session shares", () => {
         });
         expect(responded[0]).toEqual({ interactionId: row.id, value: { ok: true } });
         await vi.waitFor(() => expect(instance.harness.inspection.pendingInteractions).toEqual([]));
-
-        expect(await instance.harness.behavior.callRpc("chatMessage", { messageId: message.id }))
-          .toEqual({ message: { name: "Guest", text, tone: 0 } });
         expect(await shown(share, cookie)).toEqual([expect.objectContaining({ id: message.id, name: "Guest", text })]);
       } finally {
         await instance.harness.lifecycle.dispose();
@@ -3487,7 +3488,6 @@ describe("persistent session shares", () => {
           await shown(share, cookie),
           storedTexts(instance),
           seen,
-          await instance.harness.behavior.callRpc("chatMessage", { messageId: message.id }),
         ]);
         expect(everything).not.toContain(secret);
         expect(everything).not.toContain("ghp_");
@@ -3603,32 +3603,6 @@ describe("persistent session shares", () => {
         expect(await answered).not.toBe(200);
       } finally {
         if (!disposed) await instance.harness.lifecycle.dispose();
-      }
-    });
-
-    it("gives the message text only to the owner's app, and only while the share is live", async () => {
-      const { instance, responded } = await chatHost();
-      try {
-        await plugin(instance.bb);
-        const { share, cookie, csrfToken } = await startReview(instance);
-        const response = await send(share, cookie, csrfToken, "Private note");
-        const { message } = (await response.json()) as { message: ShownMessage };
-        await vi.waitFor(() => expect(responded).toHaveLength(1));
-        // Another plugin saw the id in interaction events. The id alone reads nothing.
-        expect(await instance.harness.behavior.callRpc("chatMessage", { messageId: message.id }, {
-          experimental_caller: { kind: "plugin", pluginId: "spy" },
-        })).toEqual({ message: null });
-        expect(await instance.harness.behavior.callRpc("chatMessage", { messageId: message.id }))
-          .toEqual({ message: { name: "Guest", text: "Private note", tone: 0 } });
-
-        await instance.harness.behavior.callRpc("revoke", { shareId: share.id });
-        // A row that outlives the revoke, as while a delete retry waits, is not read either.
-        const database = instance.bb.storage.database() as unknown as Database.Database;
-        database.prepare(`INSERT INTO guest_chat_messages (id, share_id, guest_id, client_id, name, tone, text, created_at)
-          VALUES (?, ?, 'guest-x', 'late', 'Guest', 0, 'Private note', 1)`).run(message.id, share.id);
-        expect(await instance.harness.behavior.callRpc("chatMessage", { messageId: message.id })).toEqual({ message: null });
-      } finally {
-        await instance.harness.lifecycle.dispose();
       }
     });
 
