@@ -93,7 +93,7 @@ describe("Session Share modal", () => {
       guests: () => ({ guests: [] }),
     });
     await openSharing(app);
-    expect(slot.getByRole("button", { name: "Conversation" }).getAttribute("aria-pressed")).toBe("true");
+    expect(slot.getByRole("button", { name: "Chat" }).getAttribute("aria-pressed")).toBe("true");
     fireEvent.click(slot.getByRole("button", { name: "Start sharing" }));
     await advance();
     expect(slot.inspection.rpcCalls.find(call => call.method === "start")?.input).toMatchObject({ mode: "view" });
@@ -141,7 +141,7 @@ describe("Session Share modal", () => {
     let share: ShareStatus | null = null;
     const { app, slot } = await mount({ status: () => ({ ...configuration, share }), reviewTarget: () => target.promise, start: () => ({ share: share = makeShare() }), guests: () => ({ guests: [] }) });
     await openSharing(app);
-    fireEvent.click(slot.getByRole("button", { name: "Conversation" }));
+    fireEvent.click(slot.getByRole("button", { name: "Chat" }));
     expect(slot.getByRole("button", { name: "Start sharing" }).hasAttribute("disabled")).toBe(false);
     fireEvent.click(slot.getByRole("button", { name: "Start sharing" }));
     await advance();

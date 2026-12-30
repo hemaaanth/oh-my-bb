@@ -661,7 +661,7 @@ function SessionSharePanel({ threadId, onClose }: { threadId: string; onClose():
           <ChoiceButton
             active={mode === "view"}
             disabled={busy}
-            label="Conversation"
+            label="Chat"
             onClick={() => { setMode("view"); announce(""); }}
           />
           <ChoiceButton

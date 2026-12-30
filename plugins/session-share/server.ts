@@ -1851,7 +1851,12 @@ export default async function plugin(bb: BbPluginApi) {
               await withPass((pass) => bb.sdk.plugins.callRpc({
                 pluginId: "pinpoint",
                 method: intent.action === "delete" ? "deleteGuest" : "replyGuest",
-                input: { ...scope, pass, id: intent.id, ...(intent.action === "reply" ? { text: intent.text ?? "" } : {}) },
+                input: {
+                  ...scope,
+                  pass,
+                  id: intent.id,
+                  ...(intent.action === "reply" ? { text: intent.text ?? "", participantName: feedback.guestName } : {}),
+                },
                 outputSchema: pinpointOkOutputSchema,
               }), allowed, scope.pass);
               return;
@@ -1868,6 +1873,7 @@ export default async function plugin(bb: BbPluginApi) {
               input: {
                 ...scope,
                 pass,
+                participantName: feedback.guestName,
                 comment: pick.comment ?? feedback.comment,
                 pathname: page.pathname,
                 title: pick.title ?? null,

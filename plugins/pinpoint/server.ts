@@ -2377,7 +2377,11 @@ export default async function plugin(bb: BbPluginApi) {
       const ticket = passes.check(context, input);
       const target = new URL(input.url);
       assertPreviewUrl(target, target.origin);
-      const actor = { reviewRef: input.reviewRef, participantRef: input.participantRef };
+      const actor = {
+        reviewRef: input.reviewRef,
+        participantRef: input.participantRef,
+        ...(input.participantName ? { participantName: input.participantName } : {}),
+      };
       const captured = await createCapture(input, actor, () => passes.assertHolds(ticket));
       const screenshotUpload = input.kind !== "text-edit" && input.screenshotExpected !== false
         ? guestScreenshots.create({
@@ -2402,7 +2406,7 @@ export default async function plugin(bb: BbPluginApi) {
       // Like the owner's feedback: store the reply, reopen the item, send it to the agent.
       const updated = db.transaction(() => {
         const row = guestScopedRow(input, input.id);
-        const annotation = appendThreadMessage(annotationFor(row), "human", input.text.trim(), Date.now(), input.reviewRef, input.participantRef);
+        const annotation = appendThreadMessage(annotationFor(row), "human", input.text.trim(), Date.now(), input.reviewRef, input.participantRef, input.participantName);
         storeWriteAnnotation(db, row, annotation, reviewStateSchema.parse(row.review_state), row.summary);
         const reopened = storeReopen(db, row.id);
         if (!reopened.ok) throw new Error(reopened.error);

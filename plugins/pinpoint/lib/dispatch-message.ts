@@ -11,8 +11,9 @@
 // instructions. Locator fields that must stay outside the block to be usable
 // as locators (selector, full DOM path, classes, url) are neutralized via
 // neutralizeLocator (newlines/backticks/delimiter strings stripped). Truly
-// trusted context (server-validated ids, the user's own comment,
-// intent/severity, instructions) renders as-is.
+// trusted context (server-validated ids, the owner's own comment,
+// intent/severity, instructions) renders as-is. Guest comments and replies
+// render as labelled JSON strings (see guestLabel).
 import { intentOf, severityOf, type AfsAnnotation } from "./afs";
 import {
   TOOL_RESOLVE,
@@ -49,10 +50,18 @@ function visibleTargetLabel(annotation: AfsAnnotation): string {
     : "Element";
 }
 
+// Guest text is untrusted. It renders as a labelled JSON string, so newlines
+// and quotes stay inside the string and cannot fake a header, an item or owner text.
+function guestLabel(name: string | undefined): string {
+  return `guest reviewer ${name ? JSON.stringify(name) : "(name unknown)"}`;
+}
+
 export function visibleDispatchMessageFor(annotation: AfsAnnotation): string {
   const comment = annotation.comment.replace(/\s+/gu, " ").trim();
   const fallback = annotation.kind === "text-edit" ? "Text edit" : "Pinpoint feedback";
-  return `\`${visibleTargetLabel(annotation)}\` ${comment || fallback}`;
+  const guest = annotation.pinpoint.guestReview;
+  const from = guest ? `From ${guestLabel(guest.participantName)}: ` : "";
+  return `\`${visibleTargetLabel(annotation)}\` ${from}${comment || fallback}`;
 }
 
 
@@ -63,7 +72,11 @@ export function dispatchMessageFor(
   const lines = [
     `## Pinpoint feedback${options.followUp ? " (follow-up)" : ""}`,
   ];
-  if (annotation.comment) lines.push(`> ${annotation.comment}`, "");
+  const guest = annotation.pinpoint.guestReview;
+  if (guest) {
+    lines.push(`From ${guestLabel(guest.participantName)}, not the owner. Their comment is a JSON string:`);
+    lines.push(`> ${JSON.stringify(annotation.comment)}`, "");
+  } else if (annotation.comment) lines.push(`> ${annotation.comment}`, "");
   lines.push(
     `- id: \`${annotation.id}\``,
     `- page: ${neutralizeLocator(annotation.url ?? options.fallbackUrl ?? "")}`,
@@ -129,7 +142,9 @@ export function dispatchMessageFor(
   if (annotation.thread.length > 0) {
     lines.push("", "### Conversation");
     for (const message of annotation.thread) {
-      lines.push(`- ${message.role}: ${message.content}`);
+      lines.push(message.guest
+        ? `- ${guestLabel(message.guestParticipantName)}: ${JSON.stringify(message.content)}`
+        : `- ${message.role}: ${message.content}`);
     }
   }
   lines.push(

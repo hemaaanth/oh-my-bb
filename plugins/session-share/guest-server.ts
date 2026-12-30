@@ -125,6 +125,8 @@ interface GuestState {
 }
 
 interface GuestFeedback {
+  /** Guest display name. Pinpoint labels the guest's items with it for the agent. */
+  guestName: string;
   comment: string;
   messageId: string | null;
   selectedText: string | null;
@@ -550,7 +552,8 @@ export async function createGuestServer(
       if ((shareId === null || stream.shareId === shareId) && (participantRef === undefined || stream.participantRef === participantRef)) stream.end(true);
     }
   };
-  // Chat send times per share and guest, for the per-minute limit.
+  // Send times per share and guest, for the per-minute limit.
+  // Chat messages and Pinpoint feedback share one bucket.
   const chatSends = new Map<string, { shareId: string; guestId: string; at: number[] }>();
   const dropChatSends = (shareId: string | null, guestId?: string) => {
     for (const [key, entry] of chatSends) {
@@ -1170,7 +1173,12 @@ export async function createGuestServer(
           sendJson(response, 401, { error: "Guest access expired." });
           return;
         }
+        if (!admitChat(share.id, session.guestId)) {
+          sendJson(response, 429, { error: "Too many messages. Try again in a minute." });
+          return;
+        }
         const capture = await share.submitFeedback({
+          guestName: session.name,
           comment,
           messageId: body.messageId ?? null,
           selectedText: body.selectedText?.slice(0, 4_000) ?? null,
