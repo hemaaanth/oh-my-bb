@@ -4,11 +4,15 @@ import { z } from "zod";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   capMap,
+  CHAT_RATE_LIMIT,
   createGuestServer,
   formatExpiryLabel,
+  GuestAccessEndedError,
   hashSecret,
   MAX_STREAMS_PER_GUEST,
   STREAM_MAX_FRAME_BYTES,
+  type GuestChatInput,
+  type GuestMessage,
   type GuestServerHandle,
   type GuestShareRegistration,
 } from "./guest-server.js";
@@ -1657,5 +1661,172 @@ describe("live stream", () => {
     expect(head.headers["cache-control"]).toBe("no-store, no-cache, no-transform");
     expect(head.first).toContain("retry: 3000");
     expect(head.first).toContain("tunnel");
+  });
+});
+
+describe("guest chat", () => {
+  async function setup(mode: "view" | "review" = "review") {
+    const database = testDatabase();
+    const store = createShareStore(database);
+    const server = await createGuestServer({ port: 0, store, log: vi.fn() });
+    handles.push(server);
+    const status = { ...shareStatus(`share_chat_${mode}`, mode), expiresAt: null };
+    const stored = new Map<string, GuestMessage>();
+    let hold: PromiseWithResolvers<void> | null = null;
+    // Like the host: dedupe by client id, count only new sends, and read the
+    // name from the guest record.
+    const postMessage = vi.fn(async (input: GuestChatInput, _stillAllowed: () => boolean): Promise<GuestMessage | null> => {
+      if (hold) await hold.promise;
+      const key = `${input.guestId}|${input.clientId}`;
+      const known = stored.get(key);
+      if (known) return known;
+      if (!input.admit()) return null;
+      // The host writes nothing for a guest that is gone.
+      const guest = store.listGuests(status.id).find((row) => row.id === input.guestId);
+      if (!guest) throw new GuestAccessEndedError();
+      const message: GuestMessage = { id: `gm_${stored.size + 1}`, role: "guest", text: input.text, html: "", createdAt: 1, name: guest.name, tone: 0 };
+      stored.set(key, message);
+      return message;
+    });
+    await server.addShare({ ...registration(status), postMessage });
+    const url = shareUrl(server, status.id);
+    const login = async (role: "viewer" | "reviewer" = "reviewer") => {
+      const guest = addGuest(store, status.id, role);
+      const redeemed = await redeem(server, status.id, guest.secret);
+      expect(redeemed.status).toBe(200);
+      const cookie = redeemed.headers.get("set-cookie")!.split(";", 1)[0]!;
+      const state = await (await fetch(`${url}api/state`, { headers: { cookie } })).json() as { csrfToken: string; guest: { canMessage: boolean } };
+      const headers = { cookie, "content-type": "application/json", "x-share-csrf": state.csrfToken, origin: server.localUrl };
+      return { guestId: guest.id, cookie, state, headers };
+    };
+    let next = 0;
+    const send = (headers: Record<string, string>, body: unknown = { text: "Hello", clientId: `c${(next += 1)}` }) =>
+      fetch(`${url}api/message`, { method: "POST", headers, body: JSON.stringify(body) });
+    return { database, store, server, status, url, postMessage, login, send, stored, setHold: (value: PromiseWithResolvers<void> | null) => { hold = value; } };
+  }
+
+  it("lets a reviewer send, with the name from the guest record", async () => {
+    const { login, send, postMessage } = await setup();
+    const reviewer = await login("reviewer");
+    expect(reviewer.state.guest.canMessage).toBe(true);
+    const response = await send(reviewer.headers, { text: "  Looks good  ", clientId: "first" });
+    expect(response.status).toBe(200);
+    const { message } = await response.json() as { message: GuestMessage };
+    expect(message).toMatchObject({ role: "guest", name: "Pat reviewer", text: "Looks good" });
+    const input = postMessage.mock.calls[0]![0];
+    expect(input.guestId).toBe(reviewer.guestId);
+    expect(input).not.toHaveProperty("name");
+  });
+
+  it("refuses a name or any other field from the request", async () => {
+    const { login, send, postMessage } = await setup();
+    const reviewer = await login("reviewer");
+    expect((await send(reviewer.headers, { text: "Hi", clientId: "a", name: "Owner" })).status).toBe(400);
+    expect((await send(reviewer.headers, { text: "x".repeat(2_001), clientId: "b" })).status).toBe(400);
+    expect((await send(reviewer.headers, { text: "Hi", clientId: "bad id!" })).status).toBe(400);
+    expect((await send(reviewer.headers, { text: "   ", clientId: "c" })).status).toBe(400);
+    expect(postMessage).not.toHaveBeenCalled();
+  });
+
+  it("never lets a viewer send", async () => {
+    const { login, send, postMessage } = await setup();
+    const viewer = await login("viewer");
+    expect(viewer.state.guest.canMessage).toBe(false);
+    const response = await send(viewer.headers);
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({ error: "This guest cannot send messages." });
+    expect(postMessage).not.toHaveBeenCalled();
+  });
+
+  it("never lets anyone send on a view share", async () => {
+    const { login, send, postMessage } = await setup("view");
+    const reviewer = await login("reviewer");
+    expect(reviewer.state.guest.canMessage).toBe(false);
+    expect((await send(reviewer.headers)).status).toBe(403);
+    expect(postMessage).not.toHaveBeenCalled();
+  });
+
+  it("refuses a missing CSRF token, another origin, no session and a non-JSON body", async () => {
+    const { login, send, url, server, postMessage } = await setup();
+    const reviewer = await login("reviewer");
+    expect((await send({ ...reviewer.headers, "x-share-csrf": "wrong" })).status).toBe(403);
+    const { "x-share-csrf": _csrf, ...noCsrf } = reviewer.headers;
+    expect((await send(noCsrf)).status).toBe(403);
+    expect((await send({ ...reviewer.headers, origin: "https://attacker.example" })).status).toBe(403);
+    const { cookie: _cookie, ...noCookie } = reviewer.headers;
+    expect((await send(noCookie)).status).toBe(401);
+    const plain = await fetch(`${url}api/message`, {
+      method: "POST", headers: { ...reviewer.headers, "content-type": "text/plain" }, body: JSON.stringify({ text: "Hi", clientId: "p" }),
+    });
+    expect(plain.status).toBe(415);
+    expect(server.localUrl).toBeTruthy();
+    expect(postMessage).not.toHaveBeenCalled();
+  });
+
+  it("limits sends to ten a minute per guest", async () => {
+    const { login, send } = await setup();
+    const first = await login("reviewer");
+    const second = await login("reviewer");
+    for (let index = 0; index < CHAT_RATE_LIMIT; index += 1) expect((await send(first.headers)).status).toBe(200);
+    const limited = await send(first.headers);
+    expect(limited.status).toBe(429);
+    expect(await limited.json()).toEqual({ error: "Too many messages. Try again in a minute." });
+    // Another guest has its own limit.
+    expect((await send(second.headers)).status).toBe(200);
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 61_000);
+    try {
+      expect((await send(first.headers)).status).toBe(200);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("stores a double send once and does not count it twice", async () => {
+    const { login, send, stored } = await setup();
+    const reviewer = await login("reviewer");
+    const body = { text: "Once", clientId: "same-id" };
+    const [one, two] = await Promise.all([send(reviewer.headers, body), send(reviewer.headers, body)]);
+    expect([one.status, two.status]).toEqual([200, 200]);
+    const ids = await Promise.all([one.json(), two.json()]).then((rows) => rows.map((row) => (row as { message: GuestMessage }).message.id));
+    expect(ids[0]).toBe(ids[1]);
+    expect(stored.size).toBe(1);
+    for (let index = 0; index < CHAT_RATE_LIMIT - 1; index += 1) expect((await send(reviewer.headers)).status).toBe(200);
+  });
+
+  it("stops a removed guest at once, even while a send waits", async () => {
+    const { login, send, database, status, setHold } = await setup();
+    const reviewer = await login("reviewer");
+    expect((await send(reviewer.headers)).status).toBe(200);
+    const hold = Promise.withResolvers<void>();
+    setHold(hold);
+    const pending = send(reviewer.headers);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    database.prepare("DELETE FROM share_guests WHERE share_id = ? AND id = ?").run(status.id, reviewer.guestId);
+    hold.resolve();
+    setHold(null);
+    expect((await pending).status).toBe(401);
+    expect((await send(reviewer.headers)).status).toBe(401);
+  });
+
+  it("stops every send when the share ends, even while a send waits", async () => {
+    const { login, send, server, status, setHold } = await setup();
+    const reviewer = await login("reviewer");
+    const hold = Promise.withResolvers<void>();
+    setHold(hold);
+    const pending = send(reviewer.headers);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    server.removeShare(status.id);
+    hold.resolve();
+    setHold(null);
+    // The guest row is still there, so only the server's own check stops it.
+    expect((await pending).status).toBe(401);
+    expect((await send(reviewer.headers)).status).toBe(404);
+  });
+
+  it("stops a guest whose role changes to viewer", async () => {
+    const { login, send, database, status } = await setup();
+    const reviewer = await login("reviewer");
+    database.prepare("UPDATE share_guests SET role = 'viewer' WHERE share_id = ? AND id = ?").run(status.id, reviewer.guestId);
+    expect([401, 403]).toContain((await send(reviewer.headers)).status);
   });
 });

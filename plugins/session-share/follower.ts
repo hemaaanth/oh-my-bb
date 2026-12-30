@@ -62,6 +62,24 @@ interface FollowerSource {
   render(id: string, markdown: string): Promise<string> | string;
   /** The follower dropped its copy. Anything kept from the old copy goes too. */
   dropped?(): void;
+  /** Reviewer chat messages, oldest first. They are not part of the BB thread. */
+  chatMessages?(): GuestMessage[];
+}
+
+/**
+ * Put chat messages between the BB messages by time. Both lists are oldest
+ * first. At the same time the BB message comes first.
+ */
+export function mergeChat(messages: readonly GuestMessage[], chat: readonly GuestMessage[]): GuestMessage[] {
+  if (chat.length === 0) return [...messages];
+  const merged: GuestMessage[] = [];
+  let next = 0;
+  for (const message of messages) {
+    while (next < chat.length && chat[next]!.createdAt < message.createdAt) merged.push(chat[next++]!);
+    merged.push(message);
+  }
+  while (next < chat.length) merged.push(chat[next++]!);
+  return merged;
 }
 
 interface StreamDraft {
@@ -99,6 +117,8 @@ export interface Follower {
   load(): Promise<FollowedConversation>;
   /** The current conversation, or null when the follower has not loaded. */
   conversation(): FollowedConversation | null;
+  /** The chat messages changed. Open streams get a new snapshot from memory. */
+  chatChanged(): void;
   listenerCount(): number;
   running(): boolean;
   /** Stops for good. Later calls never start the follower again. */
@@ -246,10 +266,11 @@ export function createFollower(
   function visibleMessages(): GuestMessage[] {
     if (!snapshot) return [];
     const streaming = [...drafts.values()];
-    return snapshot.messages
+    const messages = snapshot.messages
       // A row that overlaps a streaming message is partial. The draft shows it.
       .filter((message) => !streaming.some((draft) => draft.startedSeq <= message.sourceSeqEnd && draft.lastSeq >= message.sourceSeqStart))
       .map(({ sourceSeqStart: _start, sourceSeqEnd: _end, ...message }) => message);
+    return mergeChat(messages, source.chatMessages?.() ?? []);
   }
 
   function snapshotEvent(): StreamEvent {
@@ -616,6 +637,11 @@ export function createFollower(
       })(), readTimeoutMs);
     },
     conversation: copy,
+    chatChanged() {
+      if (closed || !snapshot || !connected || listeners.size === 0) return;
+      version += 1;
+      broadcast(snapshotEvent());
+    },
     listenerCount: () => listeners.size,
     running: () => unsubscribe !== null,
     stop() {

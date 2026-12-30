@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { createServer } from "node:http";
+import { createServer, request } from "node:http";
 import {
   createFakePluginHost as createRawFakePluginHost,
   makeThreadResponse,
@@ -55,7 +55,7 @@ vi.mock("./share-store.js", async (importOriginal) => {
 import { rpcContract } from "./contract.js";
 import { PREVIEW_ERROR_HEADERS } from "./preview-contract.js";
 import plugin, {
-  CUT_OFF_NOT_CONFIRMED_WARNING, MAX_PASS_REVOKES_IN_FLIGHT, MAX_PENDING_PASS_REVOKES, PASS_ISSUE_DEADLINE_MS, PASS_NOT_CONFIRMED_WARNING, PASS_REVOKE_MAX_AGE_MS, PASS_REVOKE_NOT_SAVED_WARNING,
+  chatRowTitle, CUT_OFF_NOT_CONFIRMED_WARNING, GUEST_TONE_TINTS, MAX_PASS_REVOKES_IN_FLIGHT, MAX_PENDING_PASS_REVOKES, PASS_ISSUE_DEADLINE_MS, PASS_NOT_CONFIRMED_WARNING, PASS_REVOKE_MAX_AGE_MS, PASS_REVOKE_NOT_SAVED_WARNING,
   PINPOINT_PASS_TTL_MS, REVOKE_NOT_SAVED_WARNING,
 } from "./server.js";
 import { createShareStore, SHARE_MIGRATIONS } from "./share-store.js";
@@ -3294,6 +3294,248 @@ describe("persistent session shares", () => {
         changed("thr_partial", ["history-rewritten"]);
         await streamText(share, cookie);
         expect(await shownText(share, cookie, "a2")).toBe("All done");
+      } finally {
+        await instance.harness.lifecycle.dispose();
+      }
+    });
+  });
+
+  describe("reviewer chat", () => {
+    type ThreadOverrides = Parameters<typeof makeThreadResponse>[0];
+    type SeenRow = { id: string; rendererId: string; title?: string; payload?: unknown; presentation?: unknown };
+
+    // A review host whose owner chat answers reviewer rows the way BB does.
+    async function chatHost(thread: ThreadOverrides = {}) {
+      const seen: SeenRow[] = [];
+      const responded: Array<{ interactionId: string; value: unknown }> = [];
+      let current: FakePluginHost | null = null;
+      const instance = shareHost(await availablePort(), {
+        threads: {
+          get: async ({ threadId }) => makeThreadResponse({ id: threadId, environmentId: "env_review", ...thread }),
+          timeline: async () => ({ rows: [] }) as never,
+          interactions: {
+            list: (async () => (current?.harness.inspection.pendingInteractions ?? []).map((item) => {
+              seen.push(item as SeenRow);
+              return { id: item.id, origin: { kind: "plugin", pluginId: "session-share", rendererId: item.rendererId }, payload: { kind: "plugin", data: item.payload } };
+            })) as never,
+            respond: (async ({ interactionId, value }: { interactionId: string; value: unknown }) => {
+              responded.push({ interactionId, value });
+              current?.harness.behavior.submitInteraction(interactionId, value as never);
+              return {} as never;
+            }) as never,
+          },
+        },
+        environments: { get: async () => ({ hostId: "host_review" }) as never },
+        plugins: {
+          callRpc: (async ({ method, input }: { method: string; input: PinpointInput }) => {
+            if (method === "issueGuestPass") return { reviewRef: input.reviewRef, pass: "pass_chat", expiresAt: Date.now() + 3_600_000 };
+            if (method === "liveTarget") return { url: "http://preview.example.test/" };
+            if (method === "listGuest") return { rows: [] };
+            return { ok: true };
+          }) as never,
+        },
+      });
+      current = instance;
+      return { instance, seen, responded, use: (next: FakePluginHost) => { current = next; } };
+    }
+
+    function send(share: StartedShare, cookie: string, csrfToken: string, text: string, clientId = randomBytes(8).toString("hex")) {
+      return fetch(`${share.localUrl}api/message`, {
+        method: "POST",
+        headers: { cookie, "content-type": "application/json", "x-share-csrf": csrfToken, origin: new URL(share.localUrl).origin },
+        body: JSON.stringify({ text, clientId }),
+      });
+    }
+
+    type ShownMessage = { id: string; role: string; text: string; name?: string; tone?: number };
+    async function shown(share: StartedShare, cookie: string): Promise<ShownMessage[]> {
+      const response = await fetch(`${share.localUrl}api/state`, { headers: { cookie } });
+      expect(response.status).toBe(200);
+      return ((await response.json()) as { messages: ShownMessage[] }).messages.filter((message) => message.role === "guest");
+    }
+
+    function storedTexts(instance: FakePluginHost): string[] {
+      const database = instance.bb.storage.database() as unknown as Database.Database;
+      return (database.prepare("SELECT text FROM guest_chat_messages").all() as Array<{ text: string }>).map((row) => row.text);
+    }
+
+    it("shows a reviewer message in the owner chat as an answered row that holds only its id", async () => {
+      const { instance, seen, responded } = await chatHost();
+      try {
+        await plugin(instance.bb);
+        const { share, cookie, csrfToken } = await startReview(instance);
+        const text = "The header is too tall on mobile and the menu button covers the logo when narrow.";
+        const response = await send(share, cookie, csrfToken, text);
+        expect(response.status).toBe(200);
+        const { message } = (await response.json()) as { message: ShownMessage };
+        expect(message).toMatchObject({ role: "guest", name: "Guest", tone: 0, text });
+
+        await vi.waitFor(() => expect(responded).toHaveLength(1));
+        const title = chatRowTitle("Guest", text);
+        expect([...title]).toHaveLength(60);
+        expect(title.endsWith("\u2026")).toBe(true);
+        const row = seen.find((item) => item.rendererId === "guest-message")!;
+        expect(row.title).toBe(title);
+        expect(row.payload).toEqual({ messageId: message.id });
+        expect(row.presentation).toMatchObject({
+          label: { pending: title, completed: title },
+          icon: { glyph: "MessageSquare" },
+          tint: GUEST_TONE_TINTS[0],
+        });
+        expect(responded[0]).toEqual({ interactionId: row.id, value: { ok: true } });
+        await vi.waitFor(() => expect(instance.harness.inspection.pendingInteractions).toEqual([]));
+
+        expect(await instance.harness.behavior.callRpc("chatMessage", { messageId: message.id }))
+          .toEqual({ message: { name: "Guest", text, tone: 0 } });
+        expect(await shown(share, cookie)).toEqual([expect.objectContaining({ id: message.id, name: "Guest", text })]);
+      } finally {
+        await instance.harness.lifecycle.dispose();
+      }
+    });
+
+    it("removes a secret from a message before it is stored or shown", async () => {
+      const { instance, seen, responded } = await chatHost();
+      const secret = `ghp_${"A1b2C3d4".repeat(5)}`;
+      try {
+        await plugin(instance.bb);
+        const { share, cookie, csrfToken } = await startReview(instance);
+        const response = await send(share, cookie, csrfToken, `Use ${secret} for the deploy`);
+        expect(response.status).toBe(200);
+        const { message } = (await response.json()) as { message: ShownMessage };
+        await vi.waitFor(() => expect(responded).toHaveLength(1));
+        const everything = JSON.stringify([
+          message,
+          await shown(share, cookie),
+          storedTexts(instance),
+          seen,
+          await instance.harness.behavior.callRpc("chatMessage", { messageId: message.id }),
+        ]);
+        expect(everything).not.toContain(secret);
+        expect(everything).not.toContain("ghp_");
+        expect(message.text.startsWith("Use ")).toBe(true);
+      } finally {
+        await instance.harness.lifecycle.dispose();
+      }
+    });
+
+    for (const parentNotifications of ["auto", "stuck"] as const) {
+      it(`adds no owner row on a child thread whose parent notifications are ${parentNotifications}`, async () => {
+        const { instance, seen } = await chatHost({ parentThreadId: "thr_parent", parentNotifications });
+        try {
+          await plugin(instance.bb);
+          const { share, cookie, csrfToken } = await startReview(instance);
+          const before = instance.harness.inspection.sdk.callsTo("threads.get").length;
+          expect((await send(share, cookie, csrfToken, "Looks good")).status).toBe(200);
+          // The row step reads the thread once, then stops.
+          await vi.waitFor(() => expect(instance.harness.inspection.sdk.callsTo("threads.get").length).toBeGreaterThan(before));
+          await new Promise((resolve) => setTimeout(resolve, 50));
+          expect(instance.harness.inspection.sdk.callsTo("threads.interactions.list")).toHaveLength(0);
+          expect(instance.harness.inspection.pendingInteractions).toEqual([]);
+          expect(seen).toEqual([]);
+          // Guests still see the message.
+          expect(await shown(share, cookie)).toEqual([expect.objectContaining({ text: "Looks good" })]);
+        } finally {
+          await instance.harness.lifecycle.dispose();
+        }
+      });
+    }
+
+    it("adds the owner row on a child thread whose parent notifications are off", async () => {
+      const { instance, responded } = await chatHost({ parentThreadId: "thr_parent", parentNotifications: "off" });
+      try {
+        await plugin(instance.bb);
+        const { share, cookie, csrfToken } = await startReview(instance);
+        expect((await send(share, cookie, csrfToken, "Looks good")).status).toBe(200);
+        await vi.waitFor(() => expect(responded).toHaveLength(1));
+      } finally {
+        await instance.harness.lifecycle.dispose();
+      }
+    });
+
+    it("keeps messages across a plugin restart and deletes them when the share ends", async () => {
+      const host = await chatHost();
+      let instance = host.instance;
+      try {
+        await plugin(instance.bb);
+        const { share, cookie, csrfToken } = await startReview(instance);
+        expect((await send(share, cookie, csrfToken, "First note")).status).toBe(200);
+        await vi.waitFor(() => expect(host.responded).toHaveLength(1));
+
+        instance = await instance.harness.lifecycle.reload(plugin);
+        host.use(instance);
+        const service = instance.harness.behavior.runService("restore-shares");
+        await vi.waitFor(async () => {
+          const { shares } = (await instance.harness.behavior.callRpc("list", null)) as { shares: Array<{ ready: boolean }> };
+          expect(shares).toEqual([expect.objectContaining({ ready: true })]);
+        });
+        service.controller.abort();
+        await service.done;
+        const { share: restored } = (await instance.harness.behavior.callRpc("status", { threadId: "thr_review" })) as { share: StartedShare };
+        const live = { ...share, localUrl: restored.localUrl };
+        expect((await shown(live, cookie)).map((message) => message.text)).toEqual(["First note"]);
+        expect((await send(live, cookie, csrfToken, "Second note")).status).toBe(200);
+        expect((await shown(live, cookie)).map((message) => message.text)).toEqual(["First note", "Second note"]);
+
+        await instance.harness.behavior.callRpc("revoke", { shareId: share.id });
+        expect(storedTexts(instance)).toEqual([]);
+        const late = await send(live, cookie, csrfToken, "Too late").then((response) => response.status, () => 0);
+        expect(late).not.toBe(200);
+        expect(storedTexts(instance)).toEqual([]);
+      } finally {
+        await instance.harness.lifecycle.dispose();
+      }
+    });
+
+    it("refuses a send at once after the owner removes the guest", async () => {
+      const { instance } = await chatHost();
+      try {
+        await plugin(instance.bb);
+        const { share, guest, cookie, csrfToken } = await startReview(instance);
+        expect((await send(share, cookie, csrfToken, "Before")).status).toBe(200);
+        await instance.harness.behavior.callRpc("removeGuest", { shareId: share.id, guestId: guest.id });
+        expect((await send(share, cookie, csrfToken, "After")).status).toBe(401);
+        expect(storedTexts(instance)).toEqual(["Before"]);
+      } finally {
+        await instance.harness.lifecycle.dispose();
+      }
+    });
+
+    it("refuses a send that is still arriving when the plugin is disabled", async () => {
+      const { instance } = await chatHost();
+      let disposed = false;
+      try {
+        await plugin(instance.bb);
+        const { share, cookie, csrfToken } = await startReview(instance);
+        expect((await send(share, cookie, csrfToken, "Before")).status).toBe(200);
+        expect(storedTexts(instance)).toEqual(["Before"]);
+        // Headers now, body after the dispose.
+        const target = new URL(`${share.localUrl}api/message`);
+        const { promise: answered, resolve: answer } = Promise.withResolvers<number>();
+        const pending = request(target, {
+          method: "POST",
+          headers: { cookie, "content-type": "application/json", "x-share-csrf": csrfToken, origin: target.origin },
+        }, (response) => { answer(response.statusCode ?? 0); response.resume(); });
+        pending.on("error", () => answer(0));
+        pending.flushHeaders();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        await instance.harness.lifecycle.dispose();
+        disposed = true;
+        pending.end(JSON.stringify({ text: "After", clientId: "after_dispose" }));
+        expect(await answered).not.toBe(200);
+      } finally {
+        if (!disposed) await instance.harness.lifecycle.dispose();
+      }
+    });
+
+    it("gives viewers no way to send", async () => {
+      const { instance } = await chatHost();
+      try {
+        await plugin(instance.bb);
+        const { share, cookie, csrfToken } = await startReview(instance, "thr_review", "viewer");
+        const state = (await (await fetch(`${share.localUrl}api/state`, { headers: { cookie } })).json()) as { guest: { canMessage: boolean } };
+        expect(state.guest.canMessage).toBe(false);
+        expect((await send(share, cookie, csrfToken, "Hello")).status).toBe(403);
+        expect(storedTexts(instance)).toEqual([]);
       } finally {
         await instance.harness.lifecycle.dispose();
       }

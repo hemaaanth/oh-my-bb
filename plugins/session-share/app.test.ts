@@ -437,4 +437,28 @@ describe("Session Share modal", () => {
     expect(panel.path).toBe("setup");
     expect(panel.experimental_hideFromNavigation).toBe(true);
   });
+
+  it("shows a reviewer message row's full text from the store, and a plain note once it is gone", async () => {
+    const app = await loadPluginApp(() => import("./app"));
+    const row = app.timelineRenderers.find(({ kind }) => kind === "session-share/guest-message")!;
+    expect(app.pendingInteractions.some(({ id }) => id === "guest-message")).toBe(true);
+    const asked: unknown[] = [];
+    const text = "Line one\nLine two <b>not bold</b>";
+    const rpc = {
+      chatMessage: (input: unknown) => {
+        asked.push(input);
+        return { message: (input as { messageId: string }).messageId === "gm_live" ? { name: "Ada", text, tone: 1 } : null };
+      },
+    };
+    const live = renderSlot(row, { payload: { messageId: "gm_live" } } as never, { rpc });
+    await advance();
+    const body = live.container.querySelector("p")!;
+    expect(body.textContent).toBe(text);
+    expect(body.querySelector("b")).toBeNull();
+    live.unmount();
+    const gone = renderSlot(row, { payload: { messageId: "gm_gone" } } as never, { rpc });
+    await advance();
+    expect(gone.container.textContent).toBe("Removed when the share ended.");
+    expect(asked).toEqual([{ messageId: "gm_live" }, { messageId: "gm_gone" }]);
+  });
 });

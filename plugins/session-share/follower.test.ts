@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createFollower,
+  mergeChat,
   MAX_DRAFT_CHARS,
   MAX_DRAFTS,
   MAX_RETRIES,
@@ -846,5 +847,37 @@ describe("thread follower", () => {
     await expect(cold).rejects.toThrow("stopped");
     await settle();
     expect(thread.calls.loadConversation).toBe(reads);
+  });
+});
+
+describe("guest chat in the follower", () => {
+  const bb = (id: string, createdAt: number) => ({ id, role: "assistant" as const, text: id, html: `<p>${id}</p>`, createdAt });
+  const chat = (id: string, createdAt: number) => ({ id, role: "guest" as const, text: id, html: "", createdAt, name: "Ada", tone: 0 });
+
+  it("puts chat between BB messages by time, BB first on a tie", () => {
+    const merged = mergeChat([bb("a", 1), bb("b", 5), bb("c", 9)], [chat("g0", 0), chat("g5", 5), chat("g7", 7), chat("g10", 10)]);
+    expect(merged.map((message) => message.id)).toEqual(["g0", "a", "b", "g5", "g7", "c", "g10"]);
+    expect(mergeChat([bb("a", 1)], []).map((message) => message.id)).toEqual(["a"]);
+  });
+
+  it("sends a new snapshot with the chat when a guest writes, with no BB read", async () => {
+    const thread = fakeThread();
+    const messages: ReturnType<typeof chat>[] = [];
+    const follower = createFollower({ ...thread.source, chatMessages: () => messages });
+    const one = guest();
+    follower.join(one.listener, null);
+    await settle();
+    const before = { ...thread.calls };
+    const sent = one.received.length;
+    messages.push(chat("gm_1", 2));
+    follower.chatChanged();
+    expect(one.received.length).toBe(sent + 1);
+    expect(one.last()!.type).toBe("snapshot");
+    expect((one.last()!.data as { messages: Array<{ id: string }> }).messages.map((message) => message.id)).toContain("gm_1");
+    expect(thread.calls).toEqual(before);
+    follower.stop();
+    // After a stop it sends nothing.
+    follower.chatChanged();
+    expect(one.received.length).toBe(sent + 1);
   });
 });

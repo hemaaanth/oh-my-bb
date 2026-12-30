@@ -118,10 +118,67 @@ export const SHARE_MIGRATIONS = [
   // 0.13.0 removed the levels and writes 'messages'; the column stays.
   `ALTER TABLE persistent_shares ADD COLUMN detail_level TEXT
     CHECK (detail_level IS NULL OR detail_level IN ('messages', 'tools', 'changes'))`,
+  // 0.14.0 reviewer chat. Rows live while their share is stored and go with it.
+  // The name is copied from the guest record when the message is sent.
+  `CREATE TABLE guest_chat_messages (
+    id TEXT PRIMARY KEY,
+    share_id TEXT NOT NULL,
+    guest_id TEXT NOT NULL,
+    client_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    tone INTEGER NOT NULL,
+    text TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    UNIQUE (share_id, guest_id, client_id)
+  );
+  CREATE INDEX guest_chat_messages_share ON guest_chat_messages (share_id, created_at)`,
 ] as const;
 
 const MAX_ATTEMPT_ROWS = 10_000;
 export const MAX_GUESTS_PER_SHARE = 100;
+/** A share keeps its newest chat messages up to this count. */
+export const MAX_CHAT_MESSAGES_PER_SHARE = 2_000;
+/** Guests get these colours in the order of their first message. */
+export const CHAT_TONES = 6;
+
+/** One reviewer message. `name` comes from the guest record, never the request. */
+export interface ChatMessage {
+  id: string;
+  shareId: string;
+  guestId: string;
+  name: string;
+  tone: number;
+  text: string;
+  createdAt: number;
+}
+
+/** What happened to one chat send. */
+export type ChatAddResult =
+  | { status: "created" | "existing"; message: ChatMessage }
+  | { status: "refused" }
+  | { status: "gone" };
+
+interface ChatMessageRow {
+  id: string;
+  share_id: string;
+  guest_id: string;
+  name: string;
+  tone: number;
+  text: string;
+  created_at: number;
+}
+
+function chatFromRow(row: ChatMessageRow): ChatMessage {
+  return {
+    id: row.id,
+    shareId: row.share_id,
+    guestId: row.guest_id,
+    name: row.name,
+    tone: row.tone,
+    text: row.text,
+    createdAt: row.created_at,
+  };
+}
 
 /** Run `work` with busy_timeout 0, so a busy file fails at once instead of blocking. */
 function withoutBusyWait<T>(database: Database.Database, work: () => T): T {
@@ -284,10 +341,42 @@ export function createShareStore(database: Database.Database) {
   `);
   const removeGuest = database.prepare(`DELETE FROM share_guests WHERE share_id = ? AND id = ?`);
   const removeGuestSessions = database.prepare(`DELETE FROM guest_sessions WHERE share_id = ? AND guest_id = ?`);
+  const removeChat = database.prepare(`DELETE FROM guest_chat_messages WHERE share_id = ?`);
+  const removeOrphanChat = database.prepare(`
+    DELETE FROM guest_chat_messages WHERE share_id NOT IN (SELECT id FROM persistent_shares)
+  `);
+  const chatColumns = `SELECT id, share_id, guest_id, name, tone, text, created_at FROM guest_chat_messages`;
+  const selectChat = database.prepare(`${chatColumns} WHERE share_id = ? ORDER BY created_at, rowid`);
+  const selectChatById = database.prepare(`${chatColumns} WHERE id = ?`);
+  const selectChatByClient = database.prepare(`${chatColumns}
+    WHERE share_id = ? AND guest_id = ? AND client_id = ?`);
+  const selectGuestRow = database.prepare(`
+    SELECT g.id FROM persistent_shares s JOIN share_guests g ON g.share_id = s.id WHERE s.id = ? AND g.id = ?
+  `);
+  const selectGuestTone = database.prepare(`
+    SELECT tone FROM guest_chat_messages WHERE share_id = ? AND guest_id = ? LIMIT 1
+  `);
+  const countChatGuests = database.prepare(`
+    SELECT count(DISTINCT guest_id) AS count FROM guest_chat_messages WHERE share_id = ?
+  `);
+  // The share must be stored and the guest still on it, in the same step as the write.
+  const insertChat = database.prepare(`
+    INSERT INTO guest_chat_messages (id, share_id, guest_id, client_id, name, tone, text, created_at)
+    SELECT ?, s.id, g.id, ?, g.name, ?, ?, ?
+    FROM persistent_shares s JOIN share_guests g ON g.share_id = s.id
+    WHERE s.id = ? AND g.id = ?
+  `);
+  const capChat = database.prepare(`
+    DELETE FROM guest_chat_messages WHERE rowid IN (
+      SELECT rowid FROM guest_chat_messages WHERE share_id = ?
+      ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET ${MAX_CHAT_MESSAGES_PER_SHARE}
+    )
+  `);
   const deleteAll = database.transaction((ids: readonly string[]) => {
     for (const id of ids) {
       remove.run(id);
       removeGuests.run(id);
+      removeChat.run(id);
       endShareSessions(id);
     }
   });
@@ -359,6 +448,45 @@ export function createShareStore(database: Database.Database) {
       }>).map((row) => ({
         id: row.id, name: row.name, role: row.role, createdAt: row.created_at, redeemedAt: row.redeemed_at,
       }));
+    },
+    /**
+     * Store one guest chat message. The name comes from the guest row, so a
+     * removed guest or an unstored share writes nothing ("gone"). A repeated
+     * clientId returns the first message ("existing") without calling admit.
+     * admit runs inside the transaction for a new message only; false means
+     * "refused" and nothing is written.
+     */
+    addChatMessage(input: {
+      id: string; shareId: string; guestId: string; clientId: string; text: string; createdAt: number;
+      admit?: () => boolean;
+    }): ChatAddResult {
+      return database.transaction((): ChatAddResult => {
+        const existing = selectChatByClient.get(input.shareId, input.guestId, input.clientId) as ChatMessageRow | undefined;
+        if (existing) return { status: "existing", message: chatFromRow(existing) };
+        const guest = selectGuestRow.get(input.shareId, input.guestId) as { id: string } | undefined;
+        if (!guest) return { status: "gone" };
+        if (input.admit && !input.admit()) return { status: "refused" };
+        const known = selectGuestTone.get(input.shareId, input.guestId) as { tone: number } | undefined;
+        const tone = known?.tone ?? ((countChatGuests.get(input.shareId) as { count: number }).count % CHAT_TONES);
+        const inserted = insertChat.run(
+          input.id, input.clientId, tone, input.text, input.createdAt, input.shareId, input.guestId,
+        ).changes > 0;
+        if (!inserted) return { status: "gone" };
+        capChat.run(input.shareId);
+        const row = selectChatById.get(input.id) as ChatMessageRow | undefined;
+        return row ? { status: "created", message: chatFromRow(row) } : { status: "gone" };
+      })();
+    },
+    listChatMessages(shareId: string): ChatMessage[] {
+      return (selectChat.all(shareId) as ChatMessageRow[]).map(chatFromRow);
+    },
+    getChatMessage(id: string): ChatMessage | null {
+      const row = selectChatById.get(id) as ChatMessageRow | undefined;
+      return row ? chatFromRow(row) : null;
+    },
+    /** Delete chat rows whose share is no longer stored. */
+    deleteOrphanChat(): number {
+      return removeOrphanChat.run().changes;
     },
     /** Delete expired shares with their guests and sessions. */
     deleteExpired(now = Date.now()): number {

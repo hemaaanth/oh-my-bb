@@ -4,12 +4,12 @@ import { GUEST_ACTIONS, guestCan, pinpointPermissions, type GuestAction, type Gu
 // Every role, share kind and action. A new action must be added here.
 const TABLE: Record<GuestRole, Record<"view" | "review", Record<GuestAction, boolean>>> = {
   viewer: {
-    view: { view: true, preview: false, navigate: false, screenshot: false, capture: false, reply: false, delete: false },
-    review: { view: true, preview: true, navigate: true, screenshot: true, capture: false, reply: false, delete: false },
+    view: { view: true, preview: false, navigate: false, screenshot: false, capture: false, reply: false, delete: false, message: false },
+    review: { view: true, preview: true, navigate: true, screenshot: true, capture: false, reply: false, delete: false, message: false },
   },
   reviewer: {
-    view: { view: true, preview: false, navigate: false, screenshot: false, capture: false, reply: false, delete: false },
-    review: { view: true, preview: true, navigate: true, screenshot: true, capture: true, reply: true, delete: true },
+    view: { view: true, preview: false, navigate: false, screenshot: false, capture: false, reply: false, delete: false, message: false },
+    review: { view: true, preview: true, navigate: true, screenshot: true, capture: true, reply: true, delete: true, message: true },
   },
 };
 
