@@ -5,6 +5,7 @@
 - Reviewer guest feedback goes to the agent like the owner's. A guest capture follows the immediate-dispatch setting. A guest reply reopens the item and sends it, like an owner reply. Remove the Guest feedback view, the owner's guest edit and checkmark, and the `approveGuestFeedback` RPC. Rows held by 0.3.2 show as open; reply to one to send it.
 - Remove the second confirm. Send, reply, approve, dismiss and delete from the preview page run at once, in the guest preview and in the owner's panel. Delete on a card runs at once too. Pass, page, permission, CSP, rate-limit and removal checks are unchanged. Viewer guests still cannot send feedback.
 - A guest may delete its own open feedback, also after the agent has it; the agent is told, as for an owner delete.
+- Fix: the guest preview's toolbar now looks like the one in BB. The guest page's element resets sit in a CSS layer, so Tailwind's borders, colours and padding apply. Pinpoint's own icons are 24px, as BB draws them.
 - `guestPending` in guest rows is always `false`. It stays for Session Share 0.14.1 and older.
 
 ## 0.3.2

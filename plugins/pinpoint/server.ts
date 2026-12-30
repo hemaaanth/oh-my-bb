@@ -204,6 +204,9 @@ export const PUBLIC_REVIEW_BASE_STYLES = `
   color: var(--ink);
   font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
 }
+/* Resets sit in a layer. Unlayered rules beat every Tailwind utility,
+   so the toolbar lost its borders, colours and padding. */
+@layer base {
 [data-bb-plugin="pinpoint"],
 [data-bb-plugin="pinpoint"] *,
 [data-bb-plugin="pinpoint"] *::before,
@@ -223,6 +226,7 @@ export const PUBLIC_REVIEW_BASE_STYLES = `
 [data-bb-plugin="pinpoint"] :is(h1, h2, h3, h4, p, ul, ol) { margin: 0; }
 [data-bb-plugin="pinpoint"] :is(ul, ol) { list-style: none; padding: 0; }
 [data-bb-plugin="pinpoint"] svg { display: block; }
+}
 `;
 
 function loadPublicReviewStyles(): string {

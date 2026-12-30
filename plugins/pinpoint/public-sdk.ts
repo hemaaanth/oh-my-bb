@@ -275,8 +275,13 @@ export function experimental_Icon({ name, fallback, ...props }: {
   "aria-label"?: string;
 }) {
   const icons: Readonly<Record<string, string>> = publicIcons;
+  // BB draws plugin asset icons ("pinpoint/…") at 24px, outside the 16px svg rule.
+  const assetSize = name.includes("/") && !props.className
+    ? { width: 24, height: 24, flexShrink: 0 }
+    : undefined;
   return createElement("svg", {
     ...props,
+    style: assetSize ? { ...assetSize, ...props.style } : props.style,
     xmlns: "http://www.w3.org/2000/svg",
     viewBox: "0 0 24 24",
     fill: "none",
